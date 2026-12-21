@@ -1,6 +1,6 @@
 # Репозиторий RecapStudio и локальный запуск
 
-T00 даёт три точки входа из исходников: Angular с PrimeNG, окно Tauri 2 и отдельно запускаемый модуль Python. Связь с Python и протокол ниже — план T09 из `recap-mvp.md`. Проверка нативного окна ожидает Windows.
+T00 даёт три точки входа из исходников: Angular с PrimeNG, окно Tauri 2 и отдельно запускаемый модуль Python. Связь с Python и протокол ниже — план T09 из `recap-mvp.md`. Порядок проверки нативного окна приведён в разделе «Проверка T00 на Windows по SHA» в конце документа.
 
 ## Один репозиторий, два окружения
 
@@ -44,11 +44,13 @@ recapstudio/
 
 ## Зависимости и запуск из исходников
 
-Ориентир для повторения T00: Node.js 24.24.0, pnpm 10.32.1 (`packageManager`), Python 3.13.5 (ветка 3.13 в `.python-version` и `requires-python`), uv 0.14.0, rustup с Rust 1.96.1, rustfmt и Clippy из `rust-toolchain.toml`. В `pnpm-lock.yaml` зафиксированы Angular 21.2.28, PrimeNG 21.1.10 и Tauri CLI 2.13.1. Системные инструменты нужны в PATH до установки зависимостей.
+Ориентир для повторения T00: Node.js 24.24.0, pnpm 10.32.1 (`packageManager`), Python 3.13.5 в WSL2 и 3.13.15 на Windows (ветка 3.13 в `.python-version` и `requires-python`), uv 0.14.0, rustup с Rust 1.96.1, rustfmt и Clippy из `rust-toolchain.toml`. В `pnpm-lock.yaml` зафиксированы Angular 21.2.28, PrimeNG 21.1.10 и Tauri CLI 2.13.1. Системные инструменты нужны в PATH до установки зависимостей.
 
-Для Windows 11 x64 нужны Visual Studio Build Tools 2022 с нагрузкой «Разработка классических приложений на C++», MSVC v143 x64/x86, Windows 11 SDK, Rust с хостом `x86_64-pc-windows-msvc` и Microsoft Edge WebView2 Evergreen Runtime. В Linux для компиляции оболочки нужны компилятор C/C++, pkg-config и пакеты разработки Tauri, в том числе WebKitGTK 4.1, GTK 3, OpenSSL, librsvg и Ayatana AppIndicator. Без них можно проверять Angular и Python отдельно.
+Для Windows 11 x64 нужны Visual Studio или Build Tools с нагрузкой «Разработка классических приложений на C++», MSVC x64/x86, Windows 11 SDK, Rust с хостом `x86_64-pc-windows-msvc` и Microsoft Edge WebView2 Evergreen Runtime. Проверены Visual Studio 18 Community, MSVC 14.51.36231, SDK 10.0.26100.0 и WebView2 159.0.4402.72.
 
-Коммитить манифесты с соответствующими lock-файлами. Для изменения зависимости один назначенный исполнитель обновляет манифест и lock-файл штатным инструментом. Изолированные зависимости опытов не должны попадать в обязательную среду приложения.
+В Linux для компиляции оболочки нужны компилятор C/C++, pkg-config и пакеты разработки Tauri, в том числе WebKitGTK 4.1, GTK 3, OpenSSL, librsvg и Ayatana AppIndicator. Без них можно проверять Angular и Python отдельно.
+
+Коммитить манифесты с соответствующими lock-файлами. В `src-tauri/Cargo.toml` для `tauri` и `tauri-build` явно указаны `features = []`, иначе Tauri CLI переписывает манифест при запуске `tauri dev`. Для изменения зависимости один назначенный исполнитель обновляет манифест и lock-файл штатным инструментом. Изолированные зависимости опытов не должны попадать в обязательную среду приложения.
 
 В первой версии FFmpeg, FFprobe, `llama-server.exe` и необходимые CUDA-библиотеки устанавливаются локально на Windows по инструкции. Предложение: передавать пути Python через локальные переменные `RECAP_FFMPEG`, `RECAP_FFPROBE`, `RECAP_LLAMA_SERVER`. Проверять наличие программы при обращении к соответствующему этапу. Проверка готовности оболочки и сценарий первого черновика не требуют Qwen. Установка общих весов из приложения остаётся отдельной операцией.
 
