@@ -42,7 +42,7 @@ export type Command = {
 // @requirement REQ-RUN-002
 export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'progress'; current?: number; total?: number; phraseId?: string }
-  | { event: 'completed'; buildId: string }
+  | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }
 );

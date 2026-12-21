@@ -18,7 +18,13 @@ type Build = Callable[
 ]
 
 
-def serve(source: TextIO, output: TextIO, build: Build | None = None) -> None:
+def serve(
+    source: TextIO,
+    output: TextIO,
+    build: Build | None = None,
+    *,
+    accepts_build: Callable[[dict[str, object]], bool] | None = None,
+) -> None:
     lock = Lock()
     ready = False
     active: tuple[str, Event] | None = None
@@ -93,7 +99,11 @@ def serve(source: TextIO, output: TextIO, build: Build | None = None) -> None:
                 reply(runId=active[0], accepted=True)
             else:
                 fail("notRunning", "Нет такой активной сборки")
-        elif method == "build" and build is not None:
+        elif (
+            method == "build"
+            and build is not None
+            and (accepts_build is None or accepts_build(params))
+        ):
             if active:
                 fail("busy", "Сборка уже выполняется")
                 return

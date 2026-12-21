@@ -47,6 +47,7 @@ class Progress(RunEvent):
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
+    timelineFile: NotRequired[str]
 
 
 class Stopped(RunEvent):
