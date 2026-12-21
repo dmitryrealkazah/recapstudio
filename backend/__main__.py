@@ -1,4 +1,10 @@
+import os
 import sys
 
+from backend.ipc import serve
+
 if __name__ == "__main__":
-    print("RecapStudio backend", file=sys.stderr)
+    with open(os.dup(1), "w", encoding="utf-8", newline="\n") as protocol:
+        os.dup2(2, 1)
+        print("RecapStudio backend", file=sys.stderr)
+        serve(sys.stdin, protocol)

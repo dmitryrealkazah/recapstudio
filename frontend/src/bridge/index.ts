@@ -1,0 +1,146 @@
+/// <reference lib="esnext.disposable" />
+
+import { InjectionToken } from '@angular/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { Subject } from 'rxjs';
+
+type Revision = { inputRevision: string };
+type Project = Revision & { path: string };
+type Attempt = { runId: string };
+type Version = { buildId: string };
+type Phrase = { phraseId: string };
+type Empty = Record<string, never>;
+type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
+type Model = { bundleId: string; revision: string };
+
+// @requirement REQ-PRJ-001
+export type Operations = {
+  hello: [{ protocolVersion: number }, { protocolVersion: number }];
+  recent: [Empty, { paths: string[] }];
+  create: [{ path: string; name: string; radiusSeconds: number }, Project];
+  open: [{ path: string }, Project];
+  materials: [Revision & { film: string; csv: string; voiceDir: string; radiusSeconds: number }, Revision];
+  validate: [Revision, Revision & { phraseIds: string[] }];
+  preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];
+  build: [Revision, Attempt];
+  stop: [Attempt, Attempt & { accepted: boolean }];
+  versions: [Empty, { versions: Version[] }];
+  report: [Version, Version & { issues: Issue[] }];
+  cache: [Empty, { bytes: number }];
+  clearCache: [Empty, { bytes: number }];
+  models: [Empty, { models: (Model & { state: string })[] }];
+  download: [Model, Attempt];
+};
+
+export type Problem = { code: string; stage: string; message: string; phraseId?: string };
+export type Command = {
+  [K in keyof Operations]: {
+    type: 'command'; requestId: string; method: K; params: Operations[K][0];
+  }
+}[keyof Operations];
+
+// @requirement REQ-RUN-002
+export type RunEvent = Attempt & { type: 'event'; stage: string } & (
+  | { event: 'progress'; current?: number; total?: number; phraseId?: string }
+  | { event: 'completed'; buildId: string }
+  | { event: 'stopped' }
+  | { event: 'failed'; error: Problem }
+);
+export type Message = RunEvent | { type: 'disconnected'; message: string }
+  | ({ type: 'response'; requestId: string } & ({ result: object } | { error: Problem }));
+
+export interface Transport {
+  connect(receive: (message: Message) => void): Promise<void>;
+  send(command: Command): Promise<void>;
+}
+
+const native: Transport = {
+  connect(receive) {
+    const channel = new Channel<Message>();
+    channel.onmessage = receive;
+    return invoke('connect', { channel });
+  },
+  send: command => invoke('request', { command }),
+};
+
+type Pending = { resolve(value: object): void; reject(error: Problem): void };
+
+export class Bridge {
+  private readonly pending = new Map<string, Pending>();
+  private readonly latest = new Map<string, string>();
+  private readonly events = new Subject<RunEvent>();
+  readonly events$ = this.events.asObservable();
+  private connected?: Promise<void>;
+  private delivery = Promise.resolve();
+  private failure?: Problem;
+  private sequence = 0;
+
+  constructor(
+    private readonly transport: Transport = native,
+    private readonly prefix = `${crypto.randomUUID()}:`,
+  ) {}
+
+  // @requirement REQ-RUN-003
+  private disconnect(message: string) {
+    if (this.failure) return;
+    this.failure = { code: 'disconnected', stage: 'ipc', message };
+    for (const request of this.pending.values()) request.reject(this.failure);
+    this.pending.clear();
+    this.events.error(this.failure);
+  }
+
+  private enqueue(message: Message) {
+    // Между квитанцией и следующим сообщением выполняется await вызывающей стороны.
+    this.delivery = this.delivery.then(() => this.receive(message));
+  }
+
+  private receive(message: Message) {
+    if (message.type === 'disconnected') return this.disconnect(message.message);
+    if (message.type === 'event') {
+      this.events.next(message);
+      return;
+    }
+    const request = this.pending.get(message.requestId);
+    this.pending.delete(message.requestId);
+    if ('error' in message) request?.reject(message.error);
+    else request?.resolve(message.result);
+  }
+
+  call<K extends keyof Operations>(
+    method: K, params: Operations[K][0],
+  ): Promise<Operations[K][1]> {
+    if (this.failure) return Promise.reject(this.failure);
+    const requestId = `${this.prefix}q${++this.sequence}`;
+    if (method === 'preview' || method === 'validate' || method === 'report') {
+      const previous = this.latest.get(method);
+      if (previous) {
+        this.pending.get(previous)?.reject({
+          code: 'superseded', stage: method, message: 'Запрос заменён',
+        });
+        this.pending.delete(previous);
+      }
+      this.latest.set(method, requestId);
+    }
+    return new Promise<Operations[K][1]>((resolve, reject) => {
+      this.pending.set(requestId, { resolve, reject });
+      this.connected ??= this.transport.connect(m => this.enqueue(m));
+      this.connected.then(() => {
+        if (!this.failure) {
+          return this.transport.send({ type: 'command', method, requestId, params } as Command);
+        }
+        return;
+      }).catch(error => this.enqueue({ type: 'disconnected', message: String(error) }));
+    });
+  }
+}
+
+export const BRIDGE = new InjectionToken<Bridge>('RecapStudio IPC', {
+  providedIn: 'root', factory: () => new Bridge(),
+});
+
+export async function connectNative(bridge: Bridge) {
+  if (!isTauri()) return;
+  const hello = await bridge.call('hello', { protocolVersion: 1 });
+  console.info('RecapStudio IPC', hello.protocolVersion);
+  bridge.events$.subscribe({ error: problem => console.error(problem) });
+}
