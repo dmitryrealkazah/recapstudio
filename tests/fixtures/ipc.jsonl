@@ -1,0 +1,23 @@
+{"type":"command","requestId":"q1","method":"hello","params":{"protocolVersion":1}}
+{"type":"response","requestId":"q1","result":{"protocolVersion":1}}
+{"type":"command","requestId":"q2","method":"validate","params":{"inputRevision":"v1"}}
+{"type":"response","requestId":"q2","result":{"inputRevision":"v1","phraseIds":["001","002","003","004"]}}
+{"type":"command","requestId":"q3","method":"preview","params":{"inputRevision":"v1","phraseId":"002"}}
+{"type":"command","requestId":"q4","method":"preview","params":{"inputRevision":"v1","phraseId":"003"}}
+{"type":"response","requestId":"q4","result":{"inputRevision":"v1","phraseId":"003","anchorMs":200}}
+{"type":"response","requestId":"q3","error":{"code":"previewUnavailable","stage":"preview","message":"Не удалось открыть запись","phraseId":"002"}}
+{"type":"command","requestId":"q5","method":"build","params":{"inputRevision":"v1"}}
+{"type":"response","requestId":"q5","result":{"runId":"r1"}}
+{"type":"event","runId":"r1","event":"progress","stage":"voice"}
+{"type":"event","runId":"r1","event":"completed","stage":"export","buildId":"b1"}
+{"type":"command","requestId":"q6","method":"report","params":{"buildId":"b1"}}
+{"type":"response","requestId":"q6","result":{"buildId":"b1","issues":[{"kind":"gap","phraseId":"003","startFrame":66,"endFrame":76,"reason":"Конфликт за кадры с репликой 004"}]}}
+{"type":"command","requestId":"q7","method":"build","params":{"inputRevision":"v1"}}
+{"type":"response","requestId":"q7","result":{"runId":"r2"}}
+{"type":"event","runId":"r2","event":"progress","stage":"selection","current":2,"total":4,"phraseId":"002"}
+{"type":"command","requestId":"q8","method":"stop","params":{"runId":"r2"}}
+{"type":"response","requestId":"q8","result":{"runId":"r2","accepted":true}}
+{"type":"event","runId":"r2","event":"stopped","stage":"selection"}
+{"type":"command","requestId":"q9","method":"build","params":{"inputRevision":"v1"}}
+{"type":"response","requestId":"q9","result":{"runId":"r3"}}
+{"type":"event","runId":"r3","event":"failed","stage":"voice","error":{"code":"invalidRecording","stage":"voice","message":"Запись повреждена","phraseId":"004"}}

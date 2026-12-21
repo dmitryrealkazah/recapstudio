@@ -1,0 +1,2 @@
+{"type":"command","requestId":"q0","method":"hello","params":{"protocolVersion":999}}
+{"type":"response","requestId":"q0","error":{"code":"incompatibleProtocol","stage":"hello","message":"Ожидалась версия протокола 1"}}

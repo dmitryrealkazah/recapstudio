@@ -9,3 +9,6 @@ dev = ["mypy>=1.15,<2", "pytest>=9,<10", "ruff>=0.14,<1"]
 
 [tool.mypy]
 strict = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
