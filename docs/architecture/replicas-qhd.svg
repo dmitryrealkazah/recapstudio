@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2560" height="1440" viewBox="0 0 1600 900" role="img" aria-labelledby="title description">
+  <title id="title">RecapStudio · Эскиз вкладки «Реплики»</title>
+  <desc id="description">Слева девять реплик и одна ошибка привязки файла. Справа сцена на перроне, таймкод фильма и отдельная запись диктора. Сборка недоступна до исправления ошибки.</desc>
+  <defs>
+    <style>
+      text {font-family:"Segoe UI","Liberation Sans",sans-serif;font-size:15px;fill:#e2e8ee}
+      .small {font-size:13px;fill:#a1acbc}
+      .label {font-size:12px;letter-spacing:1.5px;font-weight:bold;fill:#98a7b9}
+      .heading {font-size:19px;font-weight:bold}
+      .mono {font-family:Consolas,"Liberation Mono",monospace;font-size:14px}
+      .muted {fill:#a1acbc}
+      .accent {fill:#65e5c4}
+      .error {fill:#ff9c92}
+      .bold {font-weight:bold}
+      .border {stroke:#333c49;stroke-width:1;fill:none}
+      .button {fill:#242c36;stroke:#414b59}
+      .icon {fill:none;stroke:#c6d1de;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+    </style>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#4f7687"/><stop offset=".7" stop-color="#d8b8a0"/><stop offset="1" stop-color="#ffdc9e"/>
+    </linearGradient>
+    <linearGradient id="platform" x2="0" y2="1">
+      <stop stop-color="#728084"/><stop offset="1" stop-color="#273942"/>
+    </linearGradient>
+    <linearGradient id="train" x2="1" y2=".1">
+      <stop stop-color="#293b45"/><stop offset="1" stop-color="#b5ac96"/>
+    </linearGradient>
+    <g id="ok">
+      <circle r="9" fill="#204039"/><path d="M-4 0l3 3 5-6" stroke="#6cdbbc" stroke-width="1.8" fill="none"/>
+    </g>
+    <path id="play" d="M-5-8L8 0-5 8Z"/>
+    <g id="lamp">
+      <path d="M0 0V146M-25 0H25" stroke="#28393f" stroke-width="5"/>
+      <path d="M-26 3H26" stroke="#ffe2a6" stroke-width="4"/>
+    </g>
+    <g id="person">
+      <circle cy="-73" r="8"/><path d="M-9-64Q0-69 9-64L15-30 9-29 6 0H1L0-27-4 0H-10L-9-28-14-31Z"/>
+    </g>
+  </defs>
+  <rect width="1600" height="900" fill="#11151b"/>
+  <path fill="#191f27" d="M0 0H1600V119H0Z"/>
+  <path class="border" d="M0 68H1600M0 119H1600"/>
+  <g transform="translate(30 20)">
+    <rect width="29" height="29" rx="7" fill="#65e5c4"/>
+    <path d="M8 7H21M9 12L19 18 9 23Z" stroke="#132f2b" stroke-width="2.5" fill="#132f2b" stroke-linejoin="round"/>
+  </g>
+  <text x="70" y="41" class="heading">RecapStudio</text>
+  <path class="border" d="M208 18V50"/>
+  <path class="icon" d="M241 29l-5 5 5 5"/>
+  <text x="253" y="40" class="muted">Проекты</text>
+  <text x="337" y="40" class="muted">/</text>
+  <text x="361" y="40" class="bold">Последний поезд</text>
+  <circle cx="1274" cy="34" r="4" fill="#ff9c92"/>
+  <text x="1288" y="39" class="error">Исправить: 1 реплика</text>
+  <rect x="1455" y="15" width="115" height="38" rx="7" fill="#2c3c3e"/>
+  <text x="1512" y="40" text-anchor="middle" class="bold" style="fill:#93aaa9">Собрать</text>
+  <text x="32" y="100" class="muted">Материалы</text>
+  <text x="166" y="100" class="accent bold">Реплики</text>
+  <rect x="240" y="82" width="24" height="23" rx="6" fill="#492d31"/>
+  <text x="252" y="99" text-anchor="middle" class="error small bold">1</text>
+  <path d="M162 118H269" stroke="#65e5c4" stroke-width="3"/>
+  <text x="310" y="100" class="muted">Параметры</text>
+  <text x="448" y="100" class="muted">Сборки</text>
+  <text x="1569" y="100" text-anchor="end" class="small">Радиус поиска ±10 с</text>
+  <rect x="28" y="145" width="911" height="724" rx="10" fill="#191f27" stroke="#303946"/>
+  <rect x="959" y="145" width="613" height="724" rx="10" fill="#191f27" stroke="#303946"/>
+  <g transform="translate(48 165)">
+    <rect width="278" height="38" rx="6" fill="#11161d" stroke="#394350"/>
+    <circle cx="19" cy="17" r="6" class="icon"/>
+    <path d="M24 22l5 5" class="icon"/>
+    <text x="42" y="25" class="muted">Поиск по ID или тексту</text>
+    <rect x="295" y="11" width="16" height="16" rx="4" class="button"/>
+    <text x="320" y="25">С ошибками</text>
+    <rect x="487" width="154" height="38" rx="6" class="button"/>
+    <path class="icon" d="M515 18v9h-13V13h9M511 19l9-10m-7 0h7v7"/>
+    <text x="530" y="25">Открыть CSV</text>
+    <rect x="651" width="220" height="38" rx="6" class="button"/>
+    <path class="icon" d="M680 15a8 8 0 1 0 1 7m-1-12v6h-6"/>
+    <text x="694" y="25">Перечитать материалы</text>
+  </g>
+  <rect x="29" y="222" width="909" height="41" fill="#202731"/>
+  <g>
+    <text x="50" y="247" class="small bold">ID</text>
+    <text x="110" y="247" class="small bold">Ориентир в фильме</text>
+    <text x="291" y="247" class="small bold">Текст реплики</text>
+    <text x="599" y="247" class="small bold">Озвучка</text>
+    <text x="727" y="247" class="small bold">Длина</text>
+    <text x="819" y="247" class="small bold">Проверка</text>
+  </g>
+  <rect x="29" y="263" width="909" height="60" fill="#1e3838"/>
+  <rect x="29" y="263" width="3" height="60" fill="#65e5c4"/>
+  <path class="border" d="M29 323H938M29 383H938M29 443H938M29 503H938M29 563H938M29 623H938M29 683H938M29 743H938M29 803H938"/>
+  <g transform="translate(0 298)">
+    <text x="50" class="mono accent">001</text><text x="110" class="mono accent">00:12:10.000</text>
+    <text x="291" y="-10">На перроне Анна замечает мужчину<tspan x="291" dy="20">в сером пальто.</tspan></text>
+    <text x="599">001.wav</text><text x="727" class="mono">4,00 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 358)">
+    <text x="50" class="mono muted">002</text><text x="110" class="mono">00:03:41.500</text>
+    <text x="291" y="-10">Утром она уже видела его у своего<tspan x="291" dy="20">дома; теперь он идёт за ней.</tspan></text>
+    <text x="599">002.mp3</text><text x="727" class="mono">3,00 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 418)">
+    <text x="50" class="mono muted">003</text><text x="110" class="mono">00:12:18.200</text>
+    <text x="291">Она ускоряет шаг.</text>
+    <text x="599">003.wav</text><text x="727" class="mono">2,10 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 478)">
+    <text x="50" class="mono muted">004</text><text x="110" class="mono">00:12:26.040</text>
+    <text x="291" y="-10">У выхода с платформы раздаётся<tspan x="291" dy="20">телефонный звонок.</tspan></text>
+    <text x="599">004.wav</text><text x="727" class="mono">3,90 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 538)">
+    <text x="50" class="mono error">005</text><text x="110" class="mono">00:12:31.000</text>
+    <text x="291">На экране незнакомый номер.</text>
+    <text x="599" class="muted">—</text><text x="727" class="muted">—</text>
+    <rect x="807" y="-19" width="108" height="28" rx="6" fill="#492d31"/>
+    <text x="861" text-anchor="middle" class="small error bold">Нет записи</text>
+  </g>
+  <g transform="translate(0 598)">
+    <text x="50" class="mono muted">006</text><text x="110" class="mono">00:12:35.000</text>
+    <text x="291">Анна оборачивается.</text>
+    <text x="599">006.wav</text><text x="727" class="mono">2,25 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 658)">
+    <text x="50" class="mono muted">007</text><text x="110" class="mono">00:12:38.100</text>
+    <text x="291">Мужчина исчез в толпе.</text>
+    <text x="599">007.wav</text><text x="727" class="mono">2,50 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 718)">
+    <text x="50" class="mono muted">008</text><text x="110" class="mono">00:12:49.000</text>
+    <text x="291" y="-10">Она останавливается возле касс<tspan x="291" dy="20">и отвечает на звонок.</tspan></text>
+    <text x="599">008.mp3</text><text x="727" class="mono">3,80 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <g transform="translate(0 778)">
+    <text x="50" class="mono muted">009</text><text x="110" class="mono">00:12:55.800</text>
+    <text x="291">В трубке слышен шум поезда.</text>
+    <text x="599">009.wav</text><text x="727" class="mono">3,10 с</text><use xlink:href="#ok" x="843" y="-5"/>
+  </g>
+  <text x="50" y="841" class="muted">9 реплик   ·   8 записей найдено</text>
+  <text x="915" y="841" text-anchor="end" class="error">К ошибке в реплике 005  →</text>
+  <text x="981" y="185" class="heading">Сцена фильма</text>
+  <text x="1549" y="185" class="small" text-anchor="end">film.mkv</text>
+  <svg x="981" y="207" width="569" height="320" viewBox="0 0 569 320" overflow="hidden">
+    <rect width="569" height="320" fill="url(#sky)"/>
+    <circle cx="358" cy="159" r="31" fill="#ffe2ad"/>
+    <path fill="#5a676c" d="M190 160H268V148H282V152H322V171H340V162H385V141H423V129H464V152H569V219H192Z"/>
+    <path fill="url(#platform)" d="M0 194H569V320H0Z"/>
+    <path d="M345 195L2 320H18L350 195ZM383 195L543 320H562L389 195Z" fill="#d0b181"/>
+    <path d="M364 194L285 320M367 194L476 320M266 219H471M181 251H507M58 296H550" stroke="#3b5055" fill="none"/>
+    <path d="M0 15L317 165V205L0 316Z" fill="url(#train)"/>
+    <path d="M0 48L314 172V189L0 192Z" fill="#152833"/>
+    <path d="M0 207L317 194V197L0 235Z" fill="#c98156"/>
+    <path d="M25 81L130 119V170L25 162ZM152 128L214 149V174L152 171ZM227 154L265 166V177L227 175ZM275 168L301 176V181L275 178Z" fill="#f3c082"/>
+    <path d="M0 0H569V40L370 139 350 138 521 22 266 119 0 42Z" fill="#172832"/>
+    <path d="M314 0L496 85M479 0L342 121M538 0L459 77M200 12L521 23" stroke="#30414b" stroke-width="7"/>
+    <path d="M485 65L481 273H508L503 57L548 19 512 25 495 47 458 28 442 33ZM416 112L414 219H423L423 107Z" fill="#1c2d34"/>
+    <path d="M38 31L236 92M482 37L389 103" stroke="#ffdfa1" stroke-width="5"/>
+    <use xlink:href="#lamp" transform="translate(296 118) scale(.6)"/>
+    <use xlink:href="#lamp" transform="translate(327 146) scale(.38)"/>
+    <use xlink:href="#person" transform="translate(391 209) scale(.61)" fill="#2a3b42"/>
+    <use xlink:href="#person" transform="translate(323 210) scale(.44)" fill="#273338"/>
+    <use xlink:href="#person" transform="translate(354 204) scale(.36)" fill="#404946"/>
+    <path d="M218 320L231 265 248 264 252 320M274 320L261 270 276 265 299 320" fill="#121e28"/>
+    <path d="M244 127Q216 148 219 187L202 274Q247 292 289 268L270 146Z" fill="#8e4739"/>
+    <path d="M248 120Q275 117 284 158L302 222 287 229 255 170 260 271 230 280Z" fill="#b35c43"/>
+    <path d="M230 116Q215 76 251 69 281 69 282 102L288 108 280 112 277 124 259 123 248 139Z" fill="#d09572"/>
+    <path d="M278 85Q271 59 241 64 216 68 215 107L200 152Q219 147 232 159 257 145 259 102L267 89Z" fill="#20252c"/>
+    <path d="M233 164L201 233 215 246 246 199M250 150L279 226" stroke="#302a2b" stroke-width="7" fill="none"/>
+    <path d="M259 230L293 218 310 267 278 274Z" fill="#3b2b2b"/>
+    <path d="M0 0H569V15H0ZM0 305H569V320H0Z" fill="#0b1014"/>
+  </svg>
+  <path d="M984 557H1547" stroke="#53606e" stroke-width="4" stroke-linecap="round"/>
+  <path d="M984 557H1265" stroke="#65e5c4" stroke-width="4" stroke-linecap="round"/>
+  <path d="M1265 545V568" stroke="#65e5c4" stroke-width="2"/>
+  <circle cx="1265" cy="557" r="6" fill="#65e5c4"/>
+  <text x="981" y="585" class="mono muted">00:12:00.000</text>
+  <text x="1265" y="585" class="mono accent" text-anchor="middle">00:12:10.000</text>
+  <text x="1550" y="585" class="mono muted" text-anchor="end">00:12:20.000</text>
+  <rect x="981" y="605" width="48" height="38" rx="6" fill="#65e5c4"/>
+  <use xlink:href="#play" x="1005" y="624" fill="#12312b"/>
+  <rect x="1041" y="605" width="123" height="38" rx="6" class="button"/>
+  <path class="icon" d="M1062 632v-16l12 4-12 5"/>
+  <text x="1083" y="630">К метке</text>
+  <path class="icon" d="M1416 621h5l6-5v16l-6-5h-5ZM1431 620q5 4 0 8M1435 617q8 7 0 14"/>
+  <text x="1550" y="630" text-anchor="end">Звук фильма</text>
+  <path class="border" d="M981 665H1550"/>
+  <text x="981" y="696" class="label">РЕПЛИКА 001</text>
+  <text x="981" y="732" style="font-size:18px">На перроне Анна замечает мужчину в сером пальто.</text>
+  <rect x="981" y="769" width="569" height="74" rx="7" fill="#202833" stroke="#35404d"/>
+  <circle cx="1018" cy="806" r="20" fill="#343f4f"/>
+  <use xlink:href="#play" x="1019" y="806" fill="#dbe4ed"/>
+  <text x="1055" y="802" class="bold">Слушать диктора</text>
+  <text x="1055" y="824" class="small">001.wav</text>
+  <text x="1529" y="812" text-anchor="end" class="mono muted">00:00 / 00:04</text>
+</svg>
