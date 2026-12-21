@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 import wave
 import xml.etree.ElementTree as ET
 from fractions import Fraction
@@ -26,6 +27,8 @@ def test_ndf() -> None:
     assert s01.timecode(36, 24) == "01:00:01:12"
     assert s01.timecode(36, 25) == "01:00:01:11"
     assert s01.timecode(36, 30) == "01:00:01:06"
+    assert s01.timecode(77441, 24, start_hour=0) == "00:53:46:17"
+    assert s01.timecode(154881, 24, start_hour=0) == "01:47:33:09"
 
 
 def test_integer_rate_and_escaped_paths(tmp_path: Path) -> None:
@@ -174,3 +177,91 @@ def test_explicit_2997_125_mapping(
     with pytest.raises(ValueError, match="вне сетки"):
         s01.prepare(tmp_path / "broken", broken, map_2997_125=True)
     assert not (tmp_path / "broken/S01.xml").exists()
+    with pytest.raises(ValueError, match="вне сетки"):
+        s01.prepare(
+            tmp_path / "far-broken", broken, map_2997_125=True, far_starts=(60, 120)
+        )
+
+
+def test_far_limits(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="--source"):
+        s01.prepare(tmp_path / "bad", map_2997_125=True, far_starts=(60, 180))
+    with pytest.raises(ValueError, match="--map-2997-125"):
+        s01.prepare(tmp_path / "bad", tmp_path / "input.mkv", far_starts=(60, 180))
+    pts = list(range(240))
+    tick = Fraction(125, 2997)
+    for starts in ((-1, 180), (150, 180), (60, 181)):
+        with pytest.raises(ValueError, match="в пределах видео"):
+            s01.far_checks(starts, pts, tick)
+    frames, report = s01.far_checks((0, 180), pts, tick)
+    assert frames == [0, 1, 34, 35, 36, 179, 180, 181, 238, 239]
+    assert "frame-239.png source_NDF=00:00:09:23 PTS=239" in report
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Нужен FFmpeg"
+)
+def test_far_frames_and_neighbors(tmp_path: Path) -> None:
+    movie = tmp_path / "Номера 2997.mkv"
+    s01.ffmpeg(
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "gray",
+        "-video_size",
+        "160x90",
+        "-framerate",
+        "2997/125",
+        "-i",
+        "pipe:0",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        str(movie),
+        data=b"".join(s01.numbered_frame(i) for i in range(480)),
+    )
+    folder = tmp_path / "Дальние кадры"
+    s01.prepare(folder, movie, map_2997_125=True, far_starts=(240, 419))
+    root = ET.parse(folder / "S01.xml")
+    items = root.findall(".//video/track/clipitem")
+    assert [
+        tuple(int(item.findtext(k, "")) for k in ("start", "end", "in", "out"))
+        for item in items
+    ] == [(0, 36, 240, 276), (60, 120, 419, 479)]
+    assert items[0].findtext("file/duration") == "480"
+    assert items[0].findtext("file/pathurl") == movie.as_uri()
+    assert root.findtext(".//audio/track/clipitem/end") == "120"
+    with wave.open(str(folder / "Пробный диктор.wav")) as audio:
+        assert audio.getnframes() == 240240
+    report = (folder / "checks.txt").read_text(encoding="utf-8")
+    assert "V1=35 01:00:01:11 -> frame-275.png" in report
+    assert "V1=36 01:00:01:12 -> gap" in report
+    assert "V1=59 01:00:02:11 -> gap" in report
+    assert "V1=60 01:00:02:12 -> frame-419.png" in report
+    assert "frame-478.png source_NDF=00:00:19:22" in report
+    numbers = [239, 240, 241, 274, 275, 276, 418, 419, 420, 477, 478, 479]
+    paths = [folder / f"frame-{n}.png" for n in numbers]
+    assert set(paths) == set(folder.glob("*.png"))
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "-i",
+            "pipe:0",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ],
+        input=b"".join(p.read_bytes() for p in paths),
+    )
+    assert bytes(255 if v > 128 else 0 for v in raw) == b"".join(
+        s01.numbered_frame(n) for n in numbers
+    )

@@ -10,6 +10,7 @@ from pathlib import Path
 FPS = Fraction(24000, 1001)
 EXPERIMENTAL_RATE = Fraction(2997, 125)
 LENGTH = 120
+BASE_STARTS = (144, 24)
 SAMPLE_RATE = 48000
 DIGITS = (
     "111101101101111",
@@ -88,9 +89,11 @@ def probe(path: Path) -> bytes:
     )
 
 
-def timecode(offset: int, base: int) -> str:
+def timecode(offset: int, base: int, *, start_hour: int = 1) -> str:
     seconds, frames = divmod(offset, base)
-    return f"01:00:{seconds:02}:{frames:02}"
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours + start_hour:02}:{minutes:02}:{seconds:02}:{frames:02}"
 
 
 def fields(parent: ET.Element, **values: str | int) -> None:
@@ -99,7 +102,13 @@ def fields(parent: ET.Element, **values: str | int) -> None:
 
 
 def timeline(
-    source: Path, wav: Path, fps: Fraction, duration: int, width: int, height: int
+    source: Path,
+    wav: Path,
+    fps: Fraction,
+    duration: int,
+    width: int,
+    height: int,
+    starts: tuple[int, int] = BASE_STARTS,
 ) -> ET.Element:
     base = round(fps)
 
@@ -144,8 +153,8 @@ def timeline(
         )
         return file
 
-    film = clip(v1, "late", 0, 36, 144)
-    clip(v1, "early", 60, LENGTH, 24)
+    film = clip(v1, "late", 0, 36, starts[0])
+    clip(v1, "early", 60, LENGTH, starts[1])
     fields(film, name=source.name, pathurl=source.as_uri())
     rate(film)
     fields(film, duration=duration)
@@ -162,7 +171,7 @@ def timeline(
     return root
 
 
-def packet_count_on_grid(source: Path, tick: Fraction) -> int:
+def packet_pts_on_grid(source: Path, tick: Fraction) -> list[int]:
     packets = json.loads(
         subprocess.check_output(
             [
@@ -190,12 +199,46 @@ def packet_count_on_grid(source: Path, tick: Fraction) -> int:
     for index, value in enumerate(pts):
         if abs(value - pts[0] - index * step) > Fraction(1, 2):
             raise ValueError(f"PTS вне сетки 2997/125: кадр {index}, PTS {value}")
-    return len(pts)
+    return pts
+
+
+def far_checks(
+    starts: tuple[int, int], pts: list[int], tick: Fraction
+) -> tuple[list[int], str]:
+    middle, last = starts
+    if middle < 0 or middle + 36 > last or last + 60 > len(pts):
+        raise ValueError("Нужны два непересекающихся клипа по порядку в пределах видео")
+    boundaries = {0: middle, 35: middle + 35, 60: last, 119: last + 59}
+    frames = sorted(
+        {
+            frame + delta
+            for frame in boundaries.values()
+            for delta in (-1, 0, 1)
+            if 0 <= frame + delta < len(pts)
+        }
+    )
+    lines = [
+        f"frames={len(pts)} time_base={tick} source={EXPERIMENTAL_RATE} timeline={FPS} NDF"
+    ]
+    for offset in (0, 35, 36, 59, 60, 119):
+        frame = boundaries.get(offset)
+        target = "gap" if frame is None else f"frame-{frame}.png"
+        lines.append(f"V1={offset} {timecode(offset, 24)} -> {target}")
+    for frame in frames:
+        tc = timecode(frame, 24, start_hour=0)
+        lines.append(f"frame-{frame}.png source_NDF={tc} PTS={pts[frame]}")
+    return frames, "\n".join(lines) + "\n"
 
 
 def prepare(
-    folder: Path, source: Path | None = None, *, map_2997_125: bool = False
+    folder: Path,
+    source: Path | None = None,
+    *,
+    map_2997_125: bool = False,
+    far_starts: tuple[int, int] | None = None,
 ) -> None:
+    if far_starts is not None and (source is None or not map_2997_125):
+        raise ValueError("--far-starts требует --source и --map-2997-125")
     folder = folder.resolve()
     if any((p / ".git").exists() for p in folder.parents):
         raise ValueError("Нужна новая папка вне Git")
@@ -215,6 +258,8 @@ def prepare(
     if video["avg_frame_rate"] == "0/0":
         raise ValueError("Неизвестная частота видео")
     source_fps = Fraction(video["avg_frame_rate"])
+    frames = [24, 83, 144, 179, 180]
+    report = ""
     if map_2997_125:
         if (
             video["codec_name"] != "h264"
@@ -222,7 +267,11 @@ def prepare(
             or Fraction(video["r_frame_rate"]) != EXPERIMENTAL_RATE
         ):
             raise ValueError("--map-2997-125 требует H.264 с обеими частотами 2997/125")
-        duration = packet_count_on_grid(source, Fraction(video["time_base"]))
+        tick = Fraction(video["time_base"])
+        pts = packet_pts_on_grid(source, tick)
+        duration = len(pts)
+        if far_starts is not None:
+            frames, report = far_checks(far_starts, pts, tick)
         fps = FPS
     else:
         if source_fps == EXPERIMENTAL_RATE:
@@ -233,24 +282,32 @@ def prepare(
         duration = round(
             Fraction(video.get("duration") or info["format"]["duration"]) * fps
         )
-    if duration <= 180:
+    if far_starts is None and duration <= 180:
         raise ValueError("Нужен запас после кадра 179")
+    # n отсчитывается с начала декодирования в порядке показа, без перемотки и fps.
     ffmpeg(
+        "-xerror",
         "-i",
         str(source),
         "-map",
         "0:v:0",
         "-vf",
-        r"select=eq(n\,24)+eq(n\,83)+eq(n\,144)+eq(n\,179)+eq(n\,180)",
+        "select=" + "+".join(rf"eq(n\,{n})" for n in frames),
         "-frames:v",
-        "5",
+        str(len(frames)),
         "-fps_mode",
         "passthrough",
         "check-%d.png",
         cwd=folder,
     )
-    if not (folder / "check-5.png").is_file():
-        raise ValueError("Не удалось прочитать все контрольные кадры")
+    for index, frame in enumerate(frames, start=1):
+        png = folder / f"check-{index}.png"
+        if not png.is_file():
+            raise ValueError("Не удалось прочитать все контрольные кадры")
+        if far_starts is not None:
+            png.rename(folder / f"frame-{frame}.png")
+    if report:
+        (folder / "checks.txt").write_text(report, encoding="utf-8")
     wav = folder / "Пробный диктор.wav"
     samples = int(SAMPLE_RATE * LENGTH / fps)
     ffmpeg(
@@ -264,7 +321,15 @@ def prepare(
         "pcm_s16le",
         str(wav),
     )
-    root = timeline(source, wav, fps, duration, video["width"], video["height"])
+    root = timeline(
+        source,
+        wav,
+        fps,
+        duration,
+        video["width"],
+        video["height"],
+        far_starts or BASE_STARTS,
+    )
     ET.indent(root)
     xml = folder / "S01.xml"
     xml.write_bytes(
@@ -273,8 +338,11 @@ def prepare(
     )
     print(xml)
     print(f"source={source_fps} frames={duration} timeline={fps} NDF samples={samples}")
-    for offset in (0, 35, 36, 59, 60, 119, 120):
-        print(offset, timecode(offset, round(fps)))
+    if report:
+        print(report, end="")
+    else:
+        for offset in (0, 35, 36, 59, 60, 119, 120):
+            print(offset, timecode(offset, round(fps)))
 
 
 if __name__ == "__main__":
@@ -286,5 +354,17 @@ if __name__ == "__main__":
         action="store_true",
         help="только опыт: представить H.264 2997/125 в XML как 24000/1001 NDF",
     )
+    parser.add_argument(
+        "--far-starts",
+        type=int,
+        nargs=2,
+        metavar=("MIDDLE", "END"),
+        help="начальные кадры двух дальних клипов (от нуля), только с --source и --map-2997-125",
+    )
     args = parser.parse_args()
-    prepare(args.folder, args.source, map_2997_125=args.map_2997_125)
+    prepare(
+        args.folder,
+        args.source,
+        map_2997_125=args.map_2997_125,
+        far_starts=tuple(args.far_starts) if args.far_starts else None,
+    )
