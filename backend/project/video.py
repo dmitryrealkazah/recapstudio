@@ -47,6 +47,58 @@ class AdmittedVideo:
         return len(self.pts) / self.film.source.fps
 
 
+@dataclass(frozen=True)
+class AudioTrack:
+    index: int
+    language: str
+    title: str
+    is_default: bool
+
+
+# @requirement REQ-AUD-004
+def audio_tracks(path: Path) -> tuple[AudioTrack, ...]:
+    if not path.is_absolute() or path.suffix.lower() != ".mkv" or not path.is_file():
+        raise ValueError(f"Нужен доступный MKV: {path}")
+    data = _probe(
+        path,
+        "a",
+        "stream=index:stream_disposition=default:stream_tags=language,title",
+    )
+    streams = data.get("streams")
+    if not isinstance(streams, list):
+        raise TypeError("FFprobe не вернул список звуковых дорожек")
+    tracks = []
+    seen: set[int] = set()
+    for stream in streams:
+        if not isinstance(stream, dict):
+            raise TypeError("Неверное описание звуковой дорожки FFprobe")
+        index = stream.get("index")
+        disposition = stream.get("disposition")
+        tags = stream.get("tags", {})
+        if (
+            type(index) is not int
+            or index < 0
+            or index in seen
+            or not isinstance(disposition, dict)
+            or type(disposition.get("default")) is not int
+            or disposition["default"] not in (0, 1)
+            or not isinstance(tags, dict)
+            or not isinstance(tags.get("language", ""), str)
+            or not isinstance(tags.get("title", ""), str)
+        ):
+            raise ValueError("Неверные метаданные звуковой дорожки FFprobe")
+        seen.add(index)
+        tracks.append(
+            AudioTrack(
+                index,
+                tags.get("language", ""),
+                tags.get("title", ""),
+                bool(disposition["default"]),
+            )
+        )
+    return tuple(tracks)
+
+
 def _probe(path: Path, selector: str, entries: str, *options: str) -> dict[str, Any]:
     result = subprocess.run(
         [

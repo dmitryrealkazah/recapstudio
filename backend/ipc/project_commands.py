@@ -2,13 +2,36 @@
 
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from backend import recent
 from backend.cache import cache_size, clear_cache
-from backend.project import Draft, ProjectFile, create_project, open_project
+from backend.project import (
+    AudioProbe,
+    Draft,
+    ProjectFile,
+    create_project,
+    open_project,
+)
 
-METHODS = {"recent", "create", "open", "materials", "refresh", "cache", "clearCache"}
+METHODS = {
+    "recent",
+    "create",
+    "open",
+    "materials",
+    "refresh",
+    "cache",
+    "clearCache",
+    "audioTracks",
+}
+_OPTIONS = {
+    "mode": "mode",
+    "readingSpeed": "reading_speed",
+    "lineLimit": "line_limit",
+    "audioStream": "audio_stream",
+    "allowSilent": "allow_silent",
+}
 
 
 def _fields(params: dict[str, object], *keys: str) -> None:
@@ -43,6 +66,7 @@ def _cache(project: ProjectFile, *, clear: bool = False) -> dict[str, object]:
 class Session:
     current: ProjectFile | None = None
     revision = ""
+    probe: AudioProbe | None = None
 
     def _select(
         self, project: ProjectFile, *, remember: bool = False
@@ -54,6 +78,7 @@ class Session:
             except (OSError, ValueError, RuntimeError) as exc:
                 warning = f"Не удалось обновить недавние проекты: {exc}"
         self.current = project
+        self.probe = None
         self.revision = uuid4().hex
         draft = project.draft
         return {
@@ -64,6 +89,7 @@ class Session:
             "film": str(draft.film or ""),
             "csv": str(draft.csv or ""),
             "voiceDir": str(draft.voice_dir or ""),
+            **{key: getattr(draft, field) for key, field in _OPTIONS.items()},
             "unavailable": list(map(str, project.unavailable)),
             "cache": _cache(project),
             "warning": warning,
@@ -89,21 +115,80 @@ class Session:
         current = self.current
         if not current or params.get("inputRevision") != self.revision:
             raise ValueError("Проект изменился, откройте его заново")
+        # @requirement REQ-RUN-004
+        if method == "audioTracks":
+            _fields(params, "inputRevision", "film")
+            film = _text(params["film"])
+            self.probe = None
+            self.probe = AudioProbe.read(Path(film))
+            return {
+                "inputRevision": self.revision,
+                "film": film,
+                **({"audioChanged": True} if current.audio_changed(self.probe) else {}),
+                "tracks": [
+                    {
+                        "index": track.index,
+                        "language": track.language,
+                        "title": track.title,
+                        "isDefault": track.is_default,
+                    }
+                    for track in self.probe.tracks
+                ],
+            }
         if method == "materials":
-            _fields(params, "inputRevision", "film", "csv", "voiceDir", "radiusSeconds")
+            options = _OPTIONS if "mode" in params else {}
+            reconfirmed = params.get("audioReconfirmed", False)
+            if type(reconfirmed) is not bool:
+                raise TypeError("audioReconfirmed: нужно логическое значение")
+            confirmation = (
+                ("audioReconfirmed",)
+                if options and "audioReconfirmed" in params
+                else ()
+            )
+            _fields(
+                params,
+                "inputRevision",
+                "film",
+                "csv",
+                "voiceDir",
+                "radiusSeconds",
+                *options,
+                *confirmation,
+            )
+            # Как при чтении project.json, типы проверяет проект до записи.
+            settings: dict[str, Any] = {
+                field: params[key] for key, field in options.items()
+            }
+            voice = _source(params["voiceDir"])
+            if (
+                settings.get("mode", current.draft.mode) == "subtitles"
+                and voice is not None
+                and not voice.is_absolute()
+            ):
+                voice = current.draft.voice_dir
             updated = replace(
                 current.draft,
                 film=_source(params["film"]),
                 csv=_source(params["csv"]),
-                voice_dir=_source(params["voiceDir"]),
+                voice_dir=voice,
                 radius_seconds=_radius(params["radiusSeconds"]),
+                **settings,
             )
-            return self._select(current.save(updated))
+            probe = None
+            if options and (updated.allow_silent or updated.audio_stream is not None):
+                if self.probe is not None and self.probe.film == updated.film:
+                    probe = self.probe
+                elif (
+                    updated.film != current.draft.film
+                    or updated.allow_silent != current.draft.allow_silent
+                    or updated.audio_stream != current.draft.audio_stream
+                ):
+                    raise ValueError("Проверьте звуковые дорожки MKV заново")
+            return self._select(
+                current.save(updated, probe=probe, audio_reconfirmed=reconfirmed)
+            )
 
         _fields(params, "inputRevision")
         if method == "refresh":
-            reopened = open_project(current.path.parent)
-            if replace(reopened, unavailable=current.unavailable) != current:
-                raise ValueError("Проект изменился, откройте его заново")
-            return self._select(reopened)
+            return self._select(current.refresh())
         return _cache(current, clear=method == "clearCache")
