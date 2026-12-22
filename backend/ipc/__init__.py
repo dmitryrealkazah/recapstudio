@@ -4,7 +4,9 @@ import json
 import logging
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import TextIO, cast
 from uuid import uuid4
@@ -12,6 +14,7 @@ from uuid import uuid4
 from backend import models
 from backend.contracts import ModelVersion, ipc
 from backend.ipc import model_commands, project_commands
+from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +24,13 @@ type Build = Callable[
 ]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Attempt:
     run_id: str
     stop: Event
     model: ModelVersion | None
+    project: ProjectFile | None
+    published: bool = False
 
 
 def serve(
@@ -39,21 +44,42 @@ def serve(
     ready = False
     active: _Attempt | None = None
     worker: Thread | None = None
+    history_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="versions")
     projects = project_commands.Session()
 
     def write(message: ipc.Response | ipc.Event) -> None:
         print(json.dumps(message, ensure_ascii=False), file=output, flush=True)
 
+    # @requirement REQ-RUN-002
     def progress(event: ipc.Progress) -> None:
         with lock:
-            write(event)
+            if active and active.run_id == event["runId"]:
+                write(event)
 
     # @requirement REQ-RUN-003
-    def run_build(params: dict[str, object], run_id: str, stop: Event) -> Terminal:
-        assert build is not None
+    def run_build(params: dict[str, object], attempt: _Attempt) -> Terminal:
+        run_id, stop = attempt.run_id, attempt.stop
+
+        # @requirement REQ-RUN-005
+        def publish(pending: Path, final: Path) -> None:
+            with lock:
+                if active is not attempt or stop.is_set():
+                    raise InterruptedError("Экспорт отменён")
+                pending.rename(final)
+                attempt.published = True
+
         try:
+            if attempt.project is not None:
+                from backend import pipeline
+
+                return pipeline.build(attempt.project, run_id, stop, progress, publish)
+            assert build is not None
             return build(params, run_id, stop, progress)
         except Exception as exc:
+            if isinstance(exc, InterruptedError) and stop.is_set():
+                return ipc.Stopped(
+                    type="event", event="stopped", runId=run_id, stage="build"
+                )
             logger.exception("Ошибка обработчика сборки %s", run_id)
             return ipc.Failed(
                 type="event",
@@ -74,8 +100,9 @@ def serve(
                 attempt.model, attempt.run_id, attempt.stop, progress
             )
         else:
-            result = run_build(params, attempt.run_id, attempt.stop)
+            result = run_build(params, attempt)
         with lock:
+            # @requirement REQ-RUN-006
             active = None
             write(result)
 
@@ -112,12 +139,55 @@ def serve(
         elif not ready:
             fail("handshakeRequired", "Сначала согласуйте версию протокола")
         elif method == "stop":
-            if active and active.run_id == params.get("runId"):
+            if active and not active.published and active.run_id == params.get("runId"):
                 active.stop.set()
                 reply(runId=active.run_id, accepted=True)
             else:
                 fail("notRunning", "Нет такой активной операции")
+        elif method in ("versions", "transfer"):
+            if active and method == "transfer":
+                fail("busy", "Уже выполняется сборка или загрузка модели")
+                return
+            fields = params.copy()
+            build_id = fields.pop("buildId", None) if method == "transfer" else None
+            try:
+                project = projects.snapshot(fields)
+            except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                fail("projectError", f"Ошибка проекта: {exc}")
+                return
+            if method == "versions":
+
+                def read_versions(snapshot: ProjectFile) -> None:
+                    try:
+                        from backend import history
+
+                        versions = history.versions(snapshot)
+                    except Exception as exc:
+                        logger.exception("Ошибка чтения истории")
+                        with lock:
+                            fail("versionsFailed", str(exc) or type(exc).__name__)
+                    else:
+                        with lock:
+                            reply(versions=versions)
+
+                history_reader.submit(read_versions, project)
+                return
+            try:
+                if not isinstance(build_id, str) or not build_id:
+                    fail("invalidParams", "Укажите идентификатор сборки")
+                    return
+                from backend import history, resolve
+
+                # @requirement REQ-OUT-011
+                timeline = resolve.transfer(history.folder(project, build_id))
+            except Exception as exc:
+                logger.exception("Ошибка команды %s", method)
+                fail(f"{method}Failed", str(exc) or type(exc).__name__)
+            else:
+                # @requirement REQ-OUT-012
+                reply(timelineFile=str(timeline))
         elif method in project_commands.METHODS:
+            # @requirement REQ-UI-007
             if active and method != "recent":
                 fail("busy", "Уже выполняется сборка или загрузка модели")
                 return
@@ -148,15 +218,12 @@ def serve(
                     revision=active.model.revision,
                 )
             reply(**catalog)
-        elif method == "download" or (
-            method == "build"
-            and build is not None
-            and (accepts_build is None or accepts_build(params))
-        ):
+        elif method in ("download", "build"):
             if active:
                 fail("busy", "Уже выполняется сборка или загрузка модели")
                 return
             model = None
+            project = None
             if method == "download":
                 model = model_commands.selection(params)
                 if model is None:
@@ -165,7 +232,16 @@ def serve(
                         "Укажите только bundleId и revision комплекта из каталога",
                     )
                     return
-            active = _Attempt(uuid4().hex, Event(), model)
+            elif build is None or (accepts_build and not accepts_build(params)):
+                if projects.current is None:
+                    fail("notImplemented", "Операция build пока недоступна")
+                    return
+                try:
+                    project = projects.snapshot(params)
+                except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                    fail("projectError", f"Ошибка проекта: {exc}")
+                    return
+            active = _Attempt(uuid4().hex, Event(), model, project)
             worker = Thread(target=run, args=(active, params))
             worker.start()
             reply(runId=active.run_id)
@@ -192,7 +268,8 @@ def serve(
                 dispatch(cast(ipc.Command, command))
     finally:
         with lock:
-            if active:
+            if active and not active.published:
                 active.stop.set()
         if worker:
             worker.join()
+        history_reader.shutdown()
