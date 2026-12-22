@@ -41,10 +41,13 @@ def allocate(
     selected = choose(
         rows, source_fps, stop=stop, prior=previous.placements if previous else ()
     )
+    shift = 0
     # @requirement REQ-EDIT-009
     for row in rows:
         interval = row.interval
-        pid, cursor = interval.phrase_id, interval.start_frame
+        pid = interval.phrase_id
+        start = cursor = interval.start_frame + shift
+        end = interval.end_frame + shift
         for fragment, source in selected.get(pid, ()):
             # @requirement REQ-EDIT-003
             timeline = Frames(cursor, cursor + (source.end - source.start))
@@ -57,9 +60,10 @@ def allocate(
                 issues.append(Issue("identity", pid, timeline, match.evidence))
             cursor = timeline.end
         # @requirement REQ-EDIT-005
-        if cursor < interval.end_frame:
-            gap = Frames(cursor, interval.end_frame)
-            issues.append(
-                Issue("gap", pid, gap, _reason(row, cursor - interval.start_frame))
-            )
+        if cursor < end:
+            gap = Frames(cursor, end)
+            issues.append(Issue("gap", pid, gap, _reason(row, cursor - start)))
+        # @requirement REQ-SUB-010
+        elif cursor > end:
+            shift += cursor - end
     return Allocation(tuple(placements), tuple(issues))

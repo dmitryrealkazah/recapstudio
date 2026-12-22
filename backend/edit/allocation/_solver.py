@@ -42,7 +42,13 @@ def _retain(row: PhraseVariants, prior: list[Placement]) -> Variant:
         ):
             raise ValueError(f"Не совпадает прежний фрагмент: {pid}")
         covered += length
-    if variant.max_frames != covered or covered > _duration(row):
+    if variant.max_frames != covered or (
+        covered > _duration(row)
+        and (
+            not row.allow_extension
+            or covered != sum(f.min_frames for f in variant.fragments)
+        )
+    ):
         raise ValueError(f"Не совпадает прежнее покрытие: {pid}")
     return variant
 
@@ -76,7 +82,7 @@ def _groups(rows: Rows) -> list[list[PhraseVariants]]:
         tails = {
             (v.fragments[-1].candidate.shot_id, v.fragments[-1].candidate.available.end)
             for v in rows[i].variants
-            if v.max_frames == _duration(rows[i])
+            if v.max_frames >= _duration(rows[i])
         }
         for variant in rows[j].variants:
             if variant.fragments:
@@ -172,6 +178,7 @@ def _solve(
 ) -> dict[str, Cuts]:
     model = cp.CpModel()
     coverage: list[cp.IntVar] = []
+    extensions: list[cp.LinearExpr] = []
     joins = []
     pieces: dict[str, list[_Piece]] = {}
     strategies: list[tuple[list[cp.IntVar], list[cp.IntVar]]] = []
@@ -185,9 +192,15 @@ def _solve(
         pieces[row.interval.phrase_id] = current
         old = retained.get(row.interval.phrase_id)
         keep = None
+        target = _duration(row)
+        excess: list[cp.LinearExpr] = []
         for variant in sorted(row.variants, key=_order):
             used = model.new_bool_var("")
             choices.append(used)
+            # @requirement REQ-SUB-010
+            # Только обязательные ядра выбранного варианта могут выйти за цель.
+            if row.allow_extension and variant.min_frames > target:
+                excess.append((variant.min_frames - target) * used)
             if variant is old:
                 keep = used
             for index, f in enumerate(variant.fragments):
@@ -220,12 +233,13 @@ def _solve(
         previous = tails
         strategies.append((choices, positions))
         model.add_exactly_one(choices)
-        total = model.new_int_var(0, _duration(row), "")
-        model.add(total == sum(p.size for p in current))
+        total = model.new_int_var(0, target, "")
+        model.add(total == sum(p.size for p in current) - sum(excess))
+        extensions.extend(excess)
         # @requirement REQ-EDIT-007
         # Сумма прежних максимумов достижима только на исходных границах.
         if old is not None and keep is not None:
-            model.add(total >= old.max_frames + 1 - keep)
+            model.add(total >= min(target, old.max_frames) + 1 - keep)
         coverage.append(total)
 
     all_parts = [p for parts in pieces.values() for p in parts]
@@ -240,6 +254,7 @@ def _solve(
     # @requirement REQ-SEL-007
     objectives = (
         sum(coverage),
+        *((-sum(extensions),) if extensions else ()),
         -sum(p.size for p in all_parts if p.fragment.match.identity == "uncertain"),
         sum(p.size for p in all_parts if p.fragment.match.role == "direct"),
         # @requirement REQ-EDIT-008
@@ -259,7 +274,7 @@ def _solve(
             model.add_decision_strategy(positions, cp.CHOOSE_FIRST, cp.SELECT_MIN_VALUE)
         solver.parameters.search_branching = cp.FIXED_SEARCH
         solver.parameters.symmetry_level = 0
-        _optimal(model, solver, 6, stop)
+        _optimal(model, solver, len(objectives) + 1, stop)
     return {
         pid: tuple(
             (p.fragment, Frames(int(solver.value(p.start)), int(solver.value(p.end))))
@@ -290,7 +305,9 @@ def choose(
             if pid in by_phrase:
                 old = retained[pid] = _retain(row, by_phrase.pop(pid))
                 variants = tuple(
-                    v for v in row.variants if v is old or v.max_frames > old.max_frames
+                    v
+                    for v in row.variants
+                    if v is old or min(_duration(row), v.max_frames) > old.max_frames
                 )
                 row = replace(row, variants=variants)
             filtered.append(row)

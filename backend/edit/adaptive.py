@@ -126,29 +126,30 @@ def extend(
         pid = row.interval.phrase_id
         shots = tuple(_identify(c, starts) for c in current_candidates.get(pid, ()))
         selected = current_selections.get(pid, Selection((), ()))
+        if pid in gaps or not placed[pid]:
+            reserved = {p.candidate_id for p in placed[pid]}
+            if reserved:
+                shots, selected = _rename(shots, selected, reserved)
+            row = variants_for_interval(
+                row.interval,
+                row.anchor_ms,
+                shots,
+                selected,
+                allow_extension=row.allow_extension,
+            )
         if placed[pid]:
             keep, old, approved = _keep(
                 placed[pid], old_candidates[pid], old_selections[pid], starts
             )
-            shots, selected = _rename(shots, selected, {c.candidate_id for c in old})
             # Не передаём старые ядра в T13: их нельзя комбинировать с новыми.
-            variants = (
-                variants_for_interval(
-                    row.interval, row.anchor_ms, shots, selected
-                ).variants
-                if pid in gaps
-                else ()
-            )
-            updated.append(replace(row, variants=(*variants, keep), empty_reason=None))
+            variants = row.variants if pid in gaps else ()
+            row = replace(row, variants=(*variants, keep), empty_reason=None)
             shots = old + shots
             selected = Selection(
                 approved.matches + selected.matches,
                 approved.sequences + selected.sequences,
             )
-        else:
-            updated.append(
-                variants_for_interval(row.interval, row.anchor_ms, shots, selected)
-            )
+        updated.append(row)
         candidates[pid] = shots
         if shots:
             selections[pid] = selected

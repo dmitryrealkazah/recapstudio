@@ -61,6 +61,7 @@ class PhraseVariants:
     anchor_ms: int
     variants: tuple[Variant, ...]
     empty_reason: EmptyReason | None
+    allow_extension: bool = False
 
     @property
     def max_coverage(self) -> int:
@@ -94,7 +95,10 @@ def phrase_intervals(
 
 
 def _options(
-    candidates: tuple[Candidate, ...], selection: Selection, duration: int
+    candidates: tuple[Candidate, ...],
+    selection: Selection,
+    duration: int,
+    allow_extension: bool,
 ) -> tuple[Variant, ...]:
     by_id = {c.candidate_id: c for c in candidates}
     by_shot = {c.shot_id: c.available for c in candidates}
@@ -143,9 +147,11 @@ def _options(
     result = [Variant((), 0, 0)]
     for order in orders:
         minimum = sum(_length(matches[cid].core) for cid in order)
-        spare = duration - minimum
-        if spare < 0:
+        # @requirement REQ-SUB-010
+        if minimum > duration and not allow_extension:
             continue
+        limit = max(duration, minimum)
+        spare = limit - minimum
         # Каждый фрагмент может занять весь остаток, но только за счёт других.
         fragments = tuple(
             Fragment(
@@ -155,7 +161,7 @@ def _options(
             )
             for cid in order
         )
-        maximum = min(duration, sum(f.max_frames for f in fragments))
+        maximum = min(limit, sum(f.max_frames for f in fragments))
         result.append(Variant(fragments, minimum, maximum))
     return tuple(result)
 
@@ -195,6 +201,7 @@ def variants_for_intervals(
             phrase.anchor_ms,
             candidates[phrase.phrase_id],
             selections.get(phrase.phrase_id, Selection((), ())),
+            allow_extension=isinstance(phrase, TextPhrase),
         )
         for phrase, interval in zip(phrases, intervals, strict=True)
     )
@@ -205,8 +212,12 @@ def variants_for_interval(
     anchor_ms: int,
     shots: tuple[Candidate, ...],
     selection: Selection,
+    *,
+    allow_extension: bool = False,
 ) -> PhraseVariants:
-    options = _options(shots, selection, interval.end_frame - interval.start_frame)
+    options = _options(
+        shots, selection, interval.end_frame - interval.start_frame, allow_extension
+    )
     reason: EmptyReason | None = None
     if not shots:
         reason = "no_candidates"
@@ -214,4 +225,4 @@ def variants_for_interval(
         reason = "no_match"
     elif len(options) == 1:
         reason = "core_too_long"
-    return PhraseVariants(interval, anchor_ms, options, reason)
+    return PhraseVariants(interval, anchor_ms, options, reason, allow_extension)
