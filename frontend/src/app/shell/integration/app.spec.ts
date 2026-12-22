@@ -491,15 +491,70 @@ it('требует явный радиус и отправляет все тек
   input('initial', '1,5');
   click('Создать');
   await vi.waitFor(() => expect(root.querySelector('#film')).not.toBeNull());
-  expect(commands.at(-1)).toMatchObject({ method: 'create', params: { radiusSeconds: 1.5 } });
+  expect(commands.at(-1)).toMatchObject({ method: 'create', params: { radiusSeconds: 1.5, adaptiveSearch: false } });
   const paths = { film: 'D:\\Ф.mkv', csv: 'D:\\Р.csv', voiceDir: 'D:\\Диктор' };
   for (const [id, value] of Object.entries(paths)) input(id, value);
   expect(button('Очистить кэш').disabled).toBe(true);
   expect(button('← Недавние').disabled).toBe(true);
   click('Сохранить');
   await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({
-    method: 'materials', params: { ...paths, inputRevision: 'v1', radiusSeconds: 1.5 },
+    method: 'materials', params: { ...paths, inputRevision: 'v1', radiusSeconds: 1.5, adaptiveSearch: false },
   }));
+});
+
+// @verifies REQ-SEL-004
+it('сбрасывает выбор при отмене создания и создаёт адаптивный проект без ввода радиуса', async () => {
+  const { root, click, input, commands, fixture } = await setup();
+  const toggle = () => root.querySelector<HTMLInputElement>('.panel input[type=checkbox]')!;
+  click('＋ Создать проект');
+  toggle().click();
+  click('Отмена');
+  click('＋ Создать проект');
+  expect(toggle().checked).toBe(false);
+  input('name', 'Фильм');
+  input('directory', project.path);
+  toggle().click();
+  fixture.detectChanges();
+  expect(root.querySelector('#initial')).toBeNull();
+  expect(root.textContent).toContain('±15 → ±30 → ±60 → ±120 с');
+  click('Создать');
+  await vi.waitFor(() => expect(root.querySelector('#film')).not.toBeNull());
+  expect(commands.at(-1)).toMatchObject({ method: 'create', params: { adaptiveSearch: true, radiusSeconds: 15 } });
+  click('Параметры');
+  expect(toggle().checked).toBe(true);
+  expect(root.querySelector('#radius')).toBeNull();
+  toggle().click();
+  fixture.detectChanges();
+  input('radius', '9');
+  click('Сохранить');
+  await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({
+    method: 'materials', params: { adaptiveSearch: false, radiusSeconds: 9 },
+  }));
+});
+
+// @verifies REQ-SEL-004
+it('отменяет смену поиска и блокирует переключатель до ответа на сохранение', async () => {
+  const { open, root, click, input, commands, fixture, button, reply } = await setup(project, true);
+  await open();
+  click('Параметры');
+  const toggle = root.querySelector<HTMLInputElement>('.panel input[type=checkbox]')!;
+  toggle.click();
+  fixture.detectChanges();
+  expect(button('← Недавние').disabled).toBe(true);
+  click('Отменить правки');
+  expect(toggle.checked).toBe(false);
+  expect(root.querySelector<HTMLInputElement>('#radius')!.value).toBe('2');
+  input('radius', '');
+  expect(button('Сохранить').disabled).toBe(true);
+  toggle.click();
+  fixture.detectChanges();
+  click('Сохранить');
+  expect(toggle.disabled).toBe(true);
+  const params = { adaptiveSearch: true, radiusSeconds: 15 };
+  await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({ method: 'materials', params }));
+  reply(commands.at(-1)!, { ...project, ...params });
+  await vi.waitFor(() => expect(fixture.componentInstance.dirty()).toBe(false));
+  expect(toggle.checked).toBe(true);
 });
 
 // @verifies REQ-CACHE-008
@@ -741,6 +796,27 @@ it('фильтрует замечания и копирует стартовый
   click('Копировать начало');
   expect(writeText).toHaveBeenLastCalledWith('01:00:06;00');
   await vi.waitFor(() => expect(root.textContent).toContain('Скопировано: 01:00:06;00'));
+});
+
+// @verifies REQ-HIST-004
+// @verifies REQ-HIST-005
+it('показывает только выполненные проходы версии и суммарный кэш независимо от настроек проекта', async () => {
+  const { open, click, root, fixture } = await setup(ready, false, [
+    { ...version, radiusSeconds: 15, searchPasses: [[15, 11], [30, 2]] },
+    { ...version, buildId: 'fixed', searchPasses: [] },
+  ]);
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(root.textContent).toContain('Адаптивный поиск'));
+  for (const text of ['±15 с — 11', '±30 с — 2', 'Оценки из кэша: 3 (сумма по проходам)']) {
+    expect(root.textContent).toContain(text);
+  }
+  expect(root.textContent).not.toContain('±60');
+  root.querySelectorAll<HTMLButtonElement>('.version')[1].click();
+  fixture.detectChanges();
+  expect(root.textContent).toContain('Радиус 61 с');
+  expect(root.textContent).not.toContain('Адаптивный поиск');
+  expect(root.textContent).not.toContain('сумма по проходам');
 });
 
 // @verifies REQ-HIST-004

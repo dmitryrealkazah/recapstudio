@@ -124,7 +124,7 @@ it('передаёт пути материалов локального прое
     const saved: Operations['materials'][1] = await bridge.call('materials', params);
     expect(saved.inputRevision).not.toBe(inputRevision);
     const expected: Operations['materials'][1] = {
-      ...params, inputRevision: expect.any(String), path, name: 'Фильм', unavailable: [params.csv],
+      ...params, adaptiveSearch: false, inputRevision: expect.any(String), path, name: 'Фильм', unavailable: [params.csv],
       cache: { bytes: 0, errors: [] }, warning: '',
     };
     expect(saved).toEqual(expected);

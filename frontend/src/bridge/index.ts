@@ -27,8 +27,9 @@ export type SubtitlePreview = Revision & {
   })[];
 };
 type CacheReport = { bytes: number | null; errors: string[] };
-export type Project = Revision & Sources & Settings & {
-  path: string; name: string; radiusSeconds: number; unavailable: string[];
+type SearchSettings = { radiusSeconds: number; adaptiveSearch?: boolean };
+export type Project = Revision & Sources & Settings & SearchSettings & {
+  path: string; name: string; unavailable: string[];
   cache: CacheReport; warning: string;
 };
 export type Recent = { path: string; name: string; openedAt: string; available: boolean };
@@ -38,6 +39,7 @@ export type Version = Build & {
   publishedAt: string; folder: string; mode: Settings['mode']; durationSeconds: number;
   fps: string; totalMs: number; stageMs: Record<string, number>; cachedPhrases: number;
   qwenRequests: number; gapFrames: number; radiusSeconds: number; analysis: Analysis;
+  searchPasses?: [radiusSeconds: number, phraseCount: number][];
   readingSpeed: number | null; lineLimit: number | null; audioTrack: string | null;
   timelineFile: string | null;
   issues: (Issue & {
@@ -59,9 +61,9 @@ export type ModelEntry = Model & {
 export type Operations = {
   hello: [{ protocolVersion: number }, { protocolVersion: number }];
   recent: [Empty, { projects: Recent[] }];
-  create: [{ path: string; name: string; radiusSeconds: number }, Project];
+  create: [SearchSettings & { path: string; name: string }, Project];
   open: [{ path: string }, Project];
-  materials: [Revision & Sources & MaterialSettings & { radiusSeconds: number }, Project];
+  materials: [Revision & Sources & MaterialSettings & SearchSettings, Project];
   audioTracks: [Revision & { film: string }, Revision & {
     film: string; tracks: AudioTrack[]; audioChanged?: boolean;
   }];

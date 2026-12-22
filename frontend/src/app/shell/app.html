@@ -81,10 +81,10 @@
       </nav>
       @if (dirty()) {
         <div class="row edits">
-          <span>{{ analysis.error() || (!seconds(radius()) ? 'Исправьте радиус в параметрах' : draft.invalid() ?
+          <span>{{ analysis.error() || (!searchRadius() ? 'Исправьте радиус в параметрах' : draft.invalid() ?
             'Исправьте настройки субтитров в материалах' : 'Несохранённые пути и параметры') }}</span>
           <button [disabled]="locked()" (click)="restore(p)">Отменить правки</button>
-          <button class="primary" [disabled]="locked() || !seconds(radius()) || draft.invalid() || !!analysis.error()" (click)="save()">Сохранить</button>
+          <button class="primary" [disabled]="locked() || !searchRadius() || draft.invalid() || !!analysis.error()" (click)="save()">Сохранить</button>
         </div>
       }
       @switch (tab()) {
@@ -94,10 +94,16 @@
         }
         @case ('Параметры') {
           <section class="panel">
-            <label for="radius">Радиус поиска, с</label>
-            <input id="radius" #radiusInput inputmode="decimal" [value]="radius()" [disabled]="locked()"
-              [attr.aria-invalid]="!seconds(radius())" (input)="radius.set(radiusInput.value)" />
-            <p>Одинаково до и после ориентира для всех реплик. Введите число больше нуля.</p>
+            <label><input type="checkbox" #adaptiveInput [checked]="adaptive()" [disabled]="locked()"
+              (change)="adaptive.set(adaptiveInput.checked)" /> Адаптивный поиск</label>
+            @if (adaptive()) {
+              <p>{{ adaptiveHint }}</p>
+            } @else {
+              <label for="radius">Радиус поиска, с</label>
+              <input id="radius" #radiusInput inputmode="decimal" [value]="radius()" [disabled]="locked()"
+                [attr.aria-invalid]="!searchRadius()" (input)="radius.set(radiusInput.value)" />
+              <p>Одинаково до и после ориентира для всех реплик. Введите число больше нуля.</p>
+            }
           </section>
           <section class="panel">
             <h2>Модель подбора</h2>
@@ -167,15 +173,21 @@
               </div>
               <small>{{ mode === 'create' ? 'В папке будет создан project.json.' : 'Укажите папку с project.json.' }}</small>
               @if (mode === 'create') {
-                <label for="initial">Радиус поиска, с</label>
-                <input required id="initial" #initial inputmode="decimal" [disabled]="locked()"
-                  [value]="initialRadius()" (input)="initialRadius.set(initial.value)" />
-                <small>Больше нуля. До и после ориентира каждой реплики.</small>
+                <label><input type="checkbox" #initialToggle [checked]="initialAdaptive()" [disabled]="locked()"
+                  (change)="initialAdaptive.set(initialToggle.checked)" /> Адаптивный поиск</label>
+                @if (initialAdaptive()) {
+                  <small>{{ adaptiveHint }}</small>
+                } @else {
+                  <label for="initial">Радиус поиска, с</label>
+                  <input required id="initial" #initial inputmode="decimal" [disabled]="locked()"
+                    [value]="initialRadius()" (input)="initialRadius.set(initial.value)" />
+                  <small>Больше нуля. До и после ориентира каждой реплики.</small>
+                }
               }
               <div class="row submit">
                 <button type="button" [disabled]="locked()" (click)="begin(null)">Отмена</button>
                 <button class="primary" [disabled]="locked() || !directory().trim() ||
-                  (mode === 'create' && (!name().trim() || !seconds(initialRadius())))">
+                  (mode === 'create' && (!name().trim() || (!initialAdaptive() && !seconds(initialRadius()))))">
                   {{ mode === 'create' ? 'Создать' : 'Открыть' }}
                 </button>
               </div>

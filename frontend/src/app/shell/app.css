@@ -37,6 +37,7 @@ main { padding: clamp(1rem, 2vw, 2.5rem) 3vw; margin: auto; }
 .panel { padding: 1.35rem; margin-bottom: 1rem; }
 label { display: block; margin: .9rem 0 .4rem; }
 input[inputmode=decimal] { max-width: 10rem; display: block; }
+input[type=checkbox] { width: auto; accent-color: #65e5c4; }
 .submit { margin-top: 1.3rem; justify-content: flex-end; }
 .identity { flex: 1; }
 .title { flex-wrap: wrap; }

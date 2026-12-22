@@ -26,12 +26,21 @@
       </div>
     }
     <p>Всего: {{ v.totalMs }} мс · {{ stages(v) }}</p>
-    <p>Оценки из кэша: {{ v.cachedPhrases }} · Запросы к Qwen: {{ v.qwenRequests }} ·
+    <!-- @requirement REQ-HIST-005 -->
+    @if (v.searchPasses?.length) {
+      <p>Адаптивный поиск · Число реплик в каждом проходе:
+        @for (pass of v.searchPasses; track $index) {
+          <span>±{{ pass[0] }} с — {{ pass[1] }}{{ $last ? '' : '; ' }}</span>
+        }
+      </p>
+    }
+    <!-- @requirement REQ-HIST-004 -->
+    <p>Оценки из кэша: {{ v.cachedPhrases }}{{ v.searchPasses?.length ? ' (сумма по проходам)' : '' }} · Запросы к Qwen: {{ v.qwenRequests }} ·
       Пробелы на V1: {{ gaps(v) }} с ({{ v.gapFrames }} кадр. при {{ v.fps }} кадр/с)</p>
     <!-- @requirement REQ-HIST-005 -->
     @let a = v.analysis;
     <details>
-      <summary>Параметры версии · Радиус {{ v.radiusSeconds }} с · {{ a.model.bundle_id }}</summary>
+      <summary>Параметры версии · {{ v.searchPasses?.length ? 'Адаптивный поиск' : 'Радиус ' + v.radiusSeconds + ' с' }} · {{ a.model.bundle_id }}</summary>
       <p>Ревизия: {{ a.model.revision }} · Выборка: {{ a.sampling === 'dense' ? 'плотная' : 'фиксированная' }} ·
         {{ a.image_long_side_px }} пикс. · Кадров на план: {{ a.images_per_shot }} · В запросе: {{ a.max_images_per_request }}</p>
       <p>Контекст: {{ a.context_tokens }} · Ответ: {{ a.reply_tokens }} · Температура: {{ a.temperature }} ·

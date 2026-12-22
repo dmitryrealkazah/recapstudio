@@ -49,12 +49,18 @@ export class App {
   readonly directory = signal('');
   readonly name = signal('');
   readonly initialRadius = signal('');
+  readonly initialAdaptive = signal(false);
   readonly project = signal<Project | null>(null);
   readonly draft = inject(Draft);
   readonly radius = signal('');
+  // @requirement REQ-SEL-004
+  readonly adaptive = signal(false);
+  readonly adaptiveHint = 'Расширяем поиск только для реплик, которым не хватило кадров: ±15 → ±30 → ±60 → ±120 с. Для полностью покрытых реплик сохраняем подбор.';
+  readonly searchRadius = computed(() => this.adaptive() ? 15 : positive(this.radius()));
   readonly dirty = computed(() => {
     const p = this.project();
-    return !!p && (this.draft.dirty() || this.analysis.dirty() || String(p.radiusSeconds) !== this.radius());
+    return !!p && (this.draft.dirty() || this.analysis.dirty() || !!p.adaptiveSearch !== this.adaptive() ||
+      (!this.adaptive() && String(p.radiusSeconds) !== this.radius()));
   });
   readonly blocked = computed(() => {
     const p = this.project();
@@ -132,6 +138,7 @@ export class App {
     this.directory.set('');
     this.name.set('');
     this.initialRadius.set('');
+    this.initialAdaptive.set(false);
     this.start.set(mode);
   }
 
@@ -157,7 +164,8 @@ export class App {
     this.run(async () => {
       const project = create
         ? await this.bridge.call('create', {
-            path, name: this.name(), radiusSeconds: this.seconds(this.initialRadius()),
+            path, name: this.name(), adaptiveSearch: this.initialAdaptive(),
+            radiusSeconds: this.initialAdaptive() ? 15 : this.seconds(this.initialRadius()),
           })
         : await this.bridge.call('open', { path });
       this.restore(project);
@@ -173,13 +181,14 @@ export class App {
     this.build.reset();
     this.draft.restore(project);
     this.radius.set(String(project.radiusSeconds));
+    this.adaptive.set(project.adaptiveSearch ?? false);
     this.error.set('');
   }
 
   // @requirement REQ-PRJ-001
   save() {
     const current = this.project();
-    if (!current || this.draft.invalid() || this.analysis.error() || !this.seconds(this.radius())) return;
+    if (!current || this.draft.invalid() || this.analysis.error() || !this.searchRadius()) return;
     this.run(async () => {
       const { inputRevision } = current;
       if (this.dirty() && !this.draft.audioError()) await this.draft.probe();
@@ -187,7 +196,7 @@ export class App {
         ? await this.bridge.call('materials', {
             inputRevision, ...this.draft.sources(), ...this.draft.settings(),
             ...(this.analysis.value() && { analysis: this.analysis.value() }),
-            radiusSeconds: this.seconds(this.radius()),
+            radiusSeconds: this.searchRadius(), adaptiveSearch: this.adaptive(),
           })
         : await this.bridge.call('refresh', { inputRevision });
       this.restore({ ...result, warning: current.warning });
