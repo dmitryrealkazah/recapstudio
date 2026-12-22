@@ -1,0 +1,57 @@
+<section>
+  <h2>История сборок</h2>
+  @if (loading()) { <p role="status">Чтение отчётов…</p> }
+  @for (v of versions(); track v.buildId) {
+    <button class="version" [attr.aria-pressed]="v === selected()" (click)="select(v)">
+      {{ date(v.publishedAt) }} · {{ duration(v.durationSeconds) }} с
+      <small>{{ v.mode === 'subtitles' ? 'С субтитрами' : 'С диктором' }} · {{ v.buildId }}</small>
+    </button>
+  } @empty {
+    @if (!loading() && !error()) { <p>Пока нет опубликованных версий.</p> }
+  }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  @if (copied()) { <p class="accent" role="status">Скопировано: {{ copied() }}</p> }
+</section>
+@if (selected(); as v) {
+  <section>
+    <h2>Версия {{ v.buildId }}</h2>
+    <div class="row"><button (click)="open(v)">Открыть папку</button>{{ v.folder }}</div>
+    @if (v.timelineFile) { <p>Таймлайн: {{ v.timelineFile }}</p> }
+    <!-- @requirement REQ-HIST-006 -->
+    @if (v.mode === 'subtitles') {
+      <p>С субтитрами · {{ v.readingSpeed }} знаков/с · до {{ v.lineLimit }} знаков в строке · {{ v.audioTrack || 'Без звука' }}</p>
+      <div class="row">
+        <button class="primary" [disabled]="locked()" (click)="transfer.send(revision(), v.buildId)">Передать в Resolve</button>
+        Откройте целевой проект в Resolve Studio и разрешите локальный доступ скриптов.
+      </div>
+    }
+    <p>Всего: {{ v.totalMs }} мс · {{ stages(v) }}</p>
+    <p>Оценки из кэша: {{ v.cachedPhrases }} · Запросы к Qwen: {{ v.qwenRequests }} ·
+      Пробелы на V1: {{ gaps(v) }} с ({{ v.gapFrames }} кадр. при {{ v.fps }} кадр/с)</p>
+    <!-- @requirement REQ-HIST-005 -->
+    @let a = v.analysis;
+    <details>
+      <summary>Параметры версии · Радиус {{ v.radiusSeconds }} с · {{ a.model.bundle_id }}</summary>
+      <p>Ревизия: {{ a.model.revision }} · Выборка: {{ a.sampling === 'dense' ? 'плотная' : 'фиксированная' }} ·
+        {{ a.image_long_side_px }} пикс. · Кадров на план: {{ a.images_per_shot }} · В запросе: {{ a.max_images_per_request }}</p>
+      <p>Контекст: {{ a.context_tokens }} · Ответ: {{ a.reply_tokens }} · Температура: {{ a.temperature }} ·
+        top_p: {{ a.top_p }} · seed: {{ a.seed }}</p>
+    </details>
+    <!-- @requirement REQ-HIST-002 -->
+    <div class="row">
+      <h2>Замечания</h2>
+      <button [attr.aria-pressed]="!filter()" (click)="filter.set('')">Все</button>
+      @for (item of filters; track item[0]) {
+        <button [attr.aria-pressed]="filter() === item[0]" (click)="filter.set(item[0])">{{ item[1] }}</button>
+      }
+    </div>
+    @for (issue of issues(); track $index) {
+      <article class="row">
+        <strong>{{ kinds[issue.kind] }} · ID {{ issue.phraseId }}</strong>
+        <span class="time">{{ issue.startTimecode }} — {{ issue.endTimecode }}</span>
+        <button (click)="copy(issue.startTimecode)">Копировать начало</button>
+        {{ issue.reason }}
+      </article>
+    } @empty { <p>Нет замечаний по выбранному фильтру.</p> }
+  </section>
+}

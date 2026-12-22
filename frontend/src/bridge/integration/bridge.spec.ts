@@ -102,17 +102,24 @@ it('отклоняет запрос при обрыве связи', async () =>
 });
 
 // @verifies REQ-PRJ-001
+// @verifies REQ-MDL-004
 it('передаёт пути материалов локального проекта в процесс Python', async () => {
   const { bridge, close } = python('tests.integration.test_project_ipc');
   try {
     await bridge.call('hello', { protocolVersion: 1 });
     const { projects: [{ path }] } = await bridge.call('recent', {});
-    const { inputRevision } = await bridge.call('open', { path });
+    const { inputRevision, analysis } = await bridge.call('open', { path });
+    expect(analysis).toMatchObject({
+      model: { bundle_id: 'Qwen/Qwen3-VL-8B-Instruct-GGUF' },
+      sampling: 'dense', image_long_side_px: 512, images_per_shot: 3, max_images_per_request: 12,
+      context_tokens: 8192, reply_tokens: 1536, temperature: 0, top_p: 1,
+    });
     const base = path + (process.platform === 'win32' ? '\\' : '/');
     const params = {
       mode: 'narration' as const, readingSpeed: 15, lineLimit: 42, audioStream: null, allowSilent: false,
       inputRevision, film: base + 'фильм.mkv', csv: base + 'план.csv',
       voiceDir: base + 'Диктор', radiusSeconds: 3.5,
+      analysis: { ...analysis!, sampling: 'fixed' as const, seed: 19 },
     };
     const saved: Operations['materials'][1] = await bridge.call('materials', params);
     expect(saved.inputRevision).not.toBe(inputRevision);

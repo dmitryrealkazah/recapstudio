@@ -8,14 +8,17 @@ import { Draft, positive } from './materials/draft';
 import { Phrases } from './phrases/phrases';
 import { Models } from './models/models';
 import { Vertical } from './vertical/vertical';
+import { AnalysisDraft, AnalysisSettings } from './models/settings';
+import { BuildRun } from './run/run';
+import { Builds, Transfer } from './builds/builds';
 
 type Screen = 'projects' | 'models' | 'testing';
 type Picker = keyof Sources | 'directory';
 
 @Component({
   selector: 'app-root',
-  imports: [Tag, Materials, Models, Vertical, Phrases],
-  providers: [Draft],
+  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds],
+  providers: [Draft, AnalysisDraft, BuildRun, Transfer],
   templateUrl: './shell/app.html',
   styleUrls: ['./shell/controls.css', './shell/app.css'],
 })
@@ -29,10 +32,15 @@ export class App {
   readonly connectionError = signal('');
   readonly error = signal('');
   readonly pending = signal(false);
+  readonly analysis = inject(AnalysisDraft);
+  readonly build = inject(BuildRun);
+  readonly transfer = inject(Transfer);
+  readonly occupied = computed(() => this.pending() || this.build.active() || this.transfer.pending());
   readonly downloading = computed(() => !!this.models()?.attempt());
   readonly building = computed(() => !!this.vertical()?.busy());
+  // @requirement REQ-UI-007
   readonly locked = computed(() => !this.ready() || !!this.connectionError() ||
-    this.pending() || this.downloading() || this.building());
+    this.occupied() || this.downloading() || this.building());
 
   readonly screen = signal<Screen>('projects');
   readonly visitedModels = signal(false);
@@ -46,8 +54,28 @@ export class App {
   readonly radius = signal('');
   readonly dirty = computed(() => {
     const p = this.project();
-    return !!p && (this.draft.dirty() || String(p.radiusSeconds) !== this.radius());
+    return !!p && (this.draft.dirty() || this.analysis.dirty() || String(p.radiusSeconds) !== this.radius());
   });
+  readonly blocked = computed(() => {
+    const p = this.project();
+    if (!p) return '';
+    if (this.dirty()) return 'Есть изменения';
+    if (this.analysis.error()) return this.analysis.error();
+    if (!p.film || !p.csv || (p.mode === 'narration' && !p.voiceDir)) return 'Укажите пути в материалах';
+    if (p.mode === 'subtitles') {
+      if (this.draft.loading()) return 'Проверка дорожек…';
+      if (this.draft.audioChanged()) return 'Подтвердите звук в материалах';
+      if (!this.draft.tracks()?.length && !p.allowSilent) return 'Проверьте звук в материалах';
+    }
+    return '';
+  });
+
+  startBuild() {
+    const project = this.project();
+    if (!project || this.locked() || this.blocked()) return;
+    this.error.set('');
+    this.build.start(project);
+  }
 
   // @requirement REQ-UI-002
   readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки'] as const;
@@ -90,6 +118,8 @@ export class App {
     if (this.dirty()) return;
     this.run(async () => {
       this.project.set(null);
+      this.build.reset();
+      this.transfer.reset();
       this.draft.invalidate();
       this.start.set(null);
       this.recent.set([]);
@@ -139,6 +169,8 @@ export class App {
   // @requirement REQ-PRJ-002
   restore(project: Project) {
     this.project.set(project);
+    this.analysis.restore(project.analysis);
+    this.build.reset();
     this.draft.restore(project);
     this.radius.set(String(project.radiusSeconds));
     this.error.set('');
@@ -147,13 +179,14 @@ export class App {
   // @requirement REQ-PRJ-001
   save() {
     const current = this.project();
-    if (!current || this.draft.invalid() || !this.seconds(this.radius())) return;
+    if (!current || this.draft.invalid() || this.analysis.error() || !this.seconds(this.radius())) return;
     this.run(async () => {
       const { inputRevision } = current;
       if (this.dirty() && !this.draft.audioError()) await this.draft.probe();
       const result = this.dirty()
         ? await this.bridge.call('materials', {
             inputRevision, ...this.draft.sources(), ...this.draft.settings(),
+            ...(this.analysis.value() && { analysis: this.analysis.value() }),
             radiusSeconds: this.seconds(this.radius()),
           })
         : await this.bridge.call('refresh', { inputRevision });

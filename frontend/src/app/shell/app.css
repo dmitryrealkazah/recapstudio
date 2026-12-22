@@ -39,6 +39,9 @@ label { display: block; margin: .9rem 0 .4rem; }
 input[inputmode=decimal] { max-width: 10rem; display: block; }
 .submit { margin-top: 1.3rem; justify-content: flex-end; }
 .identity { flex: 1; }
+.title { flex-wrap: wrap; }
+.title progress { width: 7rem; accent-color: #65e5c4; }
+.title [role=status], p.accent { overflow-wrap: anywhere; }
 .tabs { border-bottom: 1px solid #333c49; margin: 1rem 0 1.2rem; }
 .tabs button { border-radius: 0; border-bottom: 2px solid transparent; }
 .tabs button[aria-pressed=true] { border-color: currentColor; background: none; }
@@ -47,6 +50,5 @@ input[inputmode=decimal] { max-width: 10rem; display: block; }
 .workspace { display: grid; grid-template-columns: 3fr 2fr; gap: 1.2rem; }
 @media (max-width: 720px) {
   .start, .workspace { grid-template-columns: 1fr; }
-  .title { flex-wrap: wrap; }
   .identity { flex-basis: 50%; }
 }

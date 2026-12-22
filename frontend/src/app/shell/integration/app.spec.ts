@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BRIDGE, Command, Message, Project } from '../../../bridge';
+import { Analysis, BRIDGE, Command, Message, Project, Version } from '../../../bridge';
 import { testBridge } from '../../../bridge/testing';
 import { App } from '../../app';
 
@@ -12,7 +12,7 @@ const project: Project = {
   film: '', csv: '', voiceDir: '', unavailable: [], cache: { bytes: 2048, errors: [] }, warning: '',
 };
 
-async function setup(opened?: Project, manualSave = false) {
+async function setup(opened?: Project, manualSave = false, versions: Version[] = []) {
   vi.stubGlobal('isTauri', true);
   const commands: Command[] = [];
   let send!: (message: Message) => void;
@@ -30,14 +30,22 @@ async function setup(opened?: Project, manualSave = false) {
       case 'audioTracks':
       case 'subtitlePreview':
       case 'refresh': break; // Тест сам задаёт порядок ответов.
-      case 'models': reply({ models: [] }); break;
+      case 'models': reply({ models: [{
+        bundleId: analysis.model.bundle_id, revision: analysis.model.revision, state: 'available',
+        language: { filename: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf', sizeBytes: 512 },
+        mmproj: { filename: 'mmproj-Qwen3VL-8B-Instruct-F16.gguf', sizeBytes: 256 },
+      }] }); break;
+      case 'download': reply({ runId: 'download-1' }); break;
       case 'materials': {
         const { audioReconfirmed, ...fields } = command.params;
         if (!manualSave) reply({ ...project, ...fields, inputRevision: 'v2' });
         break;
       }
       case 'clearCache': reply({ bytes: 0, errors: [] }); break;
-      case 'build': reply({ runId: 'running' }); break;
+      case 'build': reply({ runId: commands.filter(c => c.method === 'build').length === 1 ? 'running' : 'again' }); break;
+      case 'stop':
+      case 'transfer': break;
+      case 'versions': reply({ versions }); break;
       default: throw new Error(command.method);
     }
   });
@@ -461,7 +469,7 @@ it('различает одноимённые проекты, сохраняет
   expect(root.querySelector<HTMLInputElement>('#radius')!.value).toBe('4,5');
   click('Материалы');
   expect(root.querySelector<HTMLInputElement>('#film')!.value).toBe('D:\\Новый.mkv');
-  expect(commands.map(c => c.method)).toEqual(['hello', 'recent', 'open', 'models']);
+  expect(commands.map(c => c.method)).toEqual(['hello', 'recent', 'open', 'versions', 'models']);
   click('Сохранить');
   await vi.waitFor(() => expect(fixture.componentInstance.dirty()).toBe(false));
   expect(commands.at(-1)).toMatchObject({
@@ -516,4 +524,295 @@ it('не теряет активную тестовую сборку и обно
   click('Очистить кэш');
   await vi.waitFor(() => expect(root.textContent).toContain('0 Б'));
   expect(commands.at(-1)).toMatchObject({ method: 'clearCache', params: { inputRevision: 'v1' } });
+});
+
+const analysis: Analysis = {
+  model: { bundle_id: 'Qwen/Qwen3-VL-8B-Instruct-GGUF', revision: 'f982a07559d4a2f6c8744d840bf6fccab30eea96' },
+  sampling: 'dense', image_long_side_px: 512, images_per_shot: 3, max_images_per_request: 12,
+  context_tokens: 8192, reply_tokens: 1536, temperature: 0, top_p: 1, seed: 4294967295,
+};
+const ready = { ...project, film: 'film.mkv', csv: 'plan.csv', voiceDir: 'voice', analysis };
+const issue = {
+  phraseId: '024', startFrame: 180, endFrame: 210, reason: 'Нет сцены',
+  startTimecode: '01:00:06;00', endTimecode: '01:00:07;00',
+};
+const version: Version = {
+  buildId: 'sub-1', publishedAt: '2026-01-02T03:04:05Z', folder: 'D:\\sub-1',
+  mode: 'subtitles', durationSeconds: 127, fps: '30000/1001', totalMs: 2000, stageMs: { selection: 970 },
+  cachedPhrases: 3, qwenRequests: 7, gapFrames: 30, radiusSeconds: 61, analysis: { ...analysis, seed: 108 },
+  readingSpeed: 14, lineLimit: 37, audioTrack: null, timelineFile: null,
+  issues: [{ ...issue, kind: 'gap' }, { ...issue, kind: 'identity', reason: 'Кто в кадре?' }],
+};
+
+// @verifies REQ-MDL-004
+// @verifies REQ-MDL-005
+it('проверяет резерв и сохраняет модель вместе с параметрами проекта', async () => {
+  const { open, root, input, click, button, commands, fixture } = await setup(ready);
+  await open();
+  click('Параметры');
+  input('reply_tokens', '8192');
+  expect(root.textContent).toContain('Резерв ответа должен быть меньше контекста');
+  expect(button('Сохранить').disabled && button('Собрать').disabled).toBe(true);
+  click('Отменить правки');
+  expect(root.querySelector<HTMLInputElement>('#reply_tokens')!.value).toBe('1536');
+  const select = root.querySelector<HTMLSelectElement>('app-settings select')!;
+  select.selectedIndex = 1;
+  select.dispatchEvent(new Event('change'));
+  input('radius', '8');
+  input('top_p', '1,5');
+  expect(button('Сохранить').disabled).toBe(true);
+  input('top_p', '0,5');
+  click('Сохранить');
+  await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({ method: 'materials', params: {
+    radiusSeconds: 8, analysis: { ...analysis, model: {
+      bundle_id: 'Qwen/Qwen3-VL-4B-Instruct-GGUF', revision: '1cd86afb9a95c410a6038ab3b40d8b578c892266',
+    }, top_p: 0.5 },
+  } }));
+  fixture.componentInstance.restore(ready);
+  fixture.detectChanges();
+  expect(select.selectedIndex).toBe(0);
+  expect(root.querySelector<HTMLInputElement>('#top_p')!.value).toBe('1');
+});
+
+// @verifies REQ-MDL-005
+it.each([{ ...analysis.model, revision: 'old' }, { ...analysis.model, bundle_id: 'other' }])(
+  'не подменяет неподдерживаемую пару %o и позволяет выбрать 8B', async model => {
+    const { open, click, root, button, commands, fixture } = await setup({
+      ...ready, analysis: { ...analysis, model },
+    });
+    await open();
+    click('Параметры');
+    const select = root.querySelector<HTMLSelectElement>('app-settings select')!;
+    const unknown = () => {
+      expect(select.selectedOptions[0].textContent).toContain(`Не поддерживается: ${model.bundle_id} · ${model.revision}`);
+      expect(button('Собрать').disabled).toBe(true);
+    };
+    const choose = () => {
+      select.selectedIndex = 0;
+      select.dispatchEvent(new Event('change'));
+      fixture.detectChanges();
+      expect(select.selectedOptions[0].textContent).toContain('8B');
+      expect(button('Сохранить').disabled).toBe(false);
+    };
+    unknown();
+    choose();
+    click('Отменить правки');
+    unknown();
+    choose();
+    click('Сохранить');
+    await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({
+      method: 'materials', params: { analysis },
+    }));
+  },
+);
+
+// @verifies REQ-UI-007
+// @verifies REQ-UI-008
+it('не даёт сменить проект или входы и сохраняет статус на четырёх вкладках', async () => {
+  const { open, root, button, click, emit } = await setup(ready);
+  await open();
+  click('Собрать');
+  await vi.waitFor(() => expect(button('Остановить').disabled).toBe(false));
+  emit({ type: 'event', runId: 'running', event: 'progress', stage: 'windows' });
+  await vi.waitFor(() => expect(root.textContent).toContain('Поиск планов'));
+  for (const label of ['Реплики', 'Сборки', 'Параметры', 'Материалы']) {
+    click(label);
+    expect(root.textContent).toContain('Поиск планов');
+    expect(button('Остановить').disabled).toBe(false);
+    expect(root.querySelector('input:enabled, select:enabled')).toBeNull();
+  }
+  for (const label of ['Модели', 'Тестовый режим', '← Недавние', 'С субтитрами', 'Очистить кэш']) {
+    expect(button(label).disabled).toBe(true);
+  }
+});
+
+// @verifies REQ-RUN-005
+// @verifies REQ-RUN-006
+it('ждёт stopped после квитанции и перезапускается с новой ревизией', async () => {
+  const { open, root, input, button, click, commands, emit, reply, fixture } = await setup(ready);
+  await open();
+  click('Собрать');
+  await vi.waitFor(() => expect(button('Остановить').disabled).toBe(false));
+  click('Остановить');
+  click('Остановка…');
+  await vi.waitFor(() => expect(commands.filter(c => c.method === 'stop')).toHaveLength(1));
+  reply(commands.at(-1)!, { runId: 'running', accepted: true });
+  await fixture.whenStable();
+  expect(button('Остановка…').disabled).toBe(true);
+  emit({ type: 'event', event: 'stopped', runId: 'running', stage: 'selection' });
+  await vi.waitFor(() => expect(root.textContent).toContain('Сборка остановлена'));
+  input('csv', 'changed.csv');
+  click('Сохранить');
+  await vi.waitFor(() => expect(button('Собрать').disabled).toBe(false));
+  click('Собрать');
+  await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({ method: 'build', params: { inputRevision: 'v2' } }));
+  emit({ type: 'event', event: 'completed', runId: 'running', stage: 'export', buildId: 'late' });
+  await fixture.whenStable();
+  expect(button('Остановить').disabled).toBe(false);
+  expect(root.textContent).not.toContain('late');
+});
+
+// @verifies REQ-RUN-002
+// @verifies REQ-HIST-001
+it('показывает счётчик и новую версию при публикации до квитанции остановки', async () => {
+  const versions: Version[] = [];
+  const { open, button, root, click, commands, emit, reply, fixture } = await setup({
+    ...ready, mode: 'subtitles', allowSilent: true,
+  }, false, versions);
+  await open();
+  await vi.waitFor(() => expect(commands.at(-1)?.method).toBe('audioTracks'));
+  reply(commands.at(-1)!, { film: ready.film, inputRevision: 'v1', tracks: [] });
+  await vi.waitFor(() => expect(button('Собрать').disabled).toBe(false));
+  click('Собрать');
+  click('Реплики');
+  expect(root.textContent).toContain('Расчёт субтитров доступен после завершения операции');
+  click('Сборки');
+  await vi.waitFor(() => expect(root.textContent).toContain('Пока нет опубликованных версий'));
+  expect(commands.some(c => c.method === 'subtitlePreview')).toBe(false);
+  emit({ type: 'event', event: 'progress', runId: 'running', stage: 'selection', current: 18, total: 42, phraseId: '024' });
+  await vi.waitFor(() => expect(root.textContent).toContain('Реплика 18 из 42 · ID 024'));
+  click('Остановить');
+  await vi.waitFor(() => expect(commands.at(-1)?.method).toBe('stop'));
+  const stop = commands.at(-1)!;
+  versions.push(version);
+  emit({ type: 'event', event: 'completed', stage: 'export', runId: 'running', buildId: version.buildId });
+  await vi.waitFor(() => expect(root.textContent).toContain('Версия sub-1'));
+  reply(stop, { runId: 'running', accepted: false });
+  await fixture.whenStable();
+  expect(root.textContent).not.toContain('отклонён');
+  expect(root.querySelector('.version')?.textContent).toContain('127 с');
+  expect(commands.filter(c => c.method === 'versions')).toHaveLength(2);
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  click('Открыть папку');
+  expect(invoke.mock.calls[0].slice(0, 2)).toEqual(['open_build_folder', { path: version.folder }]);
+});
+
+// @verifies REQ-RUN-003
+// @verifies REQ-MDL-008
+it('показывает ошибку и рекомендации без скрытой смены модели', async () => {
+  const { open, button, root, click, emit, fixture } = await setup(ready);
+  await open();
+  click('Собрать');
+  await vi.waitFor(() => expect(button('Остановить').disabled).toBe(false));
+  emit({ type: 'event', event: 'failed', stage: 'selection', runId: 'running',
+    error: { code: 'vram', stage: 'selection', message: 'Недостаточно VRAM', phraseId: '023' } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Подбор Qwen · ID 023: Недостаточно VRAM'));
+  expect(root.textContent).toContain('Уменьшите контекст');
+  expect(fixture.componentInstance.analysis.value()).toEqual(analysis);
+  expect(button('Открыть модели').disabled).toBe(false);
+});
+
+it('ведёт к установке отсутствующей пары и блокирует обе сборки на время загрузки', async () => {
+  const { open, button, click, emit, commands } = await setup(ready);
+  await open();
+  click('Собрать');
+  await vi.waitFor(() => expect(button('Остановить').disabled).toBe(false));
+  emit({ type: 'event', event: 'failed', stage: 'selection', runId: 'running',
+    error: { code: 'buildFailed', stage: 'selection', message: 'Скачайте модель в разделе «Модели».' } });
+  await vi.waitFor(() => expect(button('Открыть модели').disabled).toBe(false));
+  click('Открыть модели');
+  await vi.waitFor(() => expect(button('Скачать').disabled).toBe(false));
+  click('Скачать');
+  click('← Вернуться в проект');
+  await vi.waitFor(() => expect(commands.at(-1)?.method).toBe('download'));
+  expect(button('Собрать').disabled).toBe(true);
+  expect(button('Тестовый режим').disabled).toBe(true);
+  emit({ type: 'event', event: 'downloaded', runId: 'download-1', stage: 'verify' });
+  await vi.waitFor(() => expect(button('Собрать').disabled).toBe(false));
+});
+
+// @verifies REQ-HIST-002
+// @verifies REQ-HIST-003
+it('фильтрует замечания и копирует стартовый таймкод Resolve без пересчёта', async () => {
+  const { open, click, root } = await setup(ready, false, [version]);
+  const writeText = vi.fn().mockRejectedValueOnce(new Error('Нет доступа')).mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(root.querySelectorAll('article')).toHaveLength(2));
+  click('Личность персонажа');
+  expect(root.querySelector('article')!.textContent).toContain('Кто в кадре?');
+  click('Пробел');
+  expect(root.textContent).not.toContain('Кто в кадре?');
+  expect(root.querySelector('article')!.textContent).toContain('01:00:06;00 — 01:00:07;00');
+  click('Копировать начало');
+  await vi.waitFor(() => expect(root.textContent).toContain('Нет доступа'));
+  click('Копировать начало');
+  expect(writeText).toHaveBeenLastCalledWith('01:00:06;00');
+  await vi.waitFor(() => expect(root.textContent).toContain('Скопировано: 01:00:06;00'));
+});
+
+// @verifies REQ-HIST-004
+// @verifies REQ-HIST-005
+it('показывает фактические показатели и параметры отчёта, а не текущие', async () => {
+  const { open, click, root } = await setup(ready, false, [version]);
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(root.textContent).toContain('Оценки из кэша: 3'));
+  for (const text of ['Запросы к Qwen: 7', 'Пробелы на V1: 1,001 с', 'Подбор Qwen: 970 мс',
+    'Радиус 61 с', 'seed: 108', analysis.model.revision]) expect(root.textContent).toContain(text);
+});
+
+// @verifies REQ-HIST-006
+it('различает режимы и параметры прошлой сборки с субтитрами', async () => {
+  const { open, click, root } = await setup(ready, false, [
+    { ...version, mode: 'narration', buildId: 'voice-1' }, version,
+  ]);
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(root.textContent).toContain('Версия voice-1'));
+  expect(root.textContent).not.toContain('Передать в Resolve');
+  root.querySelectorAll<HTMLButtonElement>('.version')[1].click();
+  await vi.waitFor(() => expect(root.textContent).toContain('14 знаков/с · до 37 знаков в строке · Без звука'));
+});
+
+// @verifies REQ-OUT-012
+it('обновляет путь DRT в отчёте после повторной передачи, сохраняя текущий выбор', async () => {
+  const { open, click, root, commands, button, reply } = await setup(ready, false, [
+    { ...version, buildId: 'other', timelineFile: 'other.drt' }, version,
+  ]);
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(button('Передать в Resolve').disabled).toBe(false));
+  const choose = (index: number) => root.querySelectorAll<HTMLButtonElement>('.version')[index].click();
+  const report = () => root.querySelector('app-builds')!.textContent;
+  choose(1);
+  await vi.waitFor(() => expect(report()).toContain('Версия sub-1'));
+  click('Передать в Resolve');
+  await vi.waitFor(() => expect(commands.at(-1)?.method).toBe('transfer'));
+  reply(commands.at(-1)!, { timelineFile: 'first.drt' });
+  await vi.waitFor(() => expect(report()).toContain('Таймлайн: first.drt'));
+  click('Передать в Resolve');
+  await vi.waitFor(() => expect(commands.filter(c => c.method === 'transfer')).toHaveLength(2));
+  choose(0);
+  reply(commands.at(-1)!, { timelineFile: 'second.drt' });
+  await vi.waitFor(() => expect(button('Передать в Resolve').disabled).toBe(false));
+  expect(report()).toContain('Таймлайн: other.drt');
+  choose(1);
+  await vi.waitFor(() => expect(report()).toContain('Таймлайн: second.drt'));
+  expect(report()).not.toContain('first.drt');
+});
+
+// @verifies REQ-OUT-011
+// @verifies REQ-OUT-012
+it('передаёт выбранную версию, показывает ошибку или путь к DRT после смены вкладки', async () => {
+  const { open, click, root, commands, button, emit, reply } = await setup(ready, false, [version]);
+  await open();
+  click('Сборки');
+  await vi.waitFor(() => expect(button('Передать в Resolve').disabled).toBe(false));
+  click('Передать в Resolve');
+  await vi.waitFor(() => expect(commands.at(-1)).toMatchObject({
+    method: 'transfer', params: { inputRevision: 'v1', buildId: 'sub-1' },
+  }));
+  expect(button('Собрать').disabled).toBe(true);
+  emit({ type: 'response', requestId: commands.at(-1)!.requestId,
+    error: { code: 'resolve', stage: 'transfer', message: 'Нет открытого проекта' } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Нет открытого проекта'));
+  click('Передать в Resolve');
+  click('Материалы');
+  await vi.waitFor(() => expect(commands.filter(c => c.method === 'transfer')).toHaveLength(2));
+  reply(commands.at(-1)!, { timelineFile: 'D:\\sub-1\\copy.drt' });
+  await vi.waitFor(() => expect(root.textContent).toContain('D:\\sub-1\\copy.drt'));
+  expect(root.textContent).not.toContain('Нет открытого проекта');
 });

@@ -6,7 +6,14 @@ import { Subject } from 'rxjs';
 
 type Revision = { inputRevision: string };
 export type Sources = { film: string; csv: string; voiceDir: string };
+export type Analysis = {
+  model: { bundle_id: string; revision: string };
+  sampling: 'fixed' | 'dense';
+  image_long_side_px: number; images_per_shot: number; max_images_per_request: number;
+  context_tokens: number; reply_tokens: number; temperature: number; top_p: number; seed: number;
+};
 export type Settings = {
+  analysis?: Analysis;
   mode: 'narration' | 'subtitles'; readingSpeed: number; lineLimit: number;
   audioStream: number | null; allowSilent: boolean;
 };
@@ -26,7 +33,17 @@ export type Project = Revision & Sources & Settings & {
 };
 export type Recent = { path: string; name: string; openedAt: string; available: boolean };
 type Attempt = { runId: string };
-type Version = { buildId: string };
+type Build = { buildId: string };
+export type Version = Build & {
+  publishedAt: string; folder: string; mode: Settings['mode']; durationSeconds: number;
+  fps: string; totalMs: number; stageMs: Record<string, number>; cachedPhrases: number;
+  qwenRequests: number; gapFrames: number; radiusSeconds: number; analysis: Analysis;
+  readingSpeed: number | null; lineLimit: number | null; audioTrack: string | null;
+  timelineFile: string | null;
+  issues: (Issue & {
+    kind: 'gap' | 'identity' | 'shortened' | 'subtitle'; startTimecode: string; endTimecode: string;
+  })[];
+};
 type Phrase = { phraseId: string };
 type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
@@ -54,8 +71,9 @@ export type Operations = {
   preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];
   build: [Revision, Attempt];
   stop: [Attempt, Attempt & { accepted: boolean }];
-  versions: [Empty, { versions: Version[] }];
-  report: [Version, Version & { issues: Issue[] }];
+  versions: [Revision, { versions: Version[] }];
+  transfer: [Revision & Build, { timelineFile: string }];
+  report: [Build, Build & { issues: Issue[] }];
   cache: [Revision, CacheReport];
   clearCache: [Revision, CacheReport];
   models: [Empty, { models: ModelEntry[]; activeDownload?: Attempt & Model }];

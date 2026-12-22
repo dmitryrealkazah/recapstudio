@@ -10,10 +10,10 @@
     <button [attr.aria-pressed]="screen() === 'projects'" (click)="navigate('projects')">
       {{ project() ? 'Проект' : 'Проекты' }}
     </button>
-    <button [attr.aria-pressed]="screen() === 'models'" (click)="navigate('models')">
+    <button [disabled]="occupied() || building()" [attr.aria-pressed]="screen() === 'models'" (click)="navigate('models')">
       Модели{{ downloading() ? ' · загрузка' : '' }}
     </button>
-    <button [attr.aria-pressed]="screen() === 'testing'" (click)="navigate('testing')">
+    <button [disabled]="occupied() || downloading()" [attr.aria-pressed]="screen() === 'testing'" (click)="navigate('testing')">
       Тестовый режим{{ building() ? ' · сборка' : '' }}
     </button>
   </nav>
@@ -34,11 +34,11 @@
       </button>
     </div>
   }
-  <div class="narrow" [hidden]="screen() !== 'models'">
+  <div class="narrow" [hidden]="screen() !== 'models'" [attr.inert]="occupied() || building() ? '' : null">
     @if (visitedModels() && ready()) { <app-models /> }
   </div>
   <div class="narrow" [hidden]="screen() !== 'testing'">
-    <app-vertical [hidden]="screen() !== 'testing'" [attr.inert]="!ready() ? '' : null" />
+    <app-vertical [hidden]="screen() !== 'testing'" [attr.inert]="!ready() || occupied() || downloading() ? '' : null" />
   </div>
 
   @if (screen() === 'projects') {
@@ -54,9 +54,25 @@
           <h1 [title]="p.name">{{ p.name }}</h1>
           <small [title]="p.path">{{ p.path }}</small>
         </div>
-        <span class="state">{{ dirty() ? 'Есть изменения' : 'Сборка пока недоступна' }}</span>
-        <button disabled>Собрать</button>
+        <!-- @requirement REQ-UI-008 -->
+        <span role="status">{{ blocked() || build.status() }}</span>
+        @if (build.active()) {
+          <progress aria-label="Сборка"></progress>
+          <button [disabled]="!build.runId() || build.stopping()" (click)="build.stop()">
+            {{ build.stopping() ? 'Остановка…' : 'Остановить' }}
+          </button>
+        } @else {
+          <button class="primary" [disabled]="locked() || !!blocked()" (click)="startBuild()">Собрать</button>
+        }
       </div>
+      @if (build.error()) {
+        <p role="alert">{{ build.error() }}
+          @if (!build.active()) { <button (click)="navigate('models')" [disabled]="locked()">Открыть модели</button> }
+        </p>
+      }
+      @if (transfer.pending()) { <p role="status">Передача в Resolve…</p> }
+      @if (transfer.result()) { <p class="accent" role="status">{{ transfer.result() }}</p> }
+      @if (transfer.error()) { <p role="alert">{{ transfer.error() }}</p> }
       @if (p.warning) { <p role="alert">{{ p.warning }}</p> }
       <nav class="row tabs" aria-label="Проект">
         @for (label of tabs; track label) {
@@ -65,10 +81,10 @@
       </nav>
       @if (dirty()) {
         <div class="row edits">
-          <span>{{ !seconds(radius()) ? 'Исправьте радиус в параметрах' : draft.invalid() ?
-            'Исправьте настройки субтитров в материалах' : 'Несохранённые пути и параметры' }}</span>
+          <span>{{ analysis.error() || (!seconds(radius()) ? 'Исправьте радиус в параметрах' : draft.invalid() ?
+            'Исправьте настройки субтитров в материалах' : 'Несохранённые пути и параметры') }}</span>
           <button [disabled]="locked()" (click)="restore(p)">Отменить правки</button>
-          <button class="primary" [disabled]="locked() || !seconds(radius()) || draft.invalid()" (click)="save()">Сохранить</button>
+          <button class="primary" [disabled]="locked() || !seconds(radius()) || draft.invalid() || !!analysis.error()" (click)="save()">Сохранить</button>
         </div>
       }
       @switch (tab()) {
@@ -85,8 +101,9 @@
           </section>
           <section class="panel">
             <h2>Модель подбора</h2>
-            <p>Комплекты доступны всем проектам. Выбор модели для проекта пока недоступен.</p>
-            <button (click)="navigate('models')">Перейти к моделям</button>
+            <app-settings [locked]="locked()" />
+            <p>Комплекты доступны всем проектам. Настройки сохраняются только в этом проекте.</p>
+            <button [disabled]="occupied() || building()" (click)="navigate('models')">Перейти к моделям</button>
           </section>
         }
         @case ('Реплики') {
@@ -97,7 +114,11 @@
               <div class="row edits">
                 <button [disabled]="locked()" (click)="save()">Перечитать материалы</button>
               </div>
-              <app-phrases [project]="pending() || error() || connectionError() ? null : p" />
+              @if (build.active() || building() || downloading()) {
+                <p>Расчёт субтитров доступен после завершения операции.</p>
+              } @else {
+                <app-phrases [project]="occupied() || error() || connectionError() ? null : p" />
+              }
             }
           } @else {
           <div class="workspace">
@@ -114,10 +135,7 @@
           }
         }
         @case ('Сборки') {
-          <section class="panel">
-            <h2>История сборок</h2>
-            <p>Здесь появятся версии монтажа и отчёты. Сборка из материалов проекта пока недоступна.</p>
-          </section>
+          <app-builds [revision]="p.inputRevision" [locked]="locked() || dirty()" />
         }
       }
     } @else {

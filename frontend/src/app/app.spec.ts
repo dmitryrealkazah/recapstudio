@@ -14,7 +14,8 @@ async function firstLaunch() {
     name: 'Эпизод', path: 'D:\\Проект', inputRevision: 'v1', radiusSeconds: 4,
     film: '', csv: '', voiceDir: '', unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
   };
-  const responses = { hello: { protocolVersion: 1 }, recent: { projects: [] }, models: { models: [] }, open: project };
+  const responses = { hello: { protocolVersion: 1 }, recent: { projects: [] }, models: { models: [] },
+    versions: { versions: [] }, open: project };
   const bridge = testBridge(({ method, requestId }, emit) => {
     methods.push(method);
     if (!Object.hasOwn(responses, method)) throw new Error(method);
@@ -55,6 +56,23 @@ it('оставляет общие поля при смене режима и б�
   expect(root.querySelector<HTMLInputElement>('#voiceDir')!.value).toBe('голос');
   expect(root.querySelector<HTMLInputElement>('#csv')!.value).toBe('план.csv');
   expect(app.dirty()).toBe(false);
+});
+
+// @verifies REQ-UI-008
+it('показывает остановку и последний этап при смене вкладки до подтверждения', async () => {
+  const { root, click, fixture, project } = await firstLaunch();
+  const app = fixture.componentInstance;
+  app.restore({ ...project, film: 'film.mkv', csv: 'план.csv', voiceDir: 'голос' });
+  app.build.active.set(true);
+  app.build.runId.set('r1');
+  app.build.stopping.set(true);
+  app.build.status.set('Раскладка');
+  fixture.detectChanges();
+  for (const tab of ['Параметры', 'Реплики', 'Сборки']) {
+    click(tab);
+    expect(root.querySelector('.title [role=status]')?.textContent).toContain('Раскладка');
+    expect(root.querySelector('.title button:last-child:disabled')?.textContent).toContain('Остановка…');
+  }
 });
 
 // @verifies REQ-UI-011
@@ -118,7 +136,7 @@ it('показывает четыре вкладки в произвольном
     expect(root.textContent).toContain(content);
     expect(root.querySelector('h1')?.textContent).toBe('Эпизод');
   }
-  expect(methods).toEqual(['hello', 'recent', 'open']);
+  await vi.waitFor(() => expect(methods).toEqual(['hello', 'recent', 'open', 'versions']));
 });
 
 it('выводит метку PrimeNG в корневом компоненте', () => {

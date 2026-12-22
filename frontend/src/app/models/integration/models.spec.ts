@@ -93,7 +93,7 @@ it('только по команде запрашивает пару, разли
   ui.reply({ models: [{ ...model, state: 'downloaded' }] });
   await ui.settle();
   expect(ui.text()).toContain('Файлы проверены');
-  expect(ui.text()).toContain('Совместимость с llama.cpp ещё не проверена');
+  expect(ui.text()).toContain('Оба комплекта проверены с llama.cpp b13604. Выберите модель в параметрах проекта.');
   expect(ui.action('Скачать')).toBeNull();
 });
 
