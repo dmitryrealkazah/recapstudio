@@ -16,6 +16,7 @@ from backend.contracts import (
     Selection,
     VoiceTrack,
 )
+from backend.script import TextPhrase
 
 
 def _length(span: Frames) -> int:
@@ -96,11 +97,12 @@ def _options(
     candidates: tuple[Candidate, ...], selection: Selection, duration: int
 ) -> tuple[Variant, ...]:
     by_id = {c.candidate_id: c for c in candidates}
-    ordered = sorted(candidates, key=lambda c: c.available.start)
+    by_shot = {c.shot_id: c.available for c in candidates}
+    ordered = sorted(by_shot.values(), key=lambda span: span.start)
     if (
         len(by_id) != len(candidates)
-        or len({c.shot_id for c in candidates}) != len(candidates)
-        or any(a.available.end > b.available.start for a, b in pairwise(ordered))
+        or any(c.available != by_shot[c.shot_id] for c in candidates)
+        or any(a.end > b.start for a, b in pairwise(ordered))
     ):
         raise ValueError("Повтор кандидата, плана или пересечение внутри реплики")
 
@@ -120,12 +122,21 @@ def _options(
             raise ValueError(f"Ядро не соответствует плану и опорным кадрам: {cid}")
         matches[cid] = match
 
+    # Разные пакеты T20 могут предложить разные ядра одного плана.
+    cores = {(by_id[cid].shot_id, m.core) for cid, m in matches.items()}
+    if len(cores) != len(matches):
+        raise ValueError("Повтор ядра одного плана")
+
     # @requirement REQ-EDIT-008
     # @requirement REQ-EDIT-009
     orders: dict[tuple[str, ...], None] = {(cid,): None for cid in matches}
     for sequence in selection.sequences:
         ids = sequence.candidate_ids
-        if len(ids) < 2 or len(set(ids)) != len(ids) or not set(ids) <= matches.keys():
+        if (
+            len(ids) < 2
+            or not set(ids) <= matches.keys()
+            or len({by_id[cid].shot_id for cid in ids}) != len(ids)
+        ):
             raise ValueError(f"Неверная последовательность: {ids}")
         orders[ids] = None
 
@@ -157,14 +168,26 @@ def prepare_variants(
     candidates: Mapping[str, tuple[Candidate, ...]],
     selections: Mapping[str, Selection],
 ) -> tuple[PhraseVariants, ...]:
-    intervals = phrase_intervals(voice, timeline_fps)
+    return variants_for_intervals(
+        phrases, phrase_intervals(voice, timeline_fps), candidates, selections
+    )
+
+
+def variants_for_intervals(
+    phrases: tuple[Phrase | TextPhrase, ...],
+    intervals: tuple[PhraseInterval, ...],
+    candidates: Mapping[str, tuple[Candidate, ...]],
+    selections: Mapping[str, Selection],
+) -> tuple[PhraseVariants, ...]:
     if (
-        tuple(p.phrase_id for p in phrases) != tuple(i.phrase_id for i in intervals)
+        not phrases
+        or len({p.phrase_id for p in phrases}) != len(phrases)
+        or tuple(p.phrase_id for p in phrases) != tuple(i.phrase_id for i in intervals)
         or any(a.csv_line >= b.csv_line for a, b in pairwise(phrases))
         or candidates.keys() != {p.phrase_id for p in phrases}
         or selections.keys() != {pid for pid, shots in candidates.items() if shots}
     ):
-        raise ValueError("Не совпадают порядок CSV и A1 или наборы реплик T05/T17")
+        raise ValueError("Не совпадают порядок CSV и V1 или наборы реплик T05/T17")
 
     result = []
     for phrase, interval in zip(phrases, intervals, strict=True):

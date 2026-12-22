@@ -164,6 +164,17 @@ def assemble(
 ) -> Assembly:
     """Ключи словарей — ID реплик. Нарушение инварианта вызывает ValueError."""
     _check_boundaries(phrases, voice, fps)
+    clips, local = assemble_video(phrases, placements, candidates, selections, issues)
+    return Assembly(EditPlan(fps, video, voice, clips, local), phrases)
+
+
+def assemble_video(
+    phrases: tuple[PhraseInterval, ...],
+    placements: tuple[Placement, ...],
+    candidates: Mapping[str, tuple[Candidate, ...]],
+    selections: Mapping[str, Selection],
+    issues: tuple[Issue, ...],
+) -> tuple[tuple[Clip, ...], tuple[Issue, ...]]:
     _check_coverage(phrases, placements, issues)
     for left, right in pairwise(sorted(placements, key=lambda p: p.source.start)):
         if left.source.end > right.source.start:
@@ -191,4 +202,4 @@ def assemble(
         _check_fragment(p, available[0], found[0])
         matches.append(found[0])
     local = _local_issues(ordered, issues, matches)
-    return Assembly(EditPlan(fps, video, voice, _clips(ordered), local), phrases)
+    return _clips(ordered), local
