@@ -189,18 +189,29 @@ def variants_for_intervals(
     ):
         raise ValueError("Не совпадают порядок CSV и V1 или наборы реплик T05/T17")
 
-    result = []
-    for phrase, interval in zip(phrases, intervals, strict=True):
-        pid = phrase.phrase_id
-        shots = candidates[pid]
-        selection = selections[pid] if shots else Selection((), ())
-        options = _options(shots, selection, interval.end_frame - interval.start_frame)
-        reason: EmptyReason | None = None
-        if not shots:
-            reason = "no_candidates"
-        elif not selection.matches:
-            reason = "no_match"
-        elif len(options) == 1:
-            reason = "core_too_long"
-        result.append(PhraseVariants(interval, phrase.anchor_ms, options, reason))
-    return tuple(result)
+    return tuple(
+        variants_for_interval(
+            interval,
+            phrase.anchor_ms,
+            candidates[phrase.phrase_id],
+            selections.get(phrase.phrase_id, Selection((), ())),
+        )
+        for phrase, interval in zip(phrases, intervals, strict=True)
+    )
+
+
+def variants_for_interval(
+    interval: PhraseInterval,
+    anchor_ms: int,
+    shots: tuple[Candidate, ...],
+    selection: Selection,
+) -> PhraseVariants:
+    options = _options(shots, selection, interval.end_frame - interval.start_frame)
+    reason: EmptyReason | None = None
+    if not shots:
+        reason = "no_candidates"
+    elif not selection.matches:
+        reason = "no_match"
+    elif len(options) == 1:
+        reason = "core_too_long"
+    return PhraseVariants(interval, anchor_ms, options, reason)
