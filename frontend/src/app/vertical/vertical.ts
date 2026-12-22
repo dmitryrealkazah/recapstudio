@@ -106,7 +106,7 @@ export class Vertical {
   }
 
   private receive(event: RunEvent) {
-    if (!this.runId() || event.runId !== this.runId()) return;
+    if (!this.runId() || event.runId !== this.runId() || event.event === 'downloaded') return;
     if (event.event === 'progress') {
       this.status.set(`${stages[event.stage] ?? event.stage}…`);
       return;

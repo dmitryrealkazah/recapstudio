@@ -1,9 +1,11 @@
 import hashlib
 import os
 import shutil
+import sys
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -13,6 +15,8 @@ import pytest
 from backend import models
 from backend.cache import clear_cache
 from backend.contracts import AnalysisSettings, Weights
+from backend.ipc import model_commands
+from backend.models import _staging
 from backend.models.catalog import CANDIDATES
 from backend.project import Draft, create_project, open_project
 
@@ -184,3 +188,122 @@ def test_failed_repair_keeps_previous_files(network: Mock) -> None:
         models.download(VERSION, Event())
     assert (language.read_bytes(), vision.read_bytes()) == (DATA[0], b"bad")
     assert models.list_models()[0].status == "damaged"
+
+
+# @verifies REQ-MDL-001
+@pytest.mark.parametrize("failure", ["backup", "owner", "marker"])
+@pytest.mark.parametrize("late_stop", [False, True])
+def test_cleanup_after_commit_cannot_reverse_success(
+    network: Mock,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    late_stop: bool,
+) -> None:
+    root = tmp_path / "RecapStudio/models"
+    if failure != "owner":
+        models.download(VERSION, Event())
+        if failure == "backup":
+            models.verified_paths(VERSION)[1].write_bytes(b"old")
+            network.side_effect = [BytesIO(data) for data in DATA]
+        else:
+            (root / VERSION.revision / ".verified").unlink()
+    stop = Event()
+    unlink = Path.unlink
+
+    def deny() -> None:
+        if late_stop:
+            stop.set()
+        raise PermissionError("private-path")
+
+    def guarded(path: Path, missing_ok: bool = False) -> None:
+        if (failure == "backup" and path.parent.name == "damaged") or (
+            failure == "owner" and path.name == ".owner"
+        ):
+            deny()
+        unlink(path, missing_ok=missing_ok)
+
+    with (
+        patch.object(Path, "unlink", guarded),
+        patch.object(TemporaryDirectory, "cleanup", side_effect=deny),
+    ):
+        event = model_commands.download(VERSION, "d1", stop, Mock())
+    assert event == {
+        "type": "event",
+        "runId": "d1",
+        "stage": "verify",
+        "event": "downloaded",
+    }
+    assert models.list_models()[0].status == "downloaded"
+    assert tuple(path.read_bytes() for path in models.verified_paths(VERSION)) == DATA
+    assert stop.is_set() == late_stop
+    assert "WARNING" in caplog.text and "очистку" in caplog.text
+    assert "private-path" not in caplog.text and str(tmp_path) not in caplog.text
+    if failure == "backup":
+        (backup,) = root.glob(".recap-download-*/damaged")
+        assert (backup / PAIR.mmproj.filename).read_bytes() == b"old"
+    elif failure == "owner":
+        assert list(root.glob(".recap-download-*/.owner"))
+
+
+def abandoned(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    with _staging.exclusive(root), _staging.attempt(root, PAIR) as pair:
+        (pair / PAIR.language.filename).write_bytes(b"partial")
+        # Посторонние данные запрещают даже штатную очистку попытки.
+        hold = pair.parent / "hold"
+        hold.touch()
+    hold.unlink()
+    return pair.parent
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_recover_preserves_backup(
+    network: Mock, tmp_path: Path, published: bool
+) -> None:
+    models.download(VERSION, Event())
+    directory = models.verified_paths(VERSION)[0].parent
+    work = abandoned(directory.parent)
+    backup = work / "damaged"
+    if published:
+        backup.mkdir()
+        (backup / PAIR.language.filename).write_bytes(b"previous")
+    else:
+        directory.rename(backup)
+    assert models.download(VERSION, Event()).status == "downloaded"
+    assert network.call_count == 2
+    assert tuple(path.read_bytes() for path in models.verified_paths(VERSION)) == DATA
+    if published:
+        assert (backup / PAIR.language.filename).read_bytes() == b"previous"
+    else:
+        assert not work.exists()
+
+
+def test_recovery_skips_foreign_data_and_links(network: Mock, tmp_path: Path) -> None:
+    root = tmp_path / "RecapStudio/models"
+    foreign = abandoned(root)
+    (foreign / "pair" / "notes").write_bytes(b"mine")
+    wrong = abandoned(root)
+    (wrong / ".owner").write_bytes(b"unknown")
+    hard = abandoned(root)
+    original = tmp_path / "original"
+    original.write_bytes(b"mine")
+    (hard / "pair" / PAIR.mmproj.filename).hardlink_to(original)
+    linked = abandoned(root)
+    external = tmp_path / "external"
+    (linked / "pair").rename(external)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(external), str(linked / "pair"))
+    else:
+        (linked / "pair").symlink_to(external, target_is_directory=True)
+    previous = root / "other-revision"
+    previous.mkdir()
+    (previous / PAIR.language.filename).write_bytes(b"previous")
+    assert models.download(VERSION, Event()).status == "downloaded"
+    for work in (foreign, wrong, hard, linked):
+        assert (work / "pair" / PAIR.language.filename).read_bytes() == b"partial"
+    assert (foreign / "pair" / "notes").read_bytes() == b"mine"
+    assert (hard / "pair" / PAIR.mmproj.filename).samefile(original)
+    assert (previous / PAIR.language.filename).read_bytes() == b"previous"

@@ -12,6 +12,12 @@ type Phrase = { phraseId: string };
 type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
+type ModelFile = { filename: string; sizeBytes: number };
+export type ModelEntry = Model & {
+  state: 'available' | 'downloaded' | 'damaged';
+  language: ModelFile;
+  mmproj: ModelFile;
+};
 
 // @requirement REQ-PRJ-001
 export type Operations = {
@@ -28,7 +34,7 @@ export type Operations = {
   report: [Version, Version & { issues: Issue[] }];
   cache: [Empty, { bytes: number }];
   clearCache: [Empty, { bytes: number }];
-  models: [Empty, { models: (Model & { state: string })[] }];
+  models: [Empty, { models: ModelEntry[]; activeDownload?: Attempt & Model }];
   download: [Model, Attempt];
 };
 
@@ -41,7 +47,8 @@ export type Command = {
 
 // @requirement REQ-RUN-002
 export type RunEvent = Attempt & { type: 'event'; stage: string } & (
-  | { event: 'progress'; current?: number; total?: number; phraseId?: string }
+  | { event: 'progress'; current?: number; total?: number; phraseId?: string; filename?: string }
+  | { event: 'downloaded' }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

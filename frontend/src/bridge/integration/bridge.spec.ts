@@ -52,6 +52,32 @@ it('получает несовместимость от настоящей то
   } finally { close(); }
 });
 
+// @verifies REQ-MDL-001
+it('получает каталог, прогресс больше 4 ГиБ и итог установки без buildId', async () => {
+  const { bridge, close } = python('tests.integration.test_model_ipc', 'large');
+  const data = fixture('models');
+  try {
+    await bridge.call('hello', data[0].params);
+    const catalog = await bridge.call('models', {});
+    expect(catalog).toEqual(data[3].result);
+    const { bundleId, revision } = catalog.models[0];
+    let active: string | undefined;
+    const events: unknown[] = [];
+    const done = new Promise<void>((resolve, reject) => {
+      bridge.events$.pipe(filter(e => e.runId === active)).subscribe({
+        next: e => {
+          events.push(e);
+          if (e.event !== 'progress') resolve();
+        },
+        error: reject,
+      });
+    });
+    active = (await bridge.call('download', { bundleId, revision })).runId;
+    await done;
+    expect(events).toEqual(data.slice(6).map(event => ({ ...event, runId: active })));
+  } finally { close(); }
+});
+
 // @verifies REQ-RUN-002
 it('не считает приём остановки итогом запуска', async () => {
   const data = fixture();

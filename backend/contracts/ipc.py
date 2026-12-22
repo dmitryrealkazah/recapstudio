@@ -40,8 +40,38 @@ class RunEvent(TypedDict):
 class Progress(RunEvent):
     event: Literal["progress"]
     phraseId: NotRequired[str]
+    filename: NotRequired[str]
     current: NotRequired[int]
     total: NotRequired[int]
+
+
+class Model(TypedDict):
+    bundleId: str
+    revision: str
+
+
+class ModelFile(TypedDict):
+    filename: str
+    sizeBytes: int
+
+
+class ModelEntry(Model):
+    state: Literal["available", "downloaded", "damaged"]
+    language: ModelFile
+    mmproj: ModelFile
+
+
+class ActiveDownload(Model):
+    runId: str
+
+
+class Models(TypedDict):
+    models: list[ModelEntry]
+    activeDownload: NotRequired[ActiveDownload]
+
+
+class Downloaded(RunEvent):
+    event: Literal["downloaded"]
 
 
 class Completed(RunEvent):
@@ -60,4 +90,4 @@ class Failed(RunEvent):
 
 
 type Response = Success | Failure
-type Event = Progress | Completed | Stopped | Failed
+type Event = Progress | Completed | Downloaded | Stopped | Failed

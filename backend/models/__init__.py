@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import logging
 import os
 import shutil
 import stat
@@ -18,12 +19,14 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from backend.contracts import ModelVersion
+from backend.models import _staging
 from backend.models.catalog import CANDIDATES, Bundle
 
 Stage = Literal["download", "verify"]
 Progress = Callable[[Stage, int, int, str], None]
 Status = Literal["available", "downloaded", "damaged"]
 _BLOCK = 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -211,27 +214,21 @@ def verified_paths(model: ModelVersion) -> tuple[Path, Path]:
     return directory / bundle.language.filename, directory / bundle.mmproj.filename
 
 
-def _publish(staging: Path, directory: Path, bundle: Bundle) -> None:
+def _publish(staging: Path, directory: Path, bundle: Bundle) -> Path | None:
     backup = staging.parent / "damaged"
-    if directory.exists():
-        names = {bundle.language.filename, bundle.mmproj.filename, ".verified"}
-        if (
-            directory.is_symlink()
-            or directory.is_junction()
-            or not directory.is_dir()
-            or any(
-                item.name not in names or not stat.S_ISREG(item.lstat().st_mode)
-                for item in directory.iterdir()
-            )
-        ):
-            raise ModelError("В каталоге модели обнаружены посторонние данные.")
-        directory.rename(backup)
+    if not os.path.lexists(directory):
+        staging.rename(directory)
+        return None
+    if os.path.lexists(backup) or not _staging.known_pair(directory, bundle):
+        raise ModelError("В каталоге модели обнаружены посторонние данные.")
+    directory.rename(backup)
     try:
         staging.rename(directory)
     except OSError:
-        if backup.exists():
+        if not os.path.lexists(directory):
             backup.rename(directory)
         raise
+    return backup
 
 
 # @requirement REQ-MDL-001
@@ -241,31 +238,25 @@ def download(
     bundle = _find(model)
     directory = _directory(bundle)
     _check(cancel)
+    installed = False
     try:
-        if _status(bundle) != "available":
-            try:
-                snapshot = _verify(directory, bundle, cancel, progress)
-            except (Damaged, FileNotFoundError):
-                pass
-            else:
-                if _status(bundle) != "downloaded":
-                    with TemporaryDirectory(dir=directory.parent) as temp:
-                        marker = Path(temp) / ".verified"
-                        marker.write_bytes(snapshot)
-                        marker.replace(directory / marker.name)
-                return Entry(bundle, "downloaded")
-        directory.parent.mkdir(parents=True, exist_ok=True)
-        if shutil.disk_usage(directory.parent).free < bundle.size_bytes:
-            raise ModelError("Недостаточно места для комплекта модели.")
-        with TemporaryDirectory(dir=directory.parent) as temp:
-            staging = Path(temp) / "pair"
-            staging.mkdir()
-            _process(staging, bundle, "download", cancel, progress)
-            snapshot = _verify(staging, bundle, cancel, progress)
-            (staging / ".verified").write_bytes(snapshot)
+        with ExitStack() as cleanup:
+            cleanup.enter_context(_staging.exclusive(directory.parent))
+            _staging.recover(directory.parent, CANDIDATES)
             _check(cancel)
-            _publish(staging, directory, bundle)
+            _install(directory, bundle, cancel, progress, cleanup)
+            # С этого момента остаётся только очистка, в том числе при позднем stop.
+            installed = True
+    except _staging.Busy:
+        raise ModelError(
+            "В другом процессе уже выполняется установка модели."
+        ) from None
     except (OSError, HTTPException, ValueError) as error:
+        if installed:
+            logger.warning(
+                "Модель установлена, но не удалось завершить очистку временных данных."
+            )
+            return Entry(bundle, "downloaded")
         _check(cancel)
         if isinstance(error, OSError) and error.errno == errno.ENOSPC:
             raise ModelError("Недостаточно места для комплекта модели.") from None
@@ -273,3 +264,34 @@ def download(
             "Не удалось загрузить модель. Проверьте сеть и доступ к диску."
         ) from None
     return Entry(bundle, "downloaded")
+
+
+def _install(
+    directory: Path,
+    bundle: Bundle,
+    cancel: Event,
+    progress: Progress | None,
+    cleanup: ExitStack,
+) -> None:
+    if _status(bundle) != "available":
+        try:
+            snapshot = _verify(directory, bundle, cancel, progress)
+        except (Damaged, FileNotFoundError):
+            pass
+        else:
+            if _status(bundle) != "downloaded":
+                temp = cleanup.enter_context(TemporaryDirectory(dir=directory.parent))
+                marker = Path(temp) / ".verified"
+                marker.write_bytes(snapshot)
+                marker.replace(directory / marker.name)
+            return
+    if shutil.disk_usage(directory.parent).free < bundle.size_bytes:
+        raise ModelError("Недостаточно места для комплекта модели.")
+    staging = cleanup.enter_context(_staging.attempt(directory.parent, bundle))
+    _process(staging, bundle, "download", cancel, progress)
+    snapshot = _verify(staging, bundle, cancel, progress)
+    (staging / ".verified").write_bytes(snapshot)
+    _check(cancel)
+    backup = _publish(staging, directory, bundle)
+    if backup is not None:
+        cleanup.callback(_staging.remove_pair, backup, bundle)

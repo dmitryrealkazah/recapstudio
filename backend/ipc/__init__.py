@@ -1,14 +1,17 @@
-"""JSON Lines v1. Чтение команд не ждёт окончания сборки."""
+"""JSON Lines v1. Чтение команд не ждёт окончания сборки или загрузки."""
 
 import json
 import logging
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from threading import Event, Lock, Thread
 from typing import TextIO, cast
 from uuid import uuid4
 
-from backend.contracts import ipc
+from backend import models
+from backend.contracts import ModelVersion, ipc
+from backend.ipc import model_commands
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +19,13 @@ type Terminal = ipc.Completed | ipc.Stopped | ipc.Failed
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
 ]
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    run_id: str
+    stop: Event
+    model: ModelVersion | None
 
 
 def serve(
@@ -27,7 +37,7 @@ def serve(
 ) -> None:
     lock = Lock()
     ready = False
-    active: tuple[str, Event] | None = None
+    active: _Attempt | None = None
     worker: Thread | None = None
 
     def write(message: ipc.Response | ipc.Event) -> None:
@@ -38,15 +48,13 @@ def serve(
             write(event)
 
     # @requirement REQ-RUN-003
-    def run(
-        handler: Build, params: dict[str, object], run_id: str, stop: Event
-    ) -> None:
-        nonlocal active
+    def run_build(params: dict[str, object], run_id: str, stop: Event) -> Terminal:
+        assert build is not None
         try:
-            result = handler(params, run_id, stop, progress)
+            return build(params, run_id, stop, progress)
         except Exception as exc:
             logger.exception("Ошибка обработчика сборки %s", run_id)
-            result = ipc.Failed(
+            return ipc.Failed(
                 type="event",
                 event="failed",
                 runId=run_id,
@@ -57,6 +65,15 @@ def serve(
                     message=str(exc) or type(exc).__name__,
                 ),
             )
+
+    def run(attempt: _Attempt, params: dict[str, object]) -> None:
+        nonlocal active
+        if attempt.model:
+            result: ipc.Event = model_commands.download(
+                attempt.model, attempt.run_id, attempt.stop, progress
+            )
+        else:
+            result = run_build(params, attempt.run_id, attempt.stop)
         with lock:
             active = None
             write(result)
@@ -94,24 +111,51 @@ def serve(
         elif not ready:
             fail("handshakeRequired", "Сначала согласуйте версию протокола")
         elif method == "stop":
-            if active and active[0] == params.get("runId"):
-                active[1].set()
-                reply(runId=active[0], accepted=True)
+            if active and active.run_id == params.get("runId"):
+                active.stop.set()
+                reply(runId=active.run_id, accepted=True)
             else:
-                fail("notRunning", "Нет такой активной сборки")
-        elif (
+                fail("notRunning", "Нет такой активной операции")
+        elif method == "models":
+            if params:
+                fail("invalidParams", "Список моделей не принимает параметров")
+                return
+            try:
+                catalog = model_commands.catalog()
+            except models.ModelError as exc:
+                fail("modelsUnavailable", str(exc))
+                return
+            except (OSError, RuntimeError):
+                fail("modelsUnavailable", "Не удалось прочитать каталог моделей")
+                return
+            if active and active.model:
+                catalog["activeDownload"] = ipc.ActiveDownload(
+                    runId=active.run_id,
+                    bundleId=active.model.bundle_id,
+                    revision=active.model.revision,
+                )
+            reply(**catalog)
+        elif method == "download" or (
             method == "build"
             and build is not None
             and (accepts_build is None or accepts_build(params))
         ):
             if active:
-                fail("busy", "Сборка уже выполняется")
+                fail("busy", "Уже выполняется сборка или загрузка модели")
                 return
-            run_id, stop = uuid4().hex, Event()
-            worker = Thread(target=run, args=(build, params, run_id, stop))
+            model = None
+            if method == "download":
+                model = model_commands.selection(params)
+                if model is None:
+                    fail(
+                        "invalidModel",
+                        "Укажите только bundleId и revision комплекта из каталога",
+                    )
+                    return
+            active = _Attempt(uuid4().hex, Event(), model)
+            worker = Thread(target=run, args=(active, params))
             worker.start()
-            active = run_id, stop
-            reply(runId=run_id)
+            reply(runId=active.run_id)
         else:
             fail("notImplemented", f"Операция {method} пока недоступна")
 
@@ -136,6 +180,6 @@ def serve(
     finally:
         with lock:
             if active:
-                active[1].set()
+                active.stop.set()
         if worker:
             worker.join()

@@ -1,0 +1,9 @@
+{"type":"command","requestId":"q1","method":"hello","params":{"protocolVersion":1}}
+{"type":"response","requestId":"q1","result":{"protocolVersion":1}}
+{"type":"command","requestId":"q2","method":"models","params":{}}
+{"type":"response","requestId":"q2","result":{"models":[{"bundleId":"Qwen/Qwen3-VL-8B-Instruct-GGUF","revision":"f982a07559d4a2f6c8744d840bf6fccab30eea96","state":"available","language":{"filename":"Qwen3VL-8B-Instruct-Q4_K_M.gguf","sizeBytes":5027784800},"mmproj":{"filename":"mmproj-Qwen3VL-8B-Instruct-F16.gguf","sizeBytes":1159029824}}]}}
+{"type":"command","requestId":"q3","method":"download","params":{"bundleId":"Qwen/Qwen3-VL-8B-Instruct-GGUF","revision":"f982a07559d4a2f6c8744d840bf6fccab30eea96"}}
+{"type":"response","requestId":"q3","result":{"runId":"d1"}}
+{"type":"event","runId":"d1","event":"progress","stage":"download","current":5027784800,"total":6186814624,"filename":"mmproj-Qwen3VL-8B-Instruct-F16.gguf"}
+{"type":"event","runId":"d1","event":"progress","stage":"verify","current":6186814624,"total":6186814624,"filename":"mmproj-Qwen3VL-8B-Instruct-F16.gguf"}
+{"type":"event","runId":"d1","event":"downloaded","stage":"verify"}
