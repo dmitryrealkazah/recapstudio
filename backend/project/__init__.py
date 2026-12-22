@@ -6,7 +6,7 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from backend.contracts import AnalysisSettings, ModelVersion, Project
 from backend.project.video import AdmittedVideo, Film, admit_video, inspect_film
@@ -137,19 +137,22 @@ class ProjectFile:
     path: Path
     draft: Draft
     unavailable: tuple[Path, ...]
+    project_id: UUID
     _snapshot: bytes
 
     def save(self, project: Draft) -> "ProjectFile":
-        return _write(self.path, project, self._snapshot)
+        return _write(self.path, project, self.project_id, self._snapshot)
 
 
 # @requirement REQ-PRJ-001
 def create_project(directory: Path, project: Draft) -> ProjectFile:
-    return _write(directory.resolve() / "project.json", project, None)
+    return _write(directory.resolve() / "project.json", project, uuid4(), None)
 
 
 # @requirement REQ-OUT-005
-def _write(path: Path, project: Draft, previous: bytes | None) -> ProjectFile:
+def _write(
+    path: Path, project: Draft, project_id: UUID, previous: bytes | None
+) -> ProjectFile:
     _validate(project)
     for source in (project.film, project.csv, project.voice_dir):
         if source is None:
@@ -159,7 +162,12 @@ def _write(path: Path, project: Draft, previous: bytes | None) -> ProjectFile:
         ):
             raise ValueError(f"Файл проекта совпадает с исходником: {source}")
     snapshot = json.dumps(
-        {"version": 1, "revision": uuid4().hex, "project": asdict(project)},
+        {
+            "version": 1,
+            "project_id": project_id.hex,
+            "revision": uuid4().hex,
+            "project": asdict(project),
+        },
         ensure_ascii=False,
         default=str,
         allow_nan=False,
@@ -174,7 +182,19 @@ def _write(path: Path, project: Draft, previous: bytes | None) -> ProjectFile:
             if path.is_symlink() or path.read_bytes() != previous:
                 raise ValueError(f"Проект изменился, откройте его заново: {path}")
             os.replace(tmp, path)
-    return ProjectFile(path, project, _unavailable(project), snapshot)
+    return ProjectFile(path, project, _unavailable(project), project_id, snapshot)
+
+
+def _identifier(name: str, value: object) -> UUID:
+    if isinstance(value, str):
+        try:
+            identifier = UUID(value)
+        except ValueError:
+            pass
+        else:
+            if identifier.version == 4 and identifier.hex == value:
+                return identifier
+    raise ValueError(f"{name}: ожидался UUID4 в формате hex")
 
 
 # @requirement REQ-RUN-004
@@ -186,8 +206,15 @@ def open_project(directory: Path) -> ProjectFile:
     snapshot = path.read_bytes()
     try:
         data = json.loads(snapshot)
-        if data["version"] != 1 or not isinstance(data["revision"], str):
+        if data["version"] != 1:
             raise ValueError("Неизвестная версия проекта")
+        revision = _identifier("revision", data["revision"])
+        # У старых проектов первая сохранённая после открытия версия закрепит ID.
+        project_id = (
+            _identifier("project_id", data["project_id"])
+            if "project_id" in data
+            else revision
+        )
         fields = data["project"]
         settings = fields["analysis"]
         if settings is not None:
@@ -200,4 +227,4 @@ def open_project(directory: Path) -> ProjectFile:
     except (AttributeError, KeyError, TypeError, IndexError) as exc:
         raise ValueError(f"Неверное описание проекта: {path}") from exc
     _validate(project)
-    return ProjectFile(path, project, _unavailable(project), snapshot)
+    return ProjectFile(path, project, _unavailable(project), project_id, snapshot)
