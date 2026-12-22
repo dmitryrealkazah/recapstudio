@@ -11,6 +11,14 @@ from backend.contracts import Phrase
 
 
 @dataclass(frozen=True)
+class TextPhrase:
+    phrase_id: str
+    csv_line: int
+    text: str
+    anchor_ms: int
+
+
+@dataclass(frozen=True)
 class ScriptIssue:
     csv_line: int | None
     phrase_id: str | None
@@ -68,24 +76,42 @@ _FIELD = r'(?:"(?:[^"]|"")*"|[^";]*)'
 _RECORD = re.compile(rf"{_FIELD};{_FIELD};{_FIELD}[\r\n]*")
 
 
-# @requirement REQ-TEXT-002
-# @requirement REQ-TEXT-003
 def load_script(
     csv_path: Path, voice_dir: Path, duration_seconds: Fraction
 ) -> tuple[Phrase, ...]:
     """Вернуть все реплики в порядке CSV либо поднять ScriptError с полем issues."""
+    phrases, recordings = _parse(csv_path, duration_seconds, voice_dir)
+    return tuple(
+        Phrase(p.phrase_id, p.csv_line, p.text, p.anchor_ms, recordings[p.phrase_id][0])
+        for p in phrases
+    )
+
+
+# @requirement REQ-PRJ-006
+def load_subtitle_script(
+    csv_path: Path, duration_seconds: Fraction
+) -> tuple[TextPhrase, ...]:
+    phrases, _ = _parse(csv_path, duration_seconds, None)
+    return phrases
+
+
+# @requirement REQ-TEXT-002
+# @requirement REQ-TEXT-003
+def _parse(
+    csv_path: Path, duration_seconds: Fraction, voice_dir: Path | None
+) -> tuple[tuple[TextPhrase, ...], dict[str, list[Path]]]:
     data = _read_csv(csv_path)
     stream = StringIO(data, newline="")
     rows = csv.reader(stream, delimiter=";", strict=True)
     issues: list[ScriptIssue] = []
-    phrases: list[Phrase] = []
+    phrases: list[TextPhrase] = []
     seen: dict[str, int] = {}
     line = 1
     start = 0
     try:
         if next(rows, None) != ["id", "time", "text"]:
             raise ScriptError(ScriptIssue(1, None, "Ожидается заголовок id;time;text"))
-        recordings = _recordings(voice_dir)
+        recordings = _recordings(voice_dir) if voice_dir is not None else {}
         while True:
             line = rows.line_num + 1
             start = stream.tell()
@@ -121,7 +147,12 @@ def load_script(
             elif anchor >= duration_seconds * 1000:
                 issues.append(ScriptIssue(line, phrase_id, "Метка за пределами фильма"))
 
+            if anchor is not None and not issues:
+                phrases.append(TextPhrase(phrase_id, line, text, anchor))
+
             # @requirement REQ-AUD-002
+            if voice_dir is None:
+                continue
             matches = recordings.get(phrase_id, [])
             if not matches:
                 issues.append(
@@ -132,8 +163,6 @@ def load_script(
                 issues.append(
                     ScriptIssue(line, phrase_id, f"Несколько записей: {names}")
                 )
-            elif anchor is not None and not issues:
-                phrases.append(Phrase(phrase_id, line, text, anchor, matches[0]))
     except csv.Error as exc:
         # При ошибке кавычек reader не возвращает даже уже прочитанное поле ID.
         prefix = re.match(r'([0-9]+|"[0-9]+");', data[start : stream.tell()])
@@ -147,4 +176,4 @@ def load_script(
         raise ScriptError(*issues)
     if not phrases:
         raise ScriptError(ScriptIssue(2, None, "В CSV нет реплик"))
-    return tuple(phrases)
+    return tuple(phrases), recordings
