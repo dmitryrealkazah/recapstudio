@@ -35,6 +35,14 @@ class Film:
     def duration_seconds(self) -> Fraction:
         return self.source.duration_ticks * self.source.time_base
 
+    @property
+    def timeline_fps(self) -> Fraction:
+        """Частота для расчёта границ; сама по себе не подтверждает сетку PTS."""
+        fps = _TIMELINE.get(self.source.fps)
+        if fps is None:
+            raise ValueError(f"Неподдерживаемая частота {self.source.fps}")
+        return fps
+
 
 @dataclass(frozen=True)
 class AdmittedVideo:
@@ -258,12 +266,11 @@ def admit_video(path: Path) -> AdmittedVideo:
             raise ValueError(
                 f"Неподдерживаемое видео: {source.codec}, {film.pixel_format}, бит: {film.raw_bits}"
             )
-        if source.fps not in _TIMELINE:
-            raise ValueError(f"Неподдерживаемая частота {source.fps}")
+        timeline_fps = film.timeline_fps
         pts = _read_pts(path, film)
         if film != inspect_film(path):
             raise ValueError("Фильм изменился во время проверки")
-        return AdmittedVideo(film, pts, _TIMELINE[source.fps])
+        return AdmittedVideo(film, pts, timeline_fps)
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"{exc}. Подготовьте самостоятельно MKV с H.264 8 бит 4:2:0 "

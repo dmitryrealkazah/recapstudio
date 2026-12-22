@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from backend import recent
 from backend.cache import cache_size, clear_cache
+from backend.ipc.subtitle_preview import subtitle_preview
 from backend.project import (
     AudioProbe,
     Draft,
@@ -24,6 +25,7 @@ METHODS = {
     "cache",
     "clearCache",
     "audioTracks",
+    "subtitlePreview",
 }
 _OPTIONS = {
     "mode": "mode",
@@ -189,6 +191,14 @@ class Session:
             )
 
         _fields(params, "inputRevision")
+        if method == "subtitlePreview":
+            # Не открываем чужой снимок: у него может быть активна папка диктора.
+            if (
+                current.path.is_symlink()
+                or current.path.read_bytes() != current._snapshot
+            ):
+                raise ValueError("Проект изменился, откройте его заново")
+            return subtitle_preview(current.draft, self.revision)
         if method == "refresh":
             return self._select(current.refresh())
         return _cache(current, clear=method == "clearCache")
