@@ -1,13 +1,15 @@
 """Один открытый проект на соединение; ревизия действует только до смены снимка."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from backend import recent
 from backend.cache import cache_size, clear_cache
+from backend.contracts import AnalysisSettings, ModelVersion
 from backend.ipc.subtitle_preview import subtitle_preview
+from backend.models.profiles import default_settings, runtime
 from backend.project import (
     AudioProbe,
     Draft,
@@ -57,6 +59,17 @@ def _source(value: object) -> Path | None:
     return Path(text) if (text := _text(value)) else None
 
 
+# @requirement REQ-MDL-005
+def _analysis(value: object) -> AnalysisSettings:
+    if not isinstance(value, dict) or not isinstance(value.get("model"), dict):
+        raise TypeError("analysis: нужны настройки и версия модели")
+    data = value.copy()
+    model = ModelVersion(**data.pop("model"))
+    settings = AnalysisSettings(model=model, **data)
+    runtime(settings)
+    return settings
+
+
 def _cache(project: ProjectFile, *, clear: bool = False) -> dict[str, object]:
     try:
         report = clear_cache(project) if clear else cache_size(project)
@@ -69,6 +82,18 @@ class Session:
     current: ProjectFile | None = None
     revision = ""
     probe: AudioProbe | None = None
+
+    def snapshot(self, params: dict[str, object]) -> ProjectFile:
+        _fields(params, "inputRevision")
+        current = self.current
+        if (
+            current is None
+            or params["inputRevision"] != self.revision
+            or current.path.is_symlink()
+            or current.path.read_bytes() != current._snapshot
+        ):
+            raise ValueError("Проект изменился, откройте его заново")
+        return current
 
     def _select(
         self, project: ProjectFile, *, remember: bool = False
@@ -91,6 +116,8 @@ class Session:
             "film": str(draft.film or ""),
             "csv": str(draft.csv or ""),
             "voiceDir": str(draft.voice_dir or ""),
+            # @requirement REQ-MDL-004
+            "analysis": asdict(draft.analysis or default_settings()),
             **{key: getattr(draft, field) for key, field in _OPTIONS.items()},
             "unavailable": list(map(str, project.unavailable)),
             "cache": _cache(project),
@@ -156,11 +183,14 @@ class Session:
                 "radiusSeconds",
                 *options,
                 *confirmation,
+                *(("analysis",) if options and "analysis" in params else ()),
             )
             # Как при чтении project.json, типы проверяет проект до записи.
             settings: dict[str, Any] = {
                 field: params[key] for key, field in options.items()
             }
+            if "analysis" in params:
+                settings["analysis"] = _analysis(params["analysis"])
             voice = _source(params["voiceDir"])
             if (
                 settings.get("mode", current.draft.mode) == "subtitles"
@@ -190,15 +220,9 @@ class Session:
                 current.save(updated, probe=probe, audio_reconfirmed=reconfirmed)
             )
 
-        _fields(params, "inputRevision")
         if method == "subtitlePreview":
-            # Не открываем чужой снимок: у него может быть активна папка диктора.
-            if (
-                current.path.is_symlink()
-                or current.path.read_bytes() != current._snapshot
-            ):
-                raise ValueError("Проект изменился, откройте его заново")
-            return subtitle_preview(current.draft, self.revision)
+            return subtitle_preview(self.snapshot(params).draft, self.revision)
+        _fields(params, "inputRevision")
         if method == "refresh":
             return self._select(current.refresh())
         return _cache(current, clear=method == "clearCache")

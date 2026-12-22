@@ -14,7 +14,7 @@ class Bundle:
         return self.language.size_bytes + self.mmproj.size_bytes
 
 
-# Кандидаты S06, не список совместимых Runtime.
+# Обе пары проверены в S06 с b13604.
 CANDIDATES = (
     Bundle(
         ModelVersion(
@@ -47,3 +47,5 @@ CANDIDATES = (
         ),
     ),
 )
+
+QWEN_4B, QWEN_8B = CANDIDATES
