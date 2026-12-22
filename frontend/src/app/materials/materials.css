@@ -1,0 +1,13 @@
+:host { display: block; }
+.heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: .7rem; }
+.source {
+  display: grid; grid-template-columns: 9rem 1fr 8rem; align-items: center;
+  gap: .85rem; padding: 1.1rem 1.25rem;
+}
+.source + .source { border-top: 1px solid #333c49; }
+label small { margin-left: .35rem; font-weight: normal; }
+.cache { padding: 1.15rem 1.25rem; margin-top: 1.4rem; }
+.cache span { margin-left: .6rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) {
+  .source { grid-template-columns: 1fr; gap: .5rem; }
+}

@@ -42,12 +42,20 @@ async function open() {
     emit({ type: 'response', requestId: command.requestId, error });
   reply(ready.result);
   await settle();
-  expect(commands.map(c => c.method)).toEqual(['hello', 'models']);
+  expect(commands.map(c => c.method)).toEqual(['hello', 'recent']);
+  reply({ projects: [] });
+  await settle();
+  const tab = (name: 'Модели' | 'Тестовый режим') =>
+    Array.from(el.querySelectorAll<HTMLButtonElement>('header nav button'))
+      .find(button => button.textContent.trim().startsWith(name))!.click();
+  tab('Модели');
+  await settle();
+  expect(commands.map(c => c.method)).toEqual(['hello', 'recent', 'models']);
   return {
     commands, emit, reply, reject, settle, el,
     text: () => el.querySelector('app-models')!.textContent!,
     action: (name: string) => el.querySelector<HTMLButtonElement>(`button[aria-label="${name} ${title}"]`)!,
-    tab: (index: number) => el.querySelectorAll<HTMLButtonElement>('nav button')[index].click(),
+    tab,
   };
 }
 
@@ -57,7 +65,7 @@ it('только по команде запрашивает пару, разли
   const ui = await open();
   ui.reply(catalog.result);
   await ui.settle();
-  expect(ui.commands).toHaveLength(2);
+  expect(ui.commands).toHaveLength(3);
   expect(ui.text()).toContain('%LOCALAPPDATA%\\RecapStudio\\models');
   expect(ui.text()).toContain(model.language.filename);
   expect(ui.text()).toContain(model.mmproj.filename);
@@ -66,8 +74,8 @@ it('только по команде запрашивает пару, разли
   ui.action('Скачать').click();
   ui.action('Скачать').click();
   await ui.settle();
-  expect(ui.commands).toHaveLength(3);
-  expect(ui.commands[2]).toMatchObject({ method: 'download', params: download.params });
+  expect(ui.commands).toHaveLength(4);
+  expect(ui.commands[3]).toMatchObject({ method: 'download', params: download.params });
   ui.reply(receipt.result);
   ui.emit(progress);
   await ui.settle();
@@ -81,7 +89,7 @@ it('только по команде запрашивает пару, разли
   expect(ui.text()).not.toContain('Файлы проверены');
   ui.emit(downloaded);
   await ui.settle();
-  expect(ui.commands[3].method).toBe('models');
+  expect(ui.commands[4].method).toBe('models');
   ui.reply({ models: [{ ...model, state: 'downloaded' }] });
   await ui.settle();
   expect(ui.text()).toContain('Файлы проверены');
@@ -132,9 +140,9 @@ it.each([
   expect(ui.text()).toContain(notice);
 
   for (const state of ['downloaded', 'available']) {
-    ui.tab(1);
+    ui.tab('Тестовый режим');
     await ui.settle();
-    ui.tab(0);
+    ui.tab('Модели');
     await ui.settle();
     ui.reply({ models: [{ ...model, state }] });
     await ui.settle();
@@ -153,9 +161,9 @@ it('восстанавливает активную пару, ждёт итог 
   ui.emit(progress);
   await ui.settle();
   expect(ui.action('Скачать').disabled).toBe(true);
-  ui.tab(1);
+  ui.tab('Тестовый режим');
   await ui.settle();
-  ui.tab(0);
+  ui.tab('Модели');
   await ui.settle();
   const stale = ui.commands.at(-1)!;
   expect(stale.method).toBe('models');
@@ -192,7 +200,7 @@ it('после ошибки каталога повторяет чтение б�
   expect(ui.text()).toContain('Нет доступа');
   ui.el.querySelector<HTMLButtonElement>('app-models button')!.click();
   await ui.settle();
-  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'models', 'models']);
+  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'recent', 'models', 'models']);
   ui.reply(catalog.result);
   await ui.settle();
   expect(ui.action('Скачать').disabled).toBe(false);
@@ -202,9 +210,9 @@ it('при возврате находит активную загрузку и 
   const ui = await open();
   ui.reply(catalog.result);
   await ui.settle();
-  ui.tab(1);
+  ui.tab('Тестовый режим');
   await ui.settle();
-  ui.tab(0);
+  ui.tab('Модели');
   await ui.settle();
   ui.reply({ ...catalog.result, activeDownload: { ...download.params, ...receipt.result } });
   await ui.settle();
@@ -221,5 +229,5 @@ it('при возврате находит активную загрузку и 
   await ui.settle();
   expect(ui.text()).toContain('Загрузка отменена');
   expect(ui.action('Скачать').disabled).toBe(false);
-  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'models', 'models', 'stop', 'models']);
+  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'recent', 'models', 'models', 'stop', 'models']);
 });

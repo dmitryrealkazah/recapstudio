@@ -1,0 +1,172 @@
+<header>
+  <div class="brand row">
+    <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#65e5c4"/>
+      <path d="M7 8h18v3H7zm0 6h6v10H7zm9 0 9 5-9 5z" fill="#102421"/>
+    </svg>
+    RecapStudio <p-tag value="Среда разработки" />
+  </div>
+  <nav class="row" aria-label="Разделы">
+    <button [attr.aria-pressed]="screen() === 'projects'" (click)="navigate('projects')">
+      {{ project() ? 'Проект' : 'Проекты' }}
+    </button>
+    <button [attr.aria-pressed]="screen() === 'models'" (click)="navigate('models')">
+      Модели{{ downloading() ? ' · загрузка' : '' }}
+    </button>
+    <button [attr.aria-pressed]="screen() === 'testing'" (click)="navigate('testing')">
+      Тестовый режим{{ building() ? ' · сборка' : '' }}
+    </button>
+  </nav>
+</header>
+<main>
+  @if (!native) {
+    <p role="status">Для работы с локальными файлами откройте RecapStudio в окне Tauri, а не в браузере.</p>
+  } @else if (connectionError()) {
+    <p role="alert">Связь с Python: {{ connectionError() }} Перезапустите приложение.</p>
+  } @else if (!ready()) {
+    <p role="status">Подключение к Python…</p>
+  }
+
+  @if (screen() !== 'projects') {
+    <div class="narrow">
+      <button class="back" (click)="navigate('projects')">
+        ← {{ project() ? 'Вернуться в проект' : 'К проектам' }}
+      </button>
+    </div>
+  }
+  <div class="narrow" [hidden]="screen() !== 'models'">
+    @if (visitedModels() && ready()) { <app-models /> }
+  </div>
+  <div class="narrow" [hidden]="screen() !== 'testing'">
+    <app-vertical [hidden]="screen() !== 'testing'" [attr.inert]="!ready() ? '' : null" />
+  </div>
+
+  @if (screen() === 'projects') {
+    @if (building() || downloading()) {
+      <p role="status">Изменения недоступны: {{ building() ? 'идёт тестовая сборка' : 'загружается модель' }}.</p>
+    }
+    @if (pending()) { <p role="status">Работа с файлами…</p> }
+    @if (error()) { <p role="alert">{{ error() }}</p> }
+    @if (project(); as p) {
+      <div class="row title">
+        <button [disabled]="locked() || dirty()" (click)="home()">← Недавние</button>
+        <div class="identity">
+          <h1 [title]="p.name">{{ p.name }}</h1>
+          <small [title]="p.path">{{ p.path }}</small>
+        </div>
+        <span class="state">{{ dirty() ? 'Есть изменения' : 'Сборка пока недоступна' }}</span>
+        <button disabled>Собрать</button>
+      </div>
+      @if (p.warning) { <p role="alert">{{ p.warning }}</p> }
+      <nav class="row tabs" aria-label="Проект">
+        @for (label of tabs; track label) {
+          <button [attr.aria-pressed]="tab() === label" (click)="tab.set(label)">{{ label }}</button>
+        }
+      </nav>
+      @if (dirty()) {
+        <div class="row edits">
+          <span>{{ seconds(radius()) ? 'Несохранённые пути и параметры' : 'Исправьте радиус в параметрах' }}</span>
+          <button [disabled]="locked()" (click)="restore(p)">Отменить правки</button>
+          <button class="primary" [disabled]="locked() || !seconds(radius())" (click)="save()">Сохранить</button>
+        </div>
+      }
+      @switch (tab()) {
+        @case ('Материалы') {
+          <app-materials [project]="p" [(sources)]="sources" [locked]="locked()" [dirty]="dirty()"
+            [picker]="picker" (pick)="pick($event)" (refresh)="save()" (clear)="clearCache()" />
+        }
+        @case ('Параметры') {
+          <section class="panel">
+            <label for="radius">Радиус поиска, с</label>
+            <input id="radius" #radiusInput inputmode="decimal" [value]="radius()" [disabled]="locked()"
+              [attr.aria-invalid]="!seconds(radius())" (input)="radius.set(radiusInput.value)" />
+            <p>Одинаково до и после ориентира для всех реплик. Введите число больше нуля.</p>
+          </section>
+          <section class="panel">
+            <h2>Модель подбора</h2>
+            <p>Комплекты доступны всем проектам. Выбор модели для проекта пока недоступен.</p>
+            <button (click)="navigate('models')">Перейти к моделям</button>
+          </section>
+        }
+        @case ('Реплики') {
+          <div class="workspace">
+            <section class="panel">
+              <h2>Реплики пересказа</h2>
+              <p>Проверка строк ещё не подключена.</p>
+              <button (click)="tab.set('Материалы')">К материалам</button>
+            </section>
+            <section class="panel">
+              <h2>Сцена фильма</h2>
+              <p>Просмотр сцены и прослушивание диктора пока недоступны.</p>
+            </section>
+          </div>
+        }
+        @case ('Сборки') {
+          <section class="panel">
+            <h2>История сборок</h2>
+            <p>Здесь появятся версии монтажа и отчёты. Сборка из материалов проекта пока недоступна.</p>
+          </section>
+        }
+      }
+    } @else {
+      <div class="start">
+        <div>
+          <small class="eyebrow">Локальный монтаж</small>
+          <h1>Проекты</h1>
+          <p>Один фильм или серия, пересказ и записи диктора для таймлайна DaVinci Resolve.</p>
+          <div class="actions">
+            <button class="primary" [disabled]="locked()" (click)="begin('create')">＋ Создать проект</button>
+            <button [disabled]="locked()" (click)="begin('open')">Открыть с диска</button>
+          </div>
+        </div>
+        <div>
+          @if (start(); as mode) {
+            <form class="panel" (submit)="$event.preventDefault(); open(directory(), mode === 'create')">
+              <h2>{{ mode === 'create' ? 'Новый проект' : 'Открыть проект' }}</h2>
+              @if (mode === 'create') {
+                <label for="name">Название проекта</label>
+                <input required id="name" #title [disabled]="locked()" [value]="name()" (input)="name.set(title.value)" />
+              }
+              <label for="directory">Папка проекта</label>
+              <div class="row">
+                <input required id="directory" #folder placeholder="Полный путь" [value]="directory()"
+                  [disabled]="locked()" (input)="directory.set(folder.value)" />
+                @if (picker) {
+                  <button type="button" [disabled]="locked()" (click)="pick('directory')">Выбрать…</button>
+                }
+              </div>
+              <small>{{ mode === 'create' ? 'В папке будет создан project.json.' : 'Укажите папку с project.json.' }}</small>
+              @if (mode === 'create') {
+                <label for="initial">Радиус поиска, с</label>
+                <input required id="initial" #initial inputmode="decimal" [disabled]="locked()"
+                  [value]="initialRadius()" (input)="initialRadius.set(initial.value)" />
+                <small>Больше нуля. До и после ориентира каждой реплики.</small>
+              }
+              <div class="row submit">
+                <button type="button" [disabled]="locked()" (click)="begin(null)">Отмена</button>
+                <button class="primary" [disabled]="locked() || !directory().trim() ||
+                  (mode === 'create' && (!name().trim() || !seconds(initialRadius())))">
+                  {{ mode === 'create' ? 'Создать' : 'Открыть' }}
+                </button>
+              </div>
+            </form>
+          } @else {
+            <h2>Недавние проекты</h2>
+            @for (item of recent(); track item.path) {
+              <button class="recent" [title]="item.path" [disabled]="locked() || !item.available" (click)="open(item.path)">
+                <strong>{{ item.name }}</strong>
+                <small>{{ date(item.openedAt) }}</small>
+                <span>{{ item.path }}</span>
+                @if (!item.available) { <small class="error">Путь недоступен · Откройте с диска</small> }
+              </button>
+            } @empty {
+              @if (!pending() && !error()) {
+                <div class="empty">Здесь появятся проекты, которые вы открывали на этом компьютере.</div>
+              }
+            }
+          }
+        </div>
+      </div>
+    }
+  }
+</main>

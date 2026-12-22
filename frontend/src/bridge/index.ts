@@ -5,7 +5,13 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { Subject } from 'rxjs';
 
 type Revision = { inputRevision: string };
-type Project = Revision & { path: string };
+export type Sources = { film: string; csv: string; voiceDir: string };
+type CacheReport = { bytes: number | null; errors: string[] };
+export type Project = Revision & Sources & {
+  path: string; name: string; radiusSeconds: number; unavailable: string[];
+  cache: CacheReport; warning: string;
+};
+export type Recent = { path: string; name: string; openedAt: string; available: boolean };
 type Attempt = { runId: string };
 type Version = { buildId: string };
 type Phrase = { phraseId: string };
@@ -22,18 +28,19 @@ export type ModelEntry = Model & {
 // @requirement REQ-PRJ-001
 export type Operations = {
   hello: [{ protocolVersion: number }, { protocolVersion: number }];
-  recent: [Empty, { paths: string[] }];
+  recent: [Empty, { projects: Recent[] }];
   create: [{ path: string; name: string; radiusSeconds: number }, Project];
   open: [{ path: string }, Project];
-  materials: [Revision & { film: string; csv: string; voiceDir: string; radiusSeconds: number }, Revision];
+  materials: [Revision & Sources & { radiusSeconds: number }, Project];
+  refresh: [Revision, Project];
   validate: [Revision, Revision & { phraseIds: string[] }];
   preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];
   build: [Revision, Attempt];
   stop: [Attempt, Attempt & { accepted: boolean }];
   versions: [Empty, { versions: Version[] }];
   report: [Version, Version & { issues: Issue[] }];
-  cache: [Empty, { bytes: number }];
-  clearCache: [Empty, { bytes: number }];
+  cache: [Revision, CacheReport];
+  clearCache: [Revision, CacheReport];
   models: [Empty, { models: ModelEntry[]; activeDownload?: Attempt & Model }];
   download: [Model, Attempt];
 };

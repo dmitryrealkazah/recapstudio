@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dialogs;
+
 use recapstudio::{Backend, python};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -36,7 +38,11 @@ fn main() {
             app.manage(Mutex::new(Some(backend)));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![connect, request])
+        .invoke_handler(tauri::generate_handler![
+            connect,
+            request,
+            dialogs::pick_path
+        ])
         .build(tauri::generate_context!())
         .expect("Не удалось запустить RecapStudio")
         .run(|app, event| {

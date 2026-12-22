@@ -1,0 +1,52 @@
+:host {
+  display: block; min-height: 100vh; background: #101419; color: #b6c3d2;
+  font: clamp(15px, .75vw, 18px)/1.45 "Segoe UI", system-ui, sans-serif;
+  color-scheme: dark;
+}
+header {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; justify-content: space-between;
+  background: #161c23; padding: .75rem 3vw; border-bottom: 1px solid #303946;
+}
+.brand { color: #f1f5fa; font-weight: 650; font-size: 1.18rem; letter-spacing: -.025em; }
+p-tag { color: #b7c8db; font: 500 .77rem/1.5 "Segoe UI", sans-serif; letter-spacing: 0;
+  padding: .15rem .45rem; border: 1px solid #3b4858; border-radius: .35rem; }
+nav.row { gap: .2rem; flex-wrap: wrap; }
+nav button, .back { border: none; background: none; color: #afbed0; }
+nav button[aria-pressed=true] { background: #203632; color: #74ebce; }
+main { padding: clamp(1rem, 2vw, 2.5rem) 3vw; margin: auto; }
+.narrow { max-width: 62rem; margin: auto; }
+.back { margin: 0 0 1rem; }
+.start {
+  display: grid; grid-template-columns: minmax(14rem, 2fr) minmax(23rem, 3fr);
+  gap: clamp(2rem, 5vw, 7rem); max-width: 78rem; margin: clamp(1rem, 10vh, 10rem) auto;
+}
+.eyebrow { color: #65e5c4; text-transform: uppercase; letter-spacing: .16em; font-weight: 600; }
+.start h1 { font-size: clamp(2.2rem, 3.3vw, 3.6rem); letter-spacing: -.04em; }
+.start p { margin: .5rem 0 1.6rem; max-width: 38ch; }
+.actions { display: grid; gap: .65rem; max-width: 19rem; }
+.actions button { padding: .75rem; }
+.empty { padding: 2rem; margin-top: 1rem; border: 1px dashed #414b59; border-radius: .7rem; }
+.recent {
+  width: 100%; text-align: left; display: grid; grid-template-columns: 1fr auto;
+  gap: .35rem 1rem; margin-top: .75rem; padding: 1rem; background: #1a2028;
+}
+.recent:disabled { opacity: .84; }
+.recent span, .recent .error { grid-column: 1/-1; }
+.recent span { color: #b6c3d2; font-weight: 400; }
+.recent span, .recent strong, .identity > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.panel { padding: 1.35rem; margin-bottom: 1rem; }
+label { display: block; margin: .9rem 0 .4rem; }
+input[inputmode=decimal] { max-width: 10rem; display: block; }
+.submit { margin-top: 1.3rem; justify-content: flex-end; }
+.identity { flex: 1; }
+.tabs { border-bottom: 1px solid #333c49; margin: 1rem 0 1.2rem; }
+.tabs button { border-radius: 0; border-bottom: 2px solid transparent; }
+.tabs button[aria-pressed=true] { border-color: currentColor; background: none; }
+.edits { justify-content: flex-end; margin-bottom: 1rem; flex-wrap: wrap; color: #f8d59b; }
+/* @requirement REQ-UI-003 */
+.workspace { display: grid; grid-template-columns: 3fr 2fr; gap: 1.2rem; }
+@media (max-width: 720px) {
+  .start, .workspace { grid-template-columns: 1fr; }
+  .title { flex-wrap: wrap; }
+  .identity { flex-basis: 50%; }
+}

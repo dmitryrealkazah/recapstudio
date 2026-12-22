@@ -1,6 +1,6 @@
 import { filter, firstValueFrom } from 'rxjs';
 import { expect, it } from 'vitest';
-import { Bridge } from '..';
+import { Bridge, Operations } from '..';
 
 // Vitest запускается в Node, но сборка спецификаций Angular рассчитана на браузер.
 declare const process: {
@@ -103,14 +103,24 @@ it('отклоняет запрос при обрыве связи', async () =>
 
 // @verifies REQ-PRJ-001
 it('передаёт пути материалов локального проекта в процесс Python', async () => {
-  const params = {
-    inputRevision: 'v1', film: 'C:\\Мой фильм\\фильм.mkv', csv: 'C:\\план.csv',
-    voiceDir: 'C:\\Диктор', radiusSeconds: 2,
-  };
-  const { bridge, close } = python('tests.integration.test_ipc_peer', 'materials');
+  const { bridge, close } = python('tests.integration.test_project_ipc');
   try {
     await bridge.call('hello', { protocolVersion: 1 });
-    expect(await bridge.call('materials', params)).toEqual({ inputRevision: 'v2' });
+    const { projects: [{ path }] } = await bridge.call('recent', {});
+    const { inputRevision } = await bridge.call('open', { path });
+    const base = path + (process.platform === 'win32' ? '\\' : '/');
+    const params = {
+      inputRevision, film: base + 'фильм.mkv', csv: base + 'план.csv',
+      voiceDir: base + 'Диктор', radiusSeconds: 3.5,
+    };
+    const saved: Operations['materials'][1] = await bridge.call('materials', params);
+    expect(saved.inputRevision).not.toBe(inputRevision);
+    const expected: Operations['materials'][1] = {
+      ...params, inputRevision: expect.any(String), path, name: 'Фильм', unavailable: [params.csv],
+      cache: { bytes: 0, errors: [] }, warning: '',
+    };
+    expect(saved).toEqual(expected);
+    expect(await bridge.call('open', { path })).toEqual(expected);
   } finally { close(); }
 });
 

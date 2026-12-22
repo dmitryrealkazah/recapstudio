@@ -1,18 +1,22 @@
 import { filter, firstValueFrom } from 'rxjs';
 import { expect, it } from 'vitest';
-import { Bridge, Message, Transport } from './index';
+import { Bridge, Message, Operations, Transport } from './index';
 import { testBridge } from './testing';
 
 // @verifies REQ-PRJ-001
 it('передаёт пути MKV, CSV и каталога диктора одной ревизией', async () => {
   const params = {
-    inputRevision: 'v1', film: 'film.mkv', csv: 'план.csv', voiceDir: 'голос', radiusSeconds: 2,
+    inputRevision: 'v1', film: 'D:\\film.mkv', csv: 'D:\\план.csv', voiceDir: 'D:\\голос', radiusSeconds: 2,
+  };
+  const result: Operations['materials'][1] = {
+    ...params, inputRevision: 'v2', name: 'Фильм', path: 'D:\\Проект',
+    unavailable: [params.csv], cache: { bytes: 42, errors: [] }, warning: '',
   };
   const bridge = testBridge((command, emit) => {
     expect(command).toMatchObject({ type: 'command', method: 'materials', params });
-    emit({ type: 'response', requestId: command.requestId, result: { inputRevision: 'v2' } });
+    emit({ type: 'response', requestId: command.requestId, result });
   });
-  expect(await bridge.call('materials', params)).toEqual({ inputRevision: 'v2' });
+  expect(await bridge.call('materials', params)).toEqual(result);
 });
 
 it('передаёт пакет событий и разрыв после присвоения runId из квитанции', async () => {
@@ -49,13 +53,16 @@ it('не принимает ответ предыдущего окна на пе
         markSent();
         return;
       }
-      receive({ type: 'response', requestId: previous, result: { bytes: 42 } });
-      receive({ type: 'response', requestId, result: { bytes: 7 } });
+      const old: Operations['cache'][1] = { bytes: 42, errors: [] };
+      const current: Operations['cache'][1] = { bytes: 7, errors: ['Ошибка чтения'] };
+      receive({ type: 'response', requestId: previous, result: old });
+      receive({ type: 'response', requestId, result: current });
     },
   };
-  void new Bridge(transport).call('cache', {});
+  void new Bridge(transport).call('cache', { inputRevision: 'old' });
   await sent;
-  expect(await new Bridge(transport).call('cache', {})).toEqual({ bytes: 7 });
+  expect(await new Bridge(transport).call('cache', { inputRevision: 'new' }))
+    .toEqual({ bytes: 7, errors: ['Ошибка чтения'] });
 });
 
 // @verifies REQ-RUN-002

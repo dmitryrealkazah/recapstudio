@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from backend import models
 from backend.contracts import ModelVersion, ipc
-from backend.ipc import model_commands
+from backend.ipc import model_commands, project_commands
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,7 @@ def serve(
     ready = False
     active: _Attempt | None = None
     worker: Thread | None = None
+    projects = project_commands.Session()
 
     def write(message: ipc.Response | ipc.Event) -> None:
         print(json.dumps(message, ensure_ascii=False), file=output, flush=True)
@@ -116,6 +117,18 @@ def serve(
                 reply(runId=active.run_id, accepted=True)
             else:
                 fail("notRunning", "Нет такой активной операции")
+        elif method in project_commands.METHODS:
+            if active and method != "recent":
+                fail("busy", "Уже выполняется сборка или загрузка модели")
+                return
+            try:
+                result = projects.execute(method, params)
+            except FileExistsError:
+                fail("projectExists", "В этой папке уже есть проект")
+            except (OSError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                fail("projectError", f"Ошибка проекта: {exc}")
+            else:
+                reply(**result)
         elif method == "models":
             if params:
                 fail("invalidParams", "Список моделей не принимает параметров")
