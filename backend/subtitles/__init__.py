@@ -120,7 +120,7 @@ def layout(
     line_limit: int,
     coverage: dict[str, int] | None = None,
 ) -> tuple[PhraseLayout, ...]:
-    """Без покрытия — предпросмотр; ноль в переданном покрытии означает пробел."""
+    """Положительное покрытие задаёт длину; при пробеле и в предпросмотре берём цель."""
     if type(fps) not in (int, Fraction) or fps <= 0:
         raise ValueError("Частота кадров должна быть положительной дробью")
     if (
@@ -166,7 +166,8 @@ def layout(
         # @requirement REQ-SUB-002
         # @requirement REQ-SUB-003
         available = target if coverage is None else coverage[phrase.phrase_id]
-        frames = min(target, available) if available else target
+        # @requirement REQ-SUB-010
+        frames = available or target
         cues = _cues(text, start, frames, fps, line_limit)
         result.append(
             PhraseLayout(

@@ -47,6 +47,21 @@ def test_shortening_in_fractional_seconds() -> None:
     assert result.cues[0].text == "Шестнадцать букв"
 
 
+# @verifies REQ-SUB-010
+# @verifies REQ-SUB-008
+def test_extension_preserves_fractional_targets() -> None:
+    phrases = [_phrase("Да! Нет!"), TextPhrase("2", 3, "После.", 0)]
+    fps = Fraction(49, 2)
+    preview = layout(phrases, fps, 15, 42)
+    first, second = layout(phrases, fps, 15, 42, {"1": 42, "2": 0})
+    assert [p.end_frame for p in preview] == [25, 49]
+    assert (first.target_frames, second.target_frames) == (25, 24)
+    assert first.target_seconds == 1 and first.actual_seconds == Fraction(12, 7)
+    assert not first.shortened
+    assert [(c.start_frame, c.end_frame) for c in first.cues] == [(0, 18), (18, 42)]
+    assert (second.start_frame, second.end_frame) == (42, 66)
+
+
 # @verifies REQ-SUB-003
 # @verifies REQ-SUB-006
 def test_zero_coverage_preserves_normalized_reading_time() -> None:

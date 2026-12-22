@@ -1,4 +1,4 @@
-"""Монтаж V1 по целевому времени чтения с последующим сокращением реплик."""
+"""Монтаж V1 с подстройкой времени чтения под выбранные фрагменты."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -59,10 +59,14 @@ def assemble_subtitles(
     for placement in allocation.placements:
         coverage[placement.phrase_id] += placement.source.end - placement.source.start
     final = layout(phrases, video.timeline_fps, reading_speed, line_limit, coverage)
-    shifts = {
-        target.phrase_id: target.start_frame - actual.start_frame
-        for target, actual in zip(targets, final, strict=True)
-    }
+    # @requirement REQ-SUB-010
+    # Распределение уже учитывает продления, но ещё содержит хвосты частичных пробелов.
+    shifts = {}
+    removed = 0
+    for phrase in final:
+        shifts[phrase.phrase_id] = removed
+        if phrase.shortened:
+            removed += phrase.target_frames - coverage[phrase.phrase_id]
 
     def shifted(pid: str, span: Frames) -> Frames:
         return Frames(span.start - shifts[pid], span.end - shifts[pid])

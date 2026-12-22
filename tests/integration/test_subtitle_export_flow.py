@@ -201,12 +201,36 @@ def test_silent_fractional_nearest_ms_with_tail_gap(tmp_path: Path) -> None:
     report = json.loads((folder / "report.json").read_bytes())
     assert report["audio_track"] is None
     assert report["fps"] == {"numerator": 24000, "denominator": 1001}
+    # @verifies REQ-SUB-010
+    # @verifies REQ-SUB-003
+    (clip,) = report["clips"]
+    assert clip["source"] == {"start": 5, "end": 31}
+    assert clip["timeline"] == {"start": 0, "end": 26}
+    assert [(p["phrase_id"], p["timeline"]) for p in clip["placements"]] == [
+        ("a", {"start": 0, "end": 25}),
+        ("b", {"start": 25, "end": 26}),
+    ]
+    (gap,) = [i for i in report["issues"] if i["kind"] == "gap"]
+    assert gap["phrase_id"] == "c" and gap["timeline"] == {"start": 26, "end": 50}
+    assert report["gap_frames"] == 24 and report["duration_frames"] == 50
+    expected = [
+        ("a", "Старт", 0, 25),
+        ("b", "Быстрее!\nСтоп!", 25, 26),
+        ("c", "Конец", 26, 50),
+    ]
+    for phrase, (pid, text, start, end) in zip(
+        report["phrases"], expected, strict=True
+    ):
+        (cue,) = phrase["cues"]
+        assert phrase["phrase_id"] == pid and cue["text"] == text
+        assert phrase["start_frame"] == cue["start_frame"] == start
+        assert phrase["end_frame"] == cue["end_frame"] == end
     captions = (folder / "captions.srt").read_bytes()
     assert report["srt_sha256"] == sha256(captions).hexdigest()
     assert captions.decode() == (
-        "1\n00:00:00,000 --> 00:00:01,001\nСтарт\n\n"
-        "2\n00:00:01,001 --> 00:00:01,043\nБыстрее!\nСтоп!\n\n"
-        "3\n00:00:01,043 --> 00:00:02,044\nКонец\n\n"
+        "1\n00:00:00,000 --> 00:00:01,043\nСтарт\n\n"
+        "2\n00:00:01,043 --> 00:00:01,084\nБыстрее!\nСтоп!\n\n"
+        "3\n00:00:01,084 --> 00:00:02,085\nКонец\n\n"
     )
 
 
