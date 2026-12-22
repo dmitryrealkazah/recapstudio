@@ -6,8 +6,21 @@ import { Subject } from 'rxjs';
 
 type Revision = { inputRevision: string };
 export type Sources = { film: string; csv: string; voiceDir: string };
+export type Settings = {
+  mode: 'narration' | 'subtitles'; readingSpeed: number; lineLimit: number;
+  audioStream: number | null; allowSilent: boolean;
+};
+export type MaterialSettings = Settings & { audioReconfirmed?: true };
+export type AudioTrack = { index: number; language: string; title: string; isDefault: boolean };
+type Interval = { startFrame: number; endFrame: number; text: string };
+export type SubtitlePreview = Revision & {
+  fps: string;
+  phrases: (Phrase & Interval & {
+    anchorMs: number; cues: (Interval & { warnings: string[] })[];
+  })[];
+};
 type CacheReport = { bytes: number | null; errors: string[] };
-export type Project = Revision & Sources & {
+export type Project = Revision & Sources & Settings & {
   path: string; name: string; radiusSeconds: number; unavailable: string[];
   cache: CacheReport; warning: string;
 };
@@ -31,7 +44,11 @@ export type Operations = {
   recent: [Empty, { projects: Recent[] }];
   create: [{ path: string; name: string; radiusSeconds: number }, Project];
   open: [{ path: string }, Project];
-  materials: [Revision & Sources & { radiusSeconds: number }, Project];
+  materials: [Revision & Sources & MaterialSettings & { radiusSeconds: number }, Project];
+  audioTracks: [Revision & { film: string }, Revision & {
+    film: string; tracks: AudioTrack[]; audioChanged?: boolean;
+  }];
+  subtitlePreview: [Revision, SubtitlePreview];
   refresh: [Revision, Project];
   validate: [Revision, Revision & { phraseIds: string[] }];
   preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];

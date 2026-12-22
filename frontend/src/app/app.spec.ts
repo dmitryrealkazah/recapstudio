@@ -10,6 +10,7 @@ async function firstLaunch() {
   vi.stubGlobal('isTauri', true);
   const methods: string[] = [];
   const project: Project = {
+    mode: 'narration', readingSpeed: 15, lineLimit: 42, audioStream: null, allowSilent: false,
     name: 'Эпизод', path: 'D:\\Проект', inputRevision: 'v1', radiusSeconds: 4,
     film: '', csv: '', voiceDir: '', unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
   };
@@ -31,8 +32,53 @@ async function firstLaunch() {
   fixture.detectChanges();
   await vi.waitFor(() => expect(fixture.componentInstance.locked()).toBe(false));
   fixture.detectChanges();
-  return { root, click, methods, fixture };
+  return { root, click, methods, fixture, project };
 }
+
+// @verifies REQ-UI-009
+// @verifies REQ-UI-010
+it('оставляет общие поля при смене режима и блокирует переключение вместе с вводом', async () => {
+  const { root, click, fixture, project } = await firstLaunch();
+  const app = fixture.componentInstance;
+  app.restore({ ...project, csv: 'план.csv', voiceDir: 'голос' });
+  fixture.detectChanges();
+  const fields = () => Array.from(root.querySelectorAll('app-materials input'), field => field.id);
+  expect(fields()).toEqual(['film', 'csv', 'voiceDir']);
+  click('С субтитрами');
+  expect(fields()).toEqual(['film', 'csv', 'readingSpeed', 'lineLimit']);
+  app.pending.set(true);
+  fixture.detectChanges();
+  expect(root.querySelector('app-materials input:enabled, .modes button:enabled')).toBeNull();
+  app.pending.set(false);
+  fixture.detectChanges();
+  click('С диктором');
+  expect(root.querySelector<HTMLInputElement>('#voiceDir')!.value).toBe('голос');
+  expect(root.querySelector<HTMLInputElement>('#csv')!.value).toBe('план.csv');
+  expect(app.dirty()).toBe(false);
+});
+
+// @verifies REQ-UI-011
+// @verifies REQ-AUD-004
+it('показывает первую дорожку без основной, единственную нельзя переключать', async () => {
+  const { root, fixture, project } = await firstLaunch();
+  const app = fixture.componentInstance;
+  app.restore({ ...project, mode: 'subtitles', voiceDir: 'нет', unavailable: ['нет'] });
+  app.draft.change('film', 'фильм.mkv');
+  const track = { language: '', title: '', index: 0, isDefault: false };
+  app.draft.tracks.set([track, { ...track, index: 5 }]);
+  fixture.detectChanges();
+  const select = root.querySelector<HTMLSelectElement>('#audioStream')!;
+  expect(select.disabled).toBe(false);
+  expect(select.value).toBe('0');
+  expect(app.draft.settings().audioStream).toBe(0);
+  expect(root.textContent).not.toContain('Путь недоступен');
+  expect(root.querySelector('#allowSilent')).toBeNull();
+  app.draft.tracks.set([{ ...track, index: 5 }]);
+  fixture.detectChanges();
+  expect(select.disabled).toBe(true);
+  expect(select.value).toBe('5');
+  expect(app.draft.settings().audioStream).toBe(5);
+});
 
 // @verifies REQ-UI-001
 it('при пустой истории предлагает создать проект, выбрать папку или установить модели', async () => {

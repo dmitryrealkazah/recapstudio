@@ -65,14 +65,15 @@
       </nav>
       @if (dirty()) {
         <div class="row edits">
-          <span>{{ seconds(radius()) ? 'Несохранённые пути и параметры' : 'Исправьте радиус в параметрах' }}</span>
+          <span>{{ !seconds(radius()) ? 'Исправьте радиус в параметрах' : draft.invalid() ?
+            'Исправьте настройки субтитров в материалах' : 'Несохранённые пути и параметры' }}</span>
           <button [disabled]="locked()" (click)="restore(p)">Отменить правки</button>
-          <button class="primary" [disabled]="locked() || !seconds(radius())" (click)="save()">Сохранить</button>
+          <button class="primary" [disabled]="locked() || !seconds(radius()) || draft.invalid()" (click)="save()">Сохранить</button>
         </div>
       }
       @switch (tab()) {
         @case ('Материалы') {
-          <app-materials [project]="p" [(sources)]="sources" [locked]="locked()" [dirty]="dirty()"
+          <app-materials [project]="p" [locked]="locked()" [dirty]="dirty()"
             [picker]="picker" (pick)="pick($event)" (refresh)="save()" (clear)="clearCache()" />
         }
         @case ('Параметры') {
@@ -89,6 +90,16 @@
           </section>
         }
         @case ('Реплики') {
+          @if (draft.subtitles()) {
+            @if (dirty()) {
+              <p>Сохраните или отмените правки для расчёта субтитров.</p>
+            } @else {
+              <div class="row edits">
+                <button [disabled]="locked()" (click)="save()">Перечитать материалы</button>
+              </div>
+              <app-phrases [project]="pending() || error() || connectionError() ? null : p" />
+            }
+          } @else {
           <div class="workspace">
             <section class="panel">
               <h2>Реплики пересказа</h2>
@@ -100,6 +111,7 @@
               <p>Просмотр сцены и прослушивание диктора пока недоступны.</p>
             </section>
           </div>
+          }
         }
         @case ('Сборки') {
           <section class="panel">
@@ -113,7 +125,7 @@
         <div>
           <small class="eyebrow">Локальный монтаж</small>
           <h1>Проекты</h1>
-          <p>Один фильм или серия, пересказ и записи диктора для таймлайна DaVinci Resolve.</p>
+          <p>Фильм или серия и пересказ с диктором или субтитрами для таймлайна DaVinci Resolve.</p>
           <div class="actions">
             <button class="primary" [disabled]="locked()" (click)="begin('create')">＋ Создать проект</button>
             <button [disabled]="locked()" (click)="begin('open')">Открыть с диска</button>

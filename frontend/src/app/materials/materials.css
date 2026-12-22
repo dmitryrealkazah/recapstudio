@@ -5,6 +5,14 @@
   gap: .85rem; padding: 1.1rem 1.25rem;
 }
 .source + .source { border-top: 1px solid #333c49; }
+.modes { flex-wrap: wrap; }
+.modes [aria-pressed=true] { border-color: #65e5c4; color: #74ebce; background: #203632; }
+input[inputmode] { max-width: 9rem; }
+input[type=checkbox] { width: auto; accent-color: #65e5c4; }
+select {
+  width: 100%; padding: .5rem; border-radius: .45rem; border: 1px solid #414b59;
+  font: inherit; background: #11161c; color: #e2e8ee;
+}
 label small { margin-left: .35rem; font-weight: normal; }
 .cache { padding: 1.15rem 1.25rem; margin-top: 1.4rem; }
 .cache span { margin-left: .6rem; font-variant-numeric: tabular-nums; }

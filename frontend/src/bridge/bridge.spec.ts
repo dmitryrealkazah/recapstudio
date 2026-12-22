@@ -6,6 +6,7 @@ import { testBridge } from './testing';
 // @verifies REQ-PRJ-001
 it('передаёт пути MKV, CSV и каталога диктора одной ревизией', async () => {
   const params = {
+    mode: 'narration' as const, readingSpeed: 15, lineLimit: 42, audioStream: null, allowSilent: false,
     inputRevision: 'v1', film: 'D:\\film.mkv', csv: 'D:\\план.csv', voiceDir: 'D:\\голос', radiusSeconds: 2,
   };
   const result: Operations['materials'][1] = {

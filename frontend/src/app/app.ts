@@ -4,6 +4,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Tag } from 'primeng/tag';
 import { BRIDGE, connectNative, Problem, Project, Recent, Sources } from '../bridge';
 import { Materials } from './materials/materials';
+import { Draft, positive } from './materials/draft';
+import { Phrases } from './phrases/phrases';
 import { Models } from './models/models';
 import { Vertical } from './vertical/vertical';
 
@@ -12,7 +14,8 @@ type Picker = keyof Sources | 'directory';
 
 @Component({
   selector: 'app-root',
-  imports: [Tag, Materials, Models, Vertical],
+  imports: [Tag, Materials, Models, Vertical, Phrases],
+  providers: [Draft],
   templateUrl: './shell/app.html',
   styleUrls: ['./shell/controls.css', './shell/app.css'],
 })
@@ -39,13 +42,11 @@ export class App {
   readonly name = signal('');
   readonly initialRadius = signal('');
   readonly project = signal<Project | null>(null);
-  readonly sources = signal<Sources>({ film: '', csv: '', voiceDir: '' });
+  readonly draft = inject(Draft);
   readonly radius = signal('');
   readonly dirty = computed(() => {
     const p = this.project();
-    const { film, csv, voiceDir } = this.sources();
-    return !!p && (p.film !== film || p.csv !== csv || p.voiceDir !== voiceDir ||
-      String(p.radiusSeconds) !== this.radius());
+    return !!p && (this.draft.dirty() || String(p.radiusSeconds) !== this.radius());
   });
 
   // @requirement REQ-UI-002
@@ -89,6 +90,7 @@ export class App {
     if (this.dirty()) return;
     this.run(async () => {
       this.project.set(null);
+      this.draft.invalidate();
       this.start.set(null);
       this.recent.set([]);
       this.recent.set((await this.bridge.call('recent', {})).projects);
@@ -112,16 +114,14 @@ export class App {
       const path = await invoke<string | null>('pick_path', { kind });
       if (!path) return;
       if (kind === 'directory') this.directory.set(path);
-      else this.sources.update(s => ({ ...s, [kind]: path }));
+      else {
+        this.draft.change(kind, path);
+        if (kind === 'film') this.draft.probe();
+      }
     });
   }
 
-  // @requirement REQ-SEL-004
-  seconds(text: string) {
-    const value = Number(text.replace(',', '.'));
-    return Number.isFinite(value) && value > 0 && /^\d*([.,]\d+)?(e[+-]?\d+)?$/i.test(text)
-      ? value : 0;
-  }
+  readonly seconds = positive;
 
   open(path: string, create = false) {
     this.run(async () => {
@@ -138,22 +138,23 @@ export class App {
 
   // @requirement REQ-PRJ-002
   restore(project: Project) {
-    const { film, csv, voiceDir, radiusSeconds } = project;
     this.project.set(project);
-    this.sources.set({ film, csv, voiceDir });
-    this.radius.set(String(radiusSeconds));
+    this.draft.restore(project);
+    this.radius.set(String(project.radiusSeconds));
     this.error.set('');
   }
 
   // @requirement REQ-PRJ-001
   save() {
     const current = this.project();
-    if (!current) return;
+    if (!current || this.draft.invalid() || !this.seconds(this.radius())) return;
     this.run(async () => {
       const { inputRevision } = current;
+      if (this.dirty() && !this.draft.audioError()) await this.draft.probe();
       const result = this.dirty()
         ? await this.bridge.call('materials', {
-            inputRevision, ...this.sources(), radiusSeconds: this.seconds(this.radius()),
+            inputRevision, ...this.draft.sources(), ...this.draft.settings(),
+            radiusSeconds: this.seconds(this.radius()),
           })
         : await this.bridge.call('refresh', { inputRevision });
       this.restore({ ...result, warning: current.warning });

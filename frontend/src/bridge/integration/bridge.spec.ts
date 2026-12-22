@@ -110,6 +110,7 @@ it('передаёт пути материалов локального прое
     const { inputRevision } = await bridge.call('open', { path });
     const base = path + (process.platform === 'win32' ? '\\' : '/');
     const params = {
+      mode: 'narration' as const, readingSpeed: 15, lineLimit: 42, audioStream: null, allowSilent: false,
       inputRevision, film: base + 'фильм.mkv', csv: base + 'план.csv',
       voiceDir: base + 'Диктор', radiusSeconds: 3.5,
     };

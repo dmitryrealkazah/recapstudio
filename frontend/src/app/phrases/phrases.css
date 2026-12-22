@@ -1,0 +1,10 @@
+.columns { display: grid; grid-template-columns: 3fr 2fr; gap: 1.2rem; }
+section { padding: 1rem; max-height: 60vh; overflow: auto; overflow-wrap: anywhere; }
+.phrase {
+  display: grid; grid-template-columns: minmax(4rem, 18%) 1fr; gap: .75rem;
+  width: 100%; text-align: left; background: none; border-color: transparent; font-weight: 400;
+}
+.phrase[aria-pressed=true] { border-color: #65e5c4; background: #203632; }
+article { border-top: 1px solid #333c49; padding: 1rem 0; }
+.cue { white-space: pre; overflow-x: auto; color: #eef3fa; margin-top: .5rem; }
+@media (max-width: 720px) { .columns { grid-template-columns: 1fr; } }
