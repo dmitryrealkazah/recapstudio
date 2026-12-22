@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -10,6 +10,7 @@ from backend import shots
 from backend.cache import Cache, Transform
 from backend.contracts import CheckedRegion, Frames, Image, Phrase
 from backend.project import AdmittedVideo, ProjectFile
+from backend.script import TextPhrase
 
 
 @dataclass(frozen=True)
@@ -20,10 +21,20 @@ class WindowResult:
     reused_png: int
 
 
+# @requirement REQ-PRJ-006
+# @requirement REQ-RUN-005
 def analyze_windows(
-    opened: ProjectFile, video: AdmittedVideo, phrases: tuple[Phrase, ...]
+    opened: ProjectFile,
+    video: AdmittedVideo,
+    phrases: tuple[Phrase, ...] | tuple[TextPhrase, ...],
+    *,
+    checkpoint: Callable[[], None] = shots._noop,
 ) -> WindowResult:
-    project = opened.draft.require_project()
+    checkpoint()
+    analysis = opened.draft.require_analysis()
+    film = opened.draft.film
+    if film is None:
+        raise ValueError("Выберите MKV")
     cache = Cache(opened, video)
     version, settings = shots.DETECTOR_VERSION, shots.DETECTOR_SETTINGS
     previous = deque(cache.regions(version, settings))
@@ -32,8 +43,9 @@ def analyze_windows(
 
     # @requirement REQ-CACHE-007
     def extend(video: AdmittedVideo, span: Frames) -> tuple[int, ...]:
-        region = shots._detect(video, span)
-        shots._check_film(project, video)
+        checkpoint()
+        region = shots._detect(video, span, checkpoint)
+        shots._check_film(film, video)
         cache.put_region(region)
         missing.append(span)
         return region.cuts
@@ -46,6 +58,7 @@ def analyze_windows(
         cursor = span.start
         cuts: list[int] = []
         while previous and previous[0].frames.start < span.end:
+            checkpoint()
             old = previous[0]
             if old.frames.end <= cursor:
                 previous.popleft()
@@ -74,6 +87,7 @@ def analyze_windows(
         ready: dict[int, tuple[Image, bytes]] = {}
         needed = []
         for frame in positions:
+            checkpoint()
             data = cache.png(frame, transform)
             if data is None:
                 needed.append(frame)
@@ -81,12 +95,21 @@ def analyze_windows(
                 ready[frame] = shots._image(frame, data), data
                 reused += 1
         if needed:
-            for image, pixels in shots._images(video, needed, long_side):
-                shots._check_film(project, video)
+            for image, pixels in shots._images(video, needed, long_side, checkpoint):
+                shots._check_film(film, video)
                 cache.put_png(video.film, image, transform, pixels)
                 ready[image.frame] = image, pixels
         for frame in positions:
             yield ready[frame]
 
-    search, coverage = shots._search(project, video, phrases, detect, read)
+    search, coverage = shots._search(
+        film,
+        opened.draft.radius_seconds,
+        analysis,
+        video,
+        phrases,
+        detect,
+        read,
+        checkpoint,
+    )
     return WindowResult(search, coverage, tuple(missing), reused)

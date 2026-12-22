@@ -54,6 +54,15 @@ class Draft:
     def active_voice_dir(self) -> Path | None:
         return self.voice_dir if self.mode == "narration" else None
 
+    # @requirement REQ-PRJ-006
+    # @requirement REQ-MDL-005
+    def require_analysis(self) -> AnalysisSettings:
+        """Настройки поиска и модели без повторной проверки материалов."""
+        if self.analysis is None:
+            raise ValueError("Укажите настройки анализа")
+        validate_settings(self.analysis, for_search=True)
+        return self.analysis
+
     def require_project(self) -> Project:
         if self.mode != "narration":
             raise ValueError("Для проекта с диктором выберите режим «С диктором»")
@@ -164,7 +173,7 @@ def _number(name: str, value: float) -> None:
 
 
 # @requirement REQ-MDL-005
-def validate_settings(settings: AnalysisSettings) -> None:
+def validate_settings(settings: AnalysisSettings, *, for_search: bool = False) -> None:
     if not isinstance(settings.model, ModelVersion):
         raise TypeError(f"model={settings.model!r}: нужна версия модели")
     for name, value in (
@@ -174,6 +183,8 @@ def validate_settings(settings: AnalysisSettings) -> None:
     ):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name}={value!r}: нужна непустая строка")
+    if for_search and settings.sampling not in ("fixed", "dense"):
+        raise ValueError(f"Не поддерживается sampling={settings.sampling!r}")
     for name in (
         "image_long_side_px",
         "images_per_shot",

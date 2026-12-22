@@ -3,13 +3,28 @@
 import os
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
+from pathlib import Path
 
-from backend.contracts import Candidate, CheckedRegion, Frames, Image, Phrase, Project
+from backend.contracts import (
+    AnalysisSettings,
+    Candidate,
+    CheckedRegion,
+    Frames,
+    Image,
+    Phrase,
+    Project,
+)
 from backend.project import AdmittedVideo, validate_settings
+from backend.script import TextPhrase
 from backend.shots.decode import decode
+
+
+def _noop() -> None:
+    pass
 
 
 @dataclass(frozen=True)
@@ -36,9 +51,9 @@ def _frames(video: AdmittedVideo, left: Fraction, right: Fraction) -> Frames | N
 
 # @requirement REQ-SEL-004
 def _windows(
-    video: AdmittedVideo, phrases: tuple[Phrase, ...], radius: Fraction
-) -> list[tuple[Fraction, Fraction, list[Phrase]]]:
-    groups: list[tuple[Fraction, Fraction, list[Phrase]]] = []
+    video: AdmittedVideo, phrases: tuple[Phrase | TextPhrase, ...], radius: Fraction
+) -> list[tuple[Fraction, Fraction, list[Phrase | TextPhrase]]]:
+    groups: list[tuple[Fraction, Fraction, list[Phrase | TextPhrase]]] = []
     for phrase in sorted(phrases, key=lambda p: p.anchor_ms):
         anchor = Fraction(phrase.anchor_ms, 1000)
         if not 0 <= anchor < video.duration_seconds:
@@ -66,28 +81,37 @@ DETECTOR_SETTINGS = (
 )
 
 
-def _detect(video: AdmittedVideo, frames: Frames) -> CheckedRegion:
+def _detect(
+    video: AdmittedVideo, frames: Frames, checkpoint: Callable[[], None] = _noop
+) -> CheckedRegion:
     before = previous = None
     cuts: list[int] = []
     # Склейка i может быть как выходом из вспышки i-1, так и входом в неё.
     context = range(max(0, frames.start - 2), min(len(video.pts), frames.end + 1))
-    for index, rgb in decode(video, context):
-        if previous is not None and _difference(previous, rgb) >= _THRESHOLD:
-            if (
-                before is not None
-                and cuts
-                and cuts[-1] == index - 1
-                and _difference(before, rgb) <= _RETURN_LIMIT
-                and all(
-                    sum(previous[c::3]) - max(sum(before[c::3]), sum(rgb[c::3]))
-                    >= _FLASH_RISE * (len(rgb) // 3)
-                    for c in range(3)
-                )
-            ):
-                cuts.pop()
-            else:
-                cuts.append(index)
-        before, previous = previous, rgb
+    decoded = (
+        decode(video, context)
+        if checkpoint is _noop
+        else decode(video, context, checkpoint=checkpoint)
+    )
+    with closing(decoded):
+        for index, rgb in decoded:
+            checkpoint()
+            if previous is not None and _difference(previous, rgb) >= _THRESHOLD:
+                if (
+                    before is not None
+                    and cuts
+                    and cuts[-1] == index - 1
+                    and _difference(before, rgb) <= _RETURN_LIMIT
+                    and all(
+                        sum(previous[c::3]) - max(sum(before[c::3]), sum(rgb[c::3]))
+                        >= _FLASH_RISE * (len(rgb) // 3)
+                        for c in range(3)
+                    )
+                ):
+                    cuts.pop()
+                else:
+                    cuts.append(index)
+            before, previous = previous, rgb
     return CheckedRegion(
         video.film.source,
         DETECTOR_VERSION,
@@ -109,6 +133,24 @@ def _sample(span: Frames, anchor: int, limit: int) -> list[int]:
     return points
 
 
+# @requirement REQ-MDL-004
+def _dense(span: Frames, limit: int) -> list[int]:
+    # S02: делим только выборку, не сам план. На коротких частях
+    # совпадающие центры дают по одному изображению каждого кадра.
+    length = span.end - span.start
+    parts = (length + 70) // 71
+    points: list[int] = []
+    start = span.start
+    for j in range(1, parts + 1):
+        end = span.start + j * length // parts
+        count = min(limit, end - start)
+        points.extend(
+            start + (2 * i + 1) * (end - start) // (2 * count) for i in range(count)
+        )
+        start = end
+    return points
+
+
 # @requirement REQ-SEL-001
 def _parts(
     region: CheckedRegion, available: Frames, anchor: int
@@ -126,9 +168,9 @@ def _parts(
     return [parts[i] for i in sorted(range(len(parts)), key=lambda i: abs(i - center))]
 
 
-def _check_film(project: Project, video: AdmittedVideo) -> None:
+def _check_film(film: Path, video: AdmittedVideo) -> None:
     source = video.film.source
-    path = project.film.resolve(strict=True)
+    path = film.resolve(strict=True)
     stat = path.stat()
     if (
         os.path.normcase(str(path)) != source.normalized_path
@@ -141,7 +183,16 @@ def _check_film(project: Project, video: AdmittedVideo) -> None:
 def find_shots(
     project: Project, video: AdmittedVideo, phrases: tuple[Phrase, ...]
 ) -> ShotSearch:
-    return _search(project, video, phrases, _detect, _images)[0]
+    validate_settings(project.analysis, for_search=True)
+    return _search(
+        project.film,
+        project.radius_seconds,
+        project.analysis,
+        video,
+        phrases,
+        _detect,
+        _images,
+    )[0]
 
 
 def _image(frame: int, data: bytes) -> Image:
@@ -149,35 +200,45 @@ def _image(frame: int, data: bytes) -> Image:
 
 
 def _images(
-    video: AdmittedVideo, positions: list[int], long_side: int
+    video: AdmittedVideo,
+    positions: list[int],
+    long_side: int,
+    checkpoint: Callable[[], None] = _noop,
 ) -> Iterator[tuple[Image, bytes]]:
-    for frame, data in decode(video, positions, long_side):
-        yield _image(frame, data), data
+    decoded = (
+        decode(video, positions, long_side)
+        if checkpoint is _noop
+        else decode(video, positions, long_side, checkpoint=checkpoint)
+    )
+    with closing(decoded):
+        for frame, data in decoded:
+            checkpoint()
+            yield _image(frame, data), data
 
 
 def _search(
-    project: Project,
+    film: Path,
+    radius_seconds: float,
+    settings: AnalysisSettings,
     video: AdmittedVideo,
-    phrases: tuple[Phrase, ...],
+    phrases: tuple[Phrase | TextPhrase, ...],
     detect: Callable[[AdmittedVideo, Frames], CheckedRegion],
     read: Callable[[AdmittedVideo, list[int], int], Iterator[tuple[Image, bytes]]],
+    checkpoint: Callable[[], None] = _noop,
 ) -> tuple[ShotSearch, Fraction]:
-    settings = project.analysis
-    validate_settings(settings)
-    if settings.sampling != "fixed":
-        raise ValueError(f"Не поддерживается sampling={settings.sampling!r}")
-    radius = Fraction(str(project.radius_seconds))
+    radius = Fraction(str(radius_seconds))
     if radius <= 0:
         raise ValueError("Нужен положительный radius_seconds")
     candidates: dict[str, tuple[Candidate, ...]] = {p.phrase_id: () for p in phrases}
     if len(candidates) != len(phrases):
         raise ValueError("Повторный ID реплики")
-    _check_film(project, video)
+    _check_film(film, video)
     regions = []
     png = {}
     duration = video.duration_seconds
     covered = Fraction(0)
     for left, right, members in _windows(video, phrases, radius):
+        checkpoint()
         # @requirement REQ-CACHE-001
         covered += min(right, duration) - max(left, Fraction(0))
         union = _frames(video, left, right)
@@ -188,6 +249,7 @@ def _search(
         requests: dict[str, list[tuple[str, Frames, list[int]]]] = {}
         positions: set[int] = set()
         for phrase in members:
+            checkpoint()
             t = Fraction(phrase.anchor_ms, 1000)
             available = _frames(video, t - radius, t + radius)
             if available is None:
@@ -195,7 +257,11 @@ def _search(
             anchor = bisect_right(video.pts, _tick(video, t)) - 1
             requests[phrase.phrase_id] = []
             for shot, span in _parts(region, available, anchor):
-                samples = _sample(span, anchor, settings.images_per_shot)
+                samples = (
+                    _dense(span, settings.images_per_shot)
+                    if settings.sampling == "dense"
+                    else _sample(span, anchor, settings.images_per_shot)
+                )
                 requests[phrase.phrase_id].append((shot, span, samples))
                 positions.update(samples)
         if not positions:
@@ -211,5 +277,6 @@ def _search(
                 )
                 for shot, span, samples in shots
             )
-    _check_film(project, video)
+    checkpoint()
+    _check_film(film, video)
     return ShotSearch(tuple(regions), candidates, png), covered / duration

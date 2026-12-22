@@ -2,7 +2,7 @@
 
 import os
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,8 +21,12 @@ def _selection(positions: Sequence[int], offset: int) -> str:
 
 
 def decode(
-    video: AdmittedVideo, positions: Sequence[int], long_side: int | None = None
-) -> Iterator[tuple[int, bytes]]:
+    video: AdmittedVideo,
+    positions: Sequence[int],
+    long_side: int | None = None,
+    *,
+    checkpoint: Callable[[], None] | None = None,
+) -> Generator[tuple[int, bytes]]:
     source = video.film.source
     pts = video.pts
     first, last = positions[0], positions[-1]
@@ -52,43 +56,62 @@ def decode(
         graph.write_text(",".join(filters), encoding="ascii")
         stats = root / "packets"
         data = root / "pixels"
-        result = subprocess.run(
-            [
-                os.getenv("RECAP_FFMPEG", "ffmpeg"),
-                "-nostdin",
-                "-v",
-                "error",
-                "-xerror",
-                "-copyts",
-                *seek,
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "matroska",
-                "-noautorotate",
-                "-i",
-                source.normalized_path,
-                "-map",
-                f"0:{source.stream_index}",
-                "-/filter:v",
-                str(graph),
-                "-fps_mode",
-                "passthrough",
-                "-enc_time_base",
-                str(tick),
-                "-stats_mux_pre",
-                str(stats),
-                "-stats_mux_pre_fmt",
-                "{pts} {size}",
-                *encoder,
-                str(data),
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode or result.stderr.strip():
-            reason = result.stderr.decode(errors="replace").strip()
-            raise ValueError(f"Ошибка FFmpeg ({result.returncode}): {reason}")
+        command = [
+            os.getenv("RECAP_FFMPEG", "ffmpeg"),
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-copyts",
+            *seek,
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "matroska",
+            "-noautorotate",
+            "-i",
+            source.normalized_path,
+            "-map",
+            f"0:{source.stream_index}",
+            "-/filter:v",
+            str(graph),
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            str(tick),
+            "-stats_mux_pre",
+            str(stats),
+            "-stats_mux_pre_fmt",
+            "{pts} {size}",
+            *encoder,
+            str(data),
+        ]
+        # @requirement REQ-RUN-005
+        # FFmpeg пишет весь проход до выдачи первого кадра. Не оставляем
+        # процесс работать с временными файлами при исключении из checkpoint.
+        with (
+            (root / "errors").open("w+b") as errors,
+            subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=errors
+            ) as process,
+        ):
+            try:
+                while True:
+                    try:
+                        code = process.wait(
+                            timeout=0.2 if checkpoint is not None else None
+                        )
+                        break
+                    except subprocess.TimeoutExpired:
+                        if checkpoint is not None:
+                            checkpoint()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            errors.seek(0)
+            reason = errors.read().decode(errors="replace").strip()
+            if code or reason:
+                raise ValueError(f"Ошибка FFmpeg ({code}): {reason}")
         with stats.open(encoding="ascii") as packets, data.open("rb") as stream:
             for frame in positions:
                 fields = packets.readline().split()
