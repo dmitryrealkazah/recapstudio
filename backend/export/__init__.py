@@ -3,6 +3,7 @@
 import json
 import shutil
 import wave
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from math import ceil
@@ -72,6 +73,7 @@ def export_build(
     stage_ms: tuple[tuple[str, int], ...],
     cached_phrases: int,
     qwen_requests: int,
+    publish: Callable[[Path, Path], object] = Path.rename,
 ) -> BuildReport:
     """Вход: проверенное видео D3 и результат assemble, без повторного анализа.
 
@@ -147,5 +149,5 @@ def export_build(
             runtime=runtime,
         )
         (pending / "report.json").write_text(_serialize(report), encoding="utf-8")
-        pending.rename(final)
+        publish(pending, final)
     return report
