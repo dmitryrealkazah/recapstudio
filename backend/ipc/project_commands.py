@@ -55,6 +55,14 @@ def _radius(value: object) -> float:
     return float(value)
 
 
+# @requirement REQ-SEL-004
+def _adaptive(params: dict[str, object], default: bool) -> bool:
+    value = params.get("adaptiveSearch", default)
+    if type(value) is not bool:
+        raise TypeError("adaptiveSearch: нужно логическое значение")
+    return value
+
+
 def _source(value: object) -> Path | None:
     return Path(text) if (text := _text(value)) else None
 
@@ -113,6 +121,7 @@ class Session:
             "path": str(project.path.parent),
             "name": draft.name,
             "radiusSeconds": draft.radius_seconds,
+            "adaptiveSearch": draft.adaptive_search,
             "film": str(draft.film or ""),
             "csv": str(draft.csv or ""),
             "voiceDir": str(draft.voice_dir or ""),
@@ -130,6 +139,8 @@ class Session:
             return {"projects": recent.listing()}
         if method in ("open", "create"):
             extra = ("name", "radiusSeconds") if method == "create" else ()
+            if method == "create" and "adaptiveSearch" in params:
+                extra = (*extra, "adaptiveSearch")
             _fields(params, "path", *extra)
             path = Path(_text(params["path"]))
             if not path.is_absolute():
@@ -137,7 +148,11 @@ class Session:
             if method == "open":
                 project = open_project(path)
             else:
-                draft = Draft(_text(params["name"]), _radius(params["radiusSeconds"]))
+                draft = Draft(
+                    _text(params["name"]),
+                    _radius(params["radiusSeconds"]),
+                    adaptive_search=_adaptive(params, False),
+                )
                 project = create_project(path, draft)
             return self._select(project, remember=True)
 
@@ -181,6 +196,7 @@ class Session:
                 "csv",
                 "voiceDir",
                 "radiusSeconds",
+                *(("adaptiveSearch",) if "adaptiveSearch" in params else ()),
                 *options,
                 *confirmation,
                 *(("analysis",) if options and "analysis" in params else ()),
@@ -204,6 +220,7 @@ class Session:
                 csv=_source(params["csv"]),
                 voice_dir=voice,
                 radius_seconds=_radius(params["radiusSeconds"]),
+                adaptive_search=_adaptive(params, current.draft.adaptive_search),
                 **settings,
             )
             probe = None

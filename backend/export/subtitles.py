@@ -105,6 +105,7 @@ def export_subtitles(
     stage_ms: tuple[tuple[str, int], ...],
     cached_phrases: int,
     qwen_requests: int,
+    search_passes: tuple[tuple[int, int], ...] = (),
     cancelled: Callable[[], bool],
     publish: Callable[[Path, Path], None],
 ) -> Path:
@@ -172,6 +173,7 @@ def export_subtitles(
             "gap_frames": _gap_frames(assembly.issues),
             # @requirement REQ-HIST-005
             "radius_seconds": draft.radius_seconds,
+            "search_passes": search_passes,
             "analysis": asdict(draft.analysis),
             "runtime": asdict(runtime),
             # @requirement REQ-HIST-006

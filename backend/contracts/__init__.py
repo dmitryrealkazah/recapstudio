@@ -235,3 +235,4 @@ class BuildReport:
     radius_seconds: float
     analysis: AnalysisSettings
     runtime: Runtime | None  # Контрольный монтаж без модели.
+    search_passes: tuple[tuple[int, int], ...] = ()

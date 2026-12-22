@@ -69,6 +69,33 @@ def _issue(row: dict[str, Any]) -> dict[str, object]:
     }
 
 
+# @requirement REQ-HIST-005
+def _search_passes(data: dict[str, Any]) -> list[list[int]]:
+    value = data.get("search_passes", [])
+    if value == []:
+        return []
+    radii = (15, 30, 60, 120)
+    if not isinstance(value, list) or len(value) > len(radii):
+        raise ValueError("Неверные данные проходов поиска")
+    phrases = data.get("phrases")
+    if not isinstance(phrases, list):
+        raise TypeError("Нет списка реплик для проверки проходов поиска")
+    previous = len(phrases)
+    for index, pair in enumerate(value):
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or type(pair[0]) is not int
+            or pair[0] != radii[index]
+            or type(pair[1]) is not int
+            or not 0 < pair[1] <= previous
+            or (index == 0 and pair[1] != previous)
+        ):
+            raise ValueError("Неверный радиус или число реплик прохода поиска")
+        previous = pair[1]
+    return value
+
+
 def _read(path: Path) -> tuple[datetime, dict[str, object]]:
     if not _BUILD_ID.fullmatch(path.name) or not _directory(path):
         raise ValueError("Неверная папка сборки")
@@ -120,6 +147,7 @@ def _read(path: Path) -> tuple[datetime, dict[str, object]]:
         "gapFrames": data["gap_frames"],
         # @requirement REQ-HIST-005
         "radiusSeconds": data["radius_seconds"],
+        "searchPasses": _search_passes(data),
         "analysis": data["analysis"],
         "readingSpeed": data["reading_speed"] if mode == "subtitles" else None,
         "lineLimit": data["line_limit"] if mode == "subtitles" else None,

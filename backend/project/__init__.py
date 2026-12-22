@@ -49,6 +49,7 @@ class Draft:
     audio_stream: int | None = None
     allow_silent: bool = False
     _audio_source: str | None = field(default=None, compare=False, repr=False)
+    adaptive_search: bool = False
 
     @property
     def active_voice_dir(self) -> Path | None:
@@ -226,6 +227,10 @@ def _validate_materials(project: Draft) -> None:
     _number("radius_seconds", project.radius_seconds)
     if project.radius_seconds <= 0:
         raise ValueError(f"radius_seconds={project.radius_seconds}: нужен радиус > 0")
+    if type(project.adaptive_search) is not bool:
+        raise TypeError("adaptive_search: нужно логическое значение")
+    if project.adaptive_search and project.radius_seconds != 15:
+        raise ValueError("Для адаптивного поиска нужен начальный радиус 15 секунд")
     if project.mode not in ("narration", "subtitles"):
         raise ValueError("Неизвестный режим проекта")
     for path, suffix in ((project.film, ".mkv"), (project.csv, ".csv")):

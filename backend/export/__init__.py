@@ -73,6 +73,7 @@ def export_build(
     stage_ms: tuple[tuple[str, int], ...],
     cached_phrases: int,
     qwen_requests: int,
+    search_passes: tuple[tuple[int, int], ...] = (),
     publish: Callable[[Path, Path], object] = Path.rename,
 ) -> BuildReport:
     """Вход: проверенное видео D3 и результат assemble, без повторного анализа.
@@ -145,6 +146,7 @@ def export_build(
             gap_frames=_gap_frames(plan.issues),
             # @requirement REQ-HIST-005
             radius_seconds=project.radius_seconds,
+            search_passes=search_passes,
             analysis=project.analysis,
             runtime=runtime,
         )
