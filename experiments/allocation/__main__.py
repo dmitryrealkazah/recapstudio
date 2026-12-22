@@ -82,7 +82,7 @@ def greedy(rows: Rows) -> Plan:
 
 
 def solve(rows: Rows) -> Plan:
-    from ortools.sat.python import cp_model as cp  # type: ignore[import-not-found]
+    from ortools.sat.python import cp_model as cp
 
     model = cp.CpModel()
     intervals, lengths, doubts, actions = [], [], [], []
