@@ -2,6 +2,7 @@
 
 import os
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
@@ -56,23 +57,30 @@ def _difference(a: bytes, b: bytes) -> float:
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
 
 
+_THRESHOLD, _FLASH_RISE, _RETURN_LIMIT = 40, 100, 8
+DETECTOR_VERSION = "rgb-area-32x18-v2"
+DETECTOR_SETTINGS = (
+    ("mean_abs", str(_THRESHOLD)),
+    ("flash_rise", str(_FLASH_RISE)),
+    ("return_limit", str(_RETURN_LIMIT)),
+)
+
+
 def _detect(video: AdmittedVideo, frames: Frames) -> CheckedRegion:
     before = previous = None
     cuts: list[int] = []
-    threshold = 40
-    flash_rise, return_limit = 100, 8
     # Склейка i может быть как выходом из вспышки i-1, так и входом в неё.
     context = range(max(0, frames.start - 2), min(len(video.pts), frames.end + 1))
     for index, rgb in decode(video, context):
-        if previous is not None and _difference(previous, rgb) >= threshold:
+        if previous is not None and _difference(previous, rgb) >= _THRESHOLD:
             if (
                 before is not None
                 and cuts
                 and cuts[-1] == index - 1
-                and _difference(before, rgb) <= return_limit
+                and _difference(before, rgb) <= _RETURN_LIMIT
                 and all(
                     sum(previous[c::3]) - max(sum(before[c::3]), sum(rgb[c::3]))
-                    >= flash_rise * (len(rgb) // 3)
+                    >= _FLASH_RISE * (len(rgb) // 3)
                     for c in range(3)
                 )
             ):
@@ -82,12 +90,8 @@ def _detect(video: AdmittedVideo, frames: Frames) -> CheckedRegion:
         before, previous = previous, rgb
     return CheckedRegion(
         video.film.source,
-        "rgb-area-32x18-v2",
-        (
-            ("mean_abs", str(threshold)),
-            ("flash_rise", str(flash_rise)),
-            ("return_limit", str(return_limit)),
-        ),
+        DETECTOR_VERSION,
+        DETECTOR_SETTINGS,
         frames,
         tuple(i for i in cuts if frames.start <= i < frames.end),
     )
@@ -137,6 +141,27 @@ def _check_film(project: Project, video: AdmittedVideo) -> None:
 def find_shots(
     project: Project, video: AdmittedVideo, phrases: tuple[Phrase, ...]
 ) -> ShotSearch:
+    return _search(project, video, phrases, _detect, _images)[0]
+
+
+def _image(frame: int, data: bytes) -> Image:
+    return Image(f"f{frame}", frame, sha256(data).hexdigest())
+
+
+def _images(
+    video: AdmittedVideo, positions: list[int], long_side: int
+) -> Iterator[tuple[Image, bytes]]:
+    for frame, data in decode(video, positions, long_side):
+        yield _image(frame, data), data
+
+
+def _search(
+    project: Project,
+    video: AdmittedVideo,
+    phrases: tuple[Phrase, ...],
+    detect: Callable[[AdmittedVideo, Frames], CheckedRegion],
+    read: Callable[[AdmittedVideo, list[int], int], Iterator[tuple[Image, bytes]]],
+) -> tuple[ShotSearch, Fraction]:
     settings = project.analysis
     validate_settings(settings)
     if settings.sampling != "fixed":
@@ -150,11 +175,15 @@ def find_shots(
     _check_film(project, video)
     regions = []
     png = {}
+    duration = video.duration_seconds
+    covered = Fraction(0)
     for left, right, members in _windows(video, phrases, radius):
+        # @requirement REQ-CACHE-001
+        covered += min(right, duration) - max(left, Fraction(0))
         union = _frames(video, left, right)
         if union is None:
             continue
-        region = _detect(video, union)
+        region = detect(video, union)
         regions.append(region)
         requests: dict[str, list[tuple[str, Frames, list[int]]]] = {}
         positions: set[int] = set()
@@ -172,11 +201,8 @@ def find_shots(
         if not positions:
             continue
         images = {}
-        for frame, data in decode(
-            video, sorted(positions), settings.image_long_side_px
-        ):
-            image = Image(f"f{frame}", frame, sha256(data).hexdigest())
-            images[frame] = image
+        for image, data in read(video, sorted(positions), settings.image_long_side_px):
+            images[image.frame] = image
             png[image.image_id] = data
         for pid, shots in requests.items():
             candidates[pid] = tuple(
@@ -186,4 +212,4 @@ def find_shots(
                 for shot, span, samples in shots
             )
     _check_film(project, video)
-    return ShotSearch(tuple(regions), candidates, png)
+    return ShotSearch(tuple(regions), candidates, png), covered / duration
