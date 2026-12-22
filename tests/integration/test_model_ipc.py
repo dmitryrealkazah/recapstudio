@@ -47,7 +47,7 @@ def small(file: Weights, data: bytes) -> Weights:
 
 class BlockedRead(BytesIO):
     def read1(self, size: int | None = -1, /) -> bytes:
-        print("blocked", file=sys.stderr, flush=True)
+        print("blocked", os.getpid(), file=sys.stderr, flush=True)
         Event().wait(30)
         raise TimeoutError
 
@@ -115,9 +115,16 @@ class Client:
 
 @contextmanager
 def backend(tmp_path: Path, mode: str) -> Iterator[Client]:
+    executable = sys.executable
+    env = dict(os.environ, RECAP_TEST_MODEL_ROOT=str(tmp_path))
+    if mode == "blocked" and sys.platform == "win32":
+        # kill/wait должны относиться к владельцу блокировки, а не к
+        # перенаправляющему процессу venv. Сохраняем окружение проекта.
+        executable = getattr(sys, "_base_executable", sys.executable)
+        env["__PYVENV_LAUNCHER__"] = sys.executable
     with subprocess.Popen(
         [
-            sys.executable,
+            executable,
             "-X",
             "utf8",
             "-u",
@@ -128,7 +135,7 @@ def backend(tmp_path: Path, mode: str) -> Iterator[Client]:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if mode == "blocked" else None,
-        env=dict(os.environ, RECAP_TEST_MODEL_ROOT=str(tmp_path)),
+        env=env,
     ) as child:
         client = Client(child)
         assert client.call("hello", **HELLO)["result"] == HELLO
@@ -157,8 +164,9 @@ def test_killed_on_eof_recovers_before_space_check(
         child = client.process
         assert child.stderr and child.stdin
         assert b"RecapStudio backend" in child.stderr.readline()
-        assert child.stderr.readline().strip() == b"blocked"
+        assert child.stderr.readline().strip() == f"blocked {child.pid}".encode()
         child.stdin.close()
+        child.stdin = None
         with pytest.raises(subprocess.TimeoutExpired):
             child.wait(timeout=3)
         (work,) = root.iterdir()
@@ -167,7 +175,8 @@ def test_killed_on_eof_recovers_before_space_check(
             models.download(PAIR.model, Event())
         assert partial.read_bytes() == b"abc"
         child.kill()
-        child.wait(timeout=10)
+        # Дождаться и завершения процесса, и EOF обоих каналов.
+        child.communicate(timeout=10)
     assert partial.exists()
 
     def space(path: Path) -> Mock:
