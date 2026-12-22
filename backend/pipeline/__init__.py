@@ -157,6 +157,7 @@ def build(
             track = draft.require_subtitles()
             selected = analyze(text)
             subtitles = assemble_subtitles(
+                stop=stop,
                 phrases=text,
                 video=video,
                 reading_speed=draft.reading_speed,
@@ -206,7 +207,7 @@ def build(
         temp = TemporaryDirectory(dir=root, prefix=".voice-")
         try:
             # @requirement REQ-CACHE-004
-            voice = prepare_voice(rows, Path(temp.name) / "voice.wav")
+            voice = prepare_voice(rows, Path(temp.name) / "voice.wav", stop=stop)
             selected = analyze(rows)
             variants = prepare_variants(
                 phrases=rows,
@@ -216,7 +217,7 @@ def build(
                 selections=selected.selections,
             )
             # @requirement REQ-EDIT-007
-            allocation = allocate(variants, source.fps)
+            allocation = allocate(variants, source.fps, stop=stop)
             # @requirement REQ-EDIT-005
             assembly = assemble(
                 video=film,

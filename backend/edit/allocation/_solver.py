@@ -1,6 +1,9 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import pairwise
+from threading import Event, Thread
 
 from ortools.sat.python import cp_model as cp
 
@@ -91,15 +94,50 @@ def _order(v: Variant) -> tuple[bool, tuple[str, ...]]:
     return not v.fragments, tuple(f.candidate.candidate_id for f in v.fragments)
 
 
-def _optimal(model: cp.CpModel, solver: cp.CpSolver, stage: int) -> None:
+def _check(stop: Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Распределение кадров остановлено")
+
+
+# @requirement REQ-RUN-005
+@contextmanager
+def _watch(solver: cp.CpSolver, stop: Event | None) -> Iterator[None]:
+    if stop is None:
+        yield
+        return
+    done = Event()
+
+    def watch() -> None:
+        while not done.wait(0.05):
+            if stop.is_set():
+                # В промежутке между проверкой и входом в solve запрос
+                # может быть потерян: повторяем до выхода из поиска.
+                solver.stop_search()
+
+    watcher = Thread(target=watch, name="CP-SAT-stop")
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
+
+
+def _optimal(
+    model: cp.CpModel, solver: cp.CpSolver, stage: int, stop: Event | None
+) -> None:
+    _check(stop)
     status = solver.solve(model)
+    _check(stop)
     if status != cp.OPTIMAL:
         raise RuntimeError(
             f"CP-SAT, этап {stage}: {solver.status_name(status)}, оптимум не доказан"
         )
 
 
-def _solve(rows: list[PhraseVariants], rate: Fraction) -> dict[str, Cuts]:
+def _solve(
+    rows: list[PhraseVariants], rate: Fraction, stop: Event | None
+) -> dict[str, Cuts]:
     model = cp.CpModel()
     coverage: list[cp.IntVar] = []
     joins = []
@@ -107,6 +145,7 @@ def _solve(rows: list[PhraseVariants], rate: Fraction) -> dict[str, Cuts]:
     strategies: list[tuple[list[cp.IntVar], list[cp.IntVar]]] = []
     previous: list[_Piece] = []
     for i, row in enumerate(rows):
+        _check(stop)
         choices, tails = [], []
         positions: list[cp.IntVar] = []
         heads = []
@@ -167,19 +206,20 @@ def _solve(rows: list[PhraseVariants], rate: Fraction) -> dict[str, Cuts]:
         sum(joins) - sum(p.used for p in all_parts),
         -sum(p.distance for p in all_parts),
     )
-    for stage, objective in enumerate(objectives, 1):
-        model.maximize(objective)
-        _optimal(model, solver, stage)
-        model.add(objective == int(solver.value(objective)))
+    with _watch(solver, stop):
+        for stage, objective in enumerate(objectives, 1):
+            model.maximize(objective)
+            _optimal(model, solver, stage, stop)
+            model.add(objective == int(solver.value(objective)))
 
-    # На множестве оптимумов один поиск в порядке CSV, затем ID, начало и конец.
-    model.model_proto.clear_objective()
-    for choices, positions in strategies:
-        model.add_decision_strategy(choices, cp.CHOOSE_FIRST, cp.SELECT_MAX_VALUE)
-        model.add_decision_strategy(positions, cp.CHOOSE_FIRST, cp.SELECT_MIN_VALUE)
-    solver.parameters.search_branching = cp.FIXED_SEARCH
-    solver.parameters.symmetry_level = 0
-    _optimal(model, solver, 6)
+        # На множестве оптимумов один поиск в порядке CSV, затем ID, начало и конец.
+        model.model_proto.clear_objective()
+        for choices, positions in strategies:
+            model.add_decision_strategy(choices, cp.CHOOSE_FIRST, cp.SELECT_MAX_VALUE)
+            model.add_decision_strategy(positions, cp.CHOOSE_FIRST, cp.SELECT_MIN_VALUE)
+        solver.parameters.search_branching = cp.FIXED_SEARCH
+        solver.parameters.symmetry_level = 0
+        _optimal(model, solver, 6, stop)
     return {
         pid: tuple(
             (p.fragment, Frames(int(solver.value(p.start)), int(solver.value(p.end))))
@@ -190,8 +230,12 @@ def _solve(rows: list[PhraseVariants], rate: Fraction) -> dict[str, Cuts]:
     }
 
 
-def choose(rows: Rows, source_fps: Fraction) -> dict[str, Cuts]:
+def choose(
+    rows: Rows, source_fps: Fraction, *, stop: Event | None = None
+) -> dict[str, Cuts]:
+    _check(stop)
     selected = {}
     for group in _groups(rows):
-        selected.update(_solve(group, 2 * source_fps / 1000))
+        selected.update(_solve(group, 2 * source_fps / 1000, stop))
+    _check(stop)
     return selected

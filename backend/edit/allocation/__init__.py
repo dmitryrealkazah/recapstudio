@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
+from threading import Event
 
 from backend.contracts import Frames, Issue, Placement
 from backend.edit.variants import PhraseVariants
@@ -27,11 +28,13 @@ def _reason(row: PhraseVariants, covered: int) -> str:
     return "Не хватает длины подходящих фрагментов"
 
 
-def allocate(rows: tuple[PhraseVariants, ...], source_fps: Fraction) -> Allocation:
+def allocate(
+    rows: tuple[PhraseVariants, ...], source_fps: Fraction, *, stop: Event | None = None
+) -> Allocation:
     if source_fps <= 0:
         raise ValueError("Нужна положительная частота фильма")
     placements, issues = [], []
-    selected = choose(rows, source_fps)
+    selected = choose(rows, source_fps, stop=stop)
     # @requirement REQ-EDIT-009
     for row in rows:
         interval = row.interval

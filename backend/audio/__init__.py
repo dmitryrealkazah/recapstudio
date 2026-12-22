@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from sys import platform
 from tempfile import NamedTemporaryFile
+from threading import Event
 
 from backend.contracts import Phrase, VoiceInterval, VoiceTrack
 
@@ -20,16 +21,46 @@ class RecordingError(Exception):
         super().__init__(f"Реплика {phrase_id}: {reason}")
 
 
+def _check(stop: Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Подготовка озвучки остановлена")
+
+
+# @requirement REQ-RUN-005
+def _run(command: list[str], stop: Event | None) -> subprocess.CompletedProcess[bytes]:
+    if stop is None:
+        return subprocess.run(command, capture_output=True, check=False)
+    _check(stop)
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as process:
+        try:
+            while True:
+                _check(stop)
+                try:
+                    pcm, errors = process.communicate(timeout=0.1)
+                    return subprocess.CompletedProcess(
+                        command, process.returncode, pcm, errors
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            process.kill()
+            # На Windows communicate дожидается обоих потоков чтения каналов.
+            process.communicate()
+            raise
+
+
 # @requirement REQ-AUD-001
 # @requirement REQ-AUD-002
-def _decode(phrase: Phrase) -> bytes:
+def _decode(phrase: Phrase, stop: Event | None = None) -> bytes:
     source = phrase.recording
     fmt = source.suffix.lower().removeprefix(".")
     if fmt not in ("wav", "mp3"):
         raise RecordingError(phrase.phrase_id, "ожидается WAV или MP3")
 
     try:
-        result = subprocess.run(
+        result = _run(
             [
                 os.environ.get("RECAP_FFMPEG", "ffmpeg"),
                 "-nostdin",
@@ -50,13 +81,15 @@ def _decode(phrase: Phrase) -> bytes:
                 "s16le",
                 "pipe:1",
             ],
-            capture_output=True,
-            check=False,
+            stop,
         )
+    except InterruptedError:
+        raise
     except OSError as exc:
         raise RecordingError(
             phrase.phrase_id, f"не удалось запустить FFmpeg: {exc}"
         ) from exc
+    _check(stop)
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()
         raise RecordingError(
@@ -68,8 +101,11 @@ def _decode(phrase: Phrase) -> bytes:
 
 
 # @requirement REQ-AUD-003
-def prepare_voice(phrases: Sequence[Phrase], destination: Path) -> VoiceTrack:
+def prepare_voice(
+    phrases: Sequence[Phrase], destination: Path, *, stop: Event | None = None
+) -> VoiceTrack:
     """Записать новый WAV в существующий каталог, не заменяя прежний результат."""
+    _check(stop)
     if not phrases:
         raise ValueError("Нет реплик для озвучки")
     if destination.exists():
@@ -85,13 +121,14 @@ def prepare_voice(phrases: Sequence[Phrase], destination: Path) -> VoiceTrack:
                 for phrase in phrases:
                     # @requirement REQ-EDIT-001
                     start = track.tell()
-                    track.writeframesraw(_decode(phrase))
+                    track.writeframesraw(_decode(phrase, stop))
                     intervals.append(
                         VoiceInterval(phrase.phrase_id, start, track.tell())
                     )
 
         # На Windows rename не заменяет занятое имя и работает на exFAT.
         # На POSIX такую защиту даёт link, а не rename.
+        _check(stop)
         if platform == "win32":
             os.rename(temp.name, destination)
             pending = None

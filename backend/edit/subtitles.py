@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from threading import Event
 
 from backend.contracts import Candidate, Clip, Frames, Issue, PhraseInterval, Selection
 from backend.edit.allocation import allocate
@@ -31,12 +32,13 @@ def assemble_subtitles(
     line_limit: int,
     candidates: Mapping[str, tuple[Candidate, ...]],
     selections: Mapping[str, Selection],
+    stop: Event | None = None,
 ) -> SubtitleAssembly:
     # @requirement REQ-EDIT-006
     # @requirement REQ-EDIT-007
     targets = layout(phrases, video.timeline_fps, reading_speed, line_limit)
     rows = variants_for_intervals(phrases, _intervals(targets), candidates, selections)
-    allocation = allocate(rows, video.film.source.fps)
+    allocation = allocate(rows, video.film.source.fps, stop=stop)
 
     # @requirement REQ-SUB-002
     # @requirement REQ-SUB-008
