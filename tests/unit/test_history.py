@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -184,7 +185,19 @@ def test_links_are_not_publications(
     if target == "hardlink":
         original.hardlink_to(outside)
     else:
-        original.symlink_to(outside, target_is_directory=outside.is_dir())
+        directory = outside.is_dir()
+        try:
+            original.symlink_to(outside, target_is_directory=directory)
+        except OSError as exc:
+            if sys.platform != "win32" or exc.winerror != 1314:
+                raise
+            if directory:
+                import _winapi
+
+                _winapi.CreateJunction(str(outside), str(original))
+                assert original.is_junction()
+            else:
+                original.hardlink_to(outside)
     with pytest.raises(ValueError):
         folder(project, path.name)
     assert versions(project) == []
