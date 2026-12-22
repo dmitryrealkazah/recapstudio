@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from threading import Event
 
 from backend.contracts import Candidate, Clip, Frames, Issue, PhraseInterval, Selection
-from backend.edit.allocation import allocate
+from backend.edit.allocation import Allocation, allocate
 from backend.edit.assembly import assemble_video
 from backend.edit.variants import variants_for_intervals
 from backend.project.video import AdmittedVideo
@@ -24,6 +24,15 @@ def _intervals(rows: tuple[PhraseLayout, ...]) -> tuple[PhraseInterval, ...]:
     return tuple(PhraseInterval(p.phrase_id, p.start_frame, p.end_frame) for p in rows)
 
 
+def subtitle_intervals(
+    phrases: tuple[TextPhrase, ...],
+    video: AdmittedVideo,
+    reading_speed: float,
+    line_limit: int,
+) -> tuple[PhraseInterval, ...]:
+    return _intervals(layout(phrases, video.timeline_fps, reading_speed, line_limit))
+
+
 def assemble_subtitles(
     *,
     phrases: tuple[TextPhrase, ...],
@@ -33,12 +42,16 @@ def assemble_subtitles(
     candidates: Mapping[str, tuple[Candidate, ...]],
     selections: Mapping[str, Selection],
     stop: Event | None = None,
+    allocated: tuple[tuple[PhraseInterval, ...], Allocation] | None = None,
 ) -> SubtitleAssembly:
     # @requirement REQ-EDIT-006
     # @requirement REQ-EDIT-007
-    targets = layout(phrases, video.timeline_fps, reading_speed, line_limit)
-    rows = variants_for_intervals(phrases, _intervals(targets), candidates, selections)
-    allocation = allocate(rows, video.film.source.fps, stop=stop)
+    if allocated is None:
+        targets = subtitle_intervals(phrases, video, reading_speed, line_limit)
+        rows = variants_for_intervals(phrases, targets, candidates, selections)
+        allocation = allocate(rows, video.film.source.fps, stop=stop)
+    else:
+        targets, allocation = allocated
 
     # @requirement REQ-SUB-002
     # @requirement REQ-SUB-008

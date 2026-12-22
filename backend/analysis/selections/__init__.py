@@ -149,6 +149,7 @@ def select(
     spec: RequestSpec,
     open_session: OpenSession,
     *,
+    script: tuple[TextPhrase, ...] | tuple[Phrase, ...] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     expand: Expand | None = None,
 ) -> SelectionResult:
@@ -163,24 +164,29 @@ def select(
     if any(r.source != source for r in search.regions):
         raise ValueError("Поиск выполнен для другого фильма")
     cache = Cache(opened, video)
-    lines = [PromptLine(p.text, p.anchor_ms) for p in phrases]
+    # @requirement REQ-SEL-009
+    # @requirement REQ-CACHE-006
+    context: tuple[Phrase | TextPhrase, ...] = phrases if script is None else script
+    positions = {p.phrase_id: i for i, p in enumerate(context)}
+    lines = [PromptLine(p.text, p.anchor_ms) for p in context]
     selections = {}
     candidates = {}
     skipped = []
     reused = evaluated = 0
     evaluate = None
     with ExitStack() as stack:
-        for i, pid in enumerate(ids):
+        for current_number, pid in enumerate(ids, 1):
             # @requirement REQ-RUN-002
             # @requirement REQ-RUN-003
             if progress is not None:
-                progress(i + 1, len(phrases), pid)
+                progress(current_number, len(phrases), pid)
             current = search.candidates[pid]
             candidates[pid] = current
             if not current:
                 skipped.append(pid)
                 continue
             local, png = _visual_input(current, search, len(video.pts))
+            i = positions[pid]
             # @requirement REQ-CACHE-005
             original = QwenInput(
                 source,

@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,11 +13,10 @@ from backend import vision
 from backend.analysis.selections import Evaluate, SelectionResult, select
 from backend.analysis.windows import analyze_windows
 from backend.audio import prepare_voice
-from backend.contracts import Phrase, ipc
-from backend.edit.allocation import allocate
+from backend.contracts import CheckedRegion, ipc
 from backend.edit.assembly import assemble
-from backend.edit.subtitles import assemble_subtitles
-from backend.edit.variants import prepare_variants
+from backend.edit.subtitles import assemble_subtitles, subtitle_intervals
+from backend.edit.variants import phrase_intervals
 from backend.export import export_build
 from backend.export.subtitles import export_subtitles
 from backend.inference import batches
@@ -25,7 +24,9 @@ from backend.inference.server import Server
 from backend.models.profiles import default_settings, runtime
 from backend.project import AudioProbe, ProjectFile, inspect_film
 from backend.project.admission import admit
-from backend.script import ScriptError, TextPhrase, load_script, load_subtitle_script
+from backend.script import ScriptError, load_script, load_subtitle_script
+
+from .adaptive import Script, search
 
 
 def _stamp(path: Path) -> tuple[int, int]:
@@ -43,7 +44,7 @@ def build(
     publish: Callable[[Path, Path], None],
 ) -> ipc.Completed | ipc.Stopped | ipc.Failed:
     started = since = perf_counter_ns()
-    timings: list[tuple[str, int]] = []
+    timings: dict[str, int] = {}
     stage = ""
     phrase_id: str | None = None
     requests = 0
@@ -57,7 +58,7 @@ def build(
         nonlocal stage, since, phrase_id
         now = perf_counter_ns()
         if stage:
-            timings.append((stage, (now - since) // 1_000_000))
+            timings[stage] = timings.get(stage, 0) + now - since
         stage, since, phrase_id = name, now, None
         checkpoint()
         progress(ipc.Progress(type="event", event="progress", runId=run_id, stage=name))
@@ -117,36 +118,47 @@ def build(
             checkpoint()
             publish(pending, final)
 
+        server: Server | None = None
+
         # @requirement REQ-MDL-006
         # @requirement REQ-MDL-007
         @contextmanager
         def open_session() -> Iterator[Evaluate]:
+            nonlocal server
             checkpoint()
-            with Server(settings, stop) as server:
-                yield lambda query, png: vision.evaluate(
-                    server, query, png, on_request=count_request
-                )
+            if server is None:
+                server = sessions.enter_context(Server(settings, stop))
+            active = server
+            yield lambda query, png: vision.evaluate(
+                active, query, png, on_request=count_request
+            )
 
         # @requirement REQ-CACHE-007
         def analyze(
-            phrases: tuple[Phrase, ...] | tuple[TextPhrase, ...],
-        ) -> SelectionResult:
+            local: ProjectFile,
+            phrases: Script,
+            script: Script,
+        ) -> tuple[SelectionResult, tuple[CheckedRegion, ...]]:
             advance("windows")
-            windows = analyze_windows(opened, video, phrases, checkpoint=checkpoint)
+            windows = analyze_windows(local, video, phrases, checkpoint=checkpoint)
             advance("selection")
             result = select(
-                opened,
+                local,
                 video,
                 phrases,
                 windows.search,
                 model,
                 vision.SPEC,
                 open_session,
+                script=script,
                 progress=selecting,
                 expand=lambda query, png: batches.prepare(query, png).candidates,
             )
             advance("edit")
-            return result
+            return result, windows.search.regions
+
+        def stage_ms() -> tuple[tuple[str, int], ...]:
+            return tuple((name, ns // 1_000_000) for name, ns in timings.items())
 
         if draft.mode == "subtitles":
             text = load_subtitle_script(csv, video.duration_seconds)
@@ -155,10 +167,15 @@ def build(
             if opened.audio_changed(AudioProbe.read(film)):
                 raise ValueError("Фильм изменился, проверьте выбор звука заново")
             track = draft.require_subtitles()
-            selected = analyze(text)
+            targets = subtitle_intervals(
+                text, video, draft.reading_speed, draft.line_limit
+            )
+            with ExitStack() as sessions:
+                selected = search(opened, video, text, targets, analyze, stop)
             subtitles = assemble_subtitles(
                 stop=stop,
                 phrases=text,
+                allocated=(targets, selected.allocation),
                 video=video,
                 reading_speed=draft.reading_speed,
                 line_limit=draft.line_limit,
@@ -174,7 +191,8 @@ def build(
                 track=track,
                 runtime=model,
                 started_ns=started,
-                stage_ms=tuple(timings),
+                stage_ms=stage_ms(),
+                search_passes=selected.passes,
                 cached_phrases=selected.reused,
                 qwen_requests=requests,
                 cancelled=stop.is_set,
@@ -208,22 +226,16 @@ def build(
         try:
             # @requirement REQ-CACHE-004
             voice = prepare_voice(rows, Path(temp.name) / "voice.wav", stop=stop)
-            selected = analyze(rows)
-            variants = prepare_variants(
-                phrases=rows,
-                voice=voice,
-                timeline_fps=video.timeline_fps,
-                candidates=selected.candidates,
-                selections=selected.selections,
-            )
-            # @requirement REQ-EDIT-007
-            allocation = allocate(variants, source.fps, stop=stop)
+            intervals = phrase_intervals(voice, video.timeline_fps)
+            with ExitStack() as sessions:
+                selected = search(opened, video, rows, intervals, analyze, stop)
+            allocation = selected.allocation
             # @requirement REQ-EDIT-005
             assembly = assemble(
                 video=film,
                 fps=video.timeline_fps,
                 voice=voice,
-                phrases=tuple(row.interval for row in variants),
+                phrases=intervals,
                 placements=allocation.placements,
                 candidates=selected.candidates,
                 selections=selected.selections,
@@ -240,7 +252,8 @@ def build(
                 height=source.height,
                 runtime=model,
                 started_ns=started,
-                stage_ms=tuple(timings),
+                stage_ms=stage_ms(),
+                search_passes=selected.passes,
                 cached_phrases=selected.reused,
                 qwen_requests=requests,
                 publish=publish_narration,
