@@ -1,5 +1,6 @@
 """Повторное использование полных оценок реплик."""
 
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
@@ -18,9 +19,11 @@ from backend.contracts import (
     Sequence,
 )
 from backend.project import AdmittedVideo, ProjectFile
+from backend.script import TextPhrase
 from backend.shots import ShotSearch
 
 type Evaluate = Callable[[QwenInput, Mapping[str, bytes]], Selection]
+type Expand = Callable[[QwenInput, Mapping[str, bytes]], tuple[Candidate, ...]]
 type OpenSession = Callable[[], AbstractContextManager[Evaluate]]
 
 
@@ -35,6 +38,7 @@ class RequestSpec:
 @dataclass(frozen=True)
 class SelectionResult:
     selections: dict[str, Selection]
+    candidates: dict[str, tuple[Candidate, ...]]
     reused: int
     evaluated: int
     skipped: tuple[str, ...]
@@ -95,6 +99,34 @@ def _structured(result: Selection) -> bool:
     )
 
 
+def _global_parts(
+    local: tuple[Candidate, ...],
+    current: tuple[Candidate, ...],
+    parts: tuple[Candidate, ...],
+) -> tuple[Candidate, ...]:
+    # T20 сохраняет план и доступный интервал. Кадр на стыке пакетов
+    # может входить в обе альтернативы, поэтому сопоставляем по shot_id.
+    originals = {a.shot_id: b for a, b in zip(local, current, strict=True)}
+    counts = Counter(p.shot_id for p in parts)
+    part_ids = {p.candidate_id for p in parts}
+    if counts.keys() != originals.keys() or len(part_ids) != len(parts):
+        raise ValueError("Разбиение изменило набор планов или повторило ID")
+    restored = []
+    for part in parts:
+        original = originals[part.shot_id]
+        if (
+            part.available != original.available
+            or not part.images
+            or not set(part.images).issubset(original.images)
+        ):
+            raise ValueError("Часть не соответствует исходному кандидату")
+        cid = original.candidate_id
+        if counts[part.shot_id] > 1:
+            cid = f"{cid}:{part.candidate_id}"
+        restored.append(replace(part, candidate_id=cid, shot_id=original.shot_id))
+    return tuple(restored)
+
+
 def _restore(
     result: Selection, local: tuple[Candidate, ...], current: tuple[Candidate, ...]
 ) -> Selection:
@@ -111,18 +143,21 @@ def _restore(
 def select(
     opened: ProjectFile,
     video: AdmittedVideo,
-    phrases: tuple[Phrase, ...],
+    phrases: tuple[TextPhrase, ...] | tuple[Phrase, ...],
     search: ShotSearch,
     runtime: Runtime,
     spec: RequestSpec,
     open_session: OpenSession,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    expand: Expand | None = None,
 ) -> SelectionResult:
-    settings = opened.draft.require_project().analysis
+    # @requirement REQ-PRJ-006
+    settings = opened.draft.require_analysis()
     if runtime.model != settings.model:
         raise ValueError("Модель не совпадает с настройками проекта")
-    if len(search.candidates) != len(phrases) or search.candidates.keys() != {
-        p.phrase_id for p in phrases
-    }:
+    ids = [p.phrase_id for p in phrases]
+    if len(search.candidates) != len(ids) or search.candidates.keys() != set(ids):
         raise ValueError("Набор реплик не совпадает с результатом поиска")
     source = video.film.source
     if any(r.source != source for r in search.regions):
@@ -130,19 +165,24 @@ def select(
     cache = Cache(opened, video)
     lines = [PromptLine(p.text, p.anchor_ms) for p in phrases]
     selections = {}
+    candidates = {}
     skipped = []
     reused = evaluated = 0
     evaluate = None
     with ExitStack() as stack:
-        for i, phrase in enumerate(phrases):
-            pid = phrase.phrase_id
+        for i, pid in enumerate(ids):
+            # @requirement REQ-RUN-002
+            # @requirement REQ-RUN-003
+            if progress is not None:
+                progress(i + 1, len(phrases), pid)
             current = search.candidates[pid]
+            candidates[pid] = current
             if not current:
                 skipped.append(pid)
                 continue
             local, png = _visual_input(current, search, len(video.pts))
             # @requirement REQ-CACHE-005
-            query = QwenInput(
+            original = QwenInput(
                 source,
                 lines[i],
                 lines[i - 1] if i else None,
@@ -155,6 +195,11 @@ def select(
                 spec.instruction,
                 spec.response_schema_json,
             )
+            query = original
+            if expand is not None:
+                parts = expand(original, png)
+                candidates[pid] = _global_parts(local, current, parts)
+                query = replace(original, candidates=parts)
             # @requirement REQ-CACHE-004
             result = cache.selection(query)
             if result is not None and _structured(result):
@@ -162,7 +207,7 @@ def select(
             else:
                 if evaluate is None:
                     evaluate = stack.enter_context(open_session())
-                result = evaluate(query, png)
+                result = evaluate(original, png)
                 if not _structured(result):
                     raise ValueError(
                         f"{pid}: ожидалась полная структурированная оценка"
@@ -171,5 +216,5 @@ def select(
                 # @requirement REQ-CACHE-007
                 cache.put_selection(query, result)
                 evaluated += 1
-            selections[pid] = _restore(result, local, current)
-    return SelectionResult(selections, reused, evaluated, tuple(skipped))
+            selections[pid] = _restore(result, query.candidates, candidates[pid])
+    return SelectionResult(selections, candidates, reused, evaluated, tuple(skipped))
