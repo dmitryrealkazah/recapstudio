@@ -1,0 +1,78 @@
+<section aria-label="Модели">
+  <h2>Комплекты GGUF</h2>
+  <p>Кандидаты для испытаний. Совместимость с llama.cpp ещё не проверена.</p>
+
+  @if (disconnected()) {
+    <p role="alert">Связь с Python потеряна: {{ disconnected() }} Перезапустите приложение.</p>
+  } @else if (catalogError()) {
+    <p role="alert">Не удалось обновить каталог: {{ catalogError() }}</p>
+    <button [disabled]="loading()" (click)="refresh()">Повторить запрос каталога</button>
+  } @else if (loading() && !catalog().length) {
+    <p role="status">Читаем локальный каталог…</p>
+  }
+
+  @for (model of catalog(); track model.key) {
+    @let run = active(model);
+    @let failure = failures()[model.key];
+    <article [class.active]="run" [attr.aria-label]="model.title">
+      <div>
+        <h3>{{ model.title }}</h3>
+        <div class="meta">
+          <strong>{{ size(model.language.sizeBytes + model.mmproj.sizeBytes) }}</strong>
+          <span>{{ model.vision }}</span>
+          <span [title]="model.revision">Ревизия <code>{{ model.revision.slice(0, 8) }}</code></span>
+        </div>
+        <details>
+          <summary>Файлы комплекта</summary>
+          <code>{{ model.language.filename }}</code>
+          <code>{{ model.mmproj.filename }}</code>
+        </details>
+      </div>
+      <div class="actions">
+        @if (run) {
+          <span role="status" class="accent">
+            {{ run.stopping ? 'Отмена…' : !run.runId ? 'Запуск…' :
+              !run.progress ? 'Подготовка…' : run.progress.stage === 'verify' ? 'Проверка' : 'Загрузка' }}
+          </span>
+          <button class="secondary" [disabled]="!run.runId || run.stopping"
+            [attr.aria-label]="'Отменить ' + model.title" (click)="stop()">Отменить</button>
+        } @else if (model.state === 'downloaded') {
+          <span role="status" class="success">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>
+            Файлы проверены
+          </span>
+        } @else if (!disconnected()) {
+          @let damaged = model.state === 'damaged';
+          @let action = failure ? 'Повторить' : damaged ? 'Скачать заново' : 'Скачать';
+          <span role="status" [class.warning]="damaged || failure">
+            {{ failure ? 'Ошибка' : cancelled() === model.key ? 'Загрузка отменена' :
+              damaged ? 'Файлы повреждены' : 'Не скачано' }}
+          </span>
+          <button [disabled]="!!attempt() || loading() || !!catalogError()"
+            [attr.aria-label]="action + ' ' + model.title" (click)="download(model)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+            {{ action }}
+          </button>
+        }
+      </div>
+      @if (run?.progress; as step) {
+        @if (step.total && step.current !== undefined) {
+          <div class="progress">
+            <code>{{ step.filename }}</code>
+            <span>{{ size(step.current) }} из {{ size(step.total) }} · {{ percent(step.current, step.total) }}%</span>
+            <progress [attr.aria-label]="(step.stage === 'verify' ? 'Проверка ' : 'Загрузка ') + model.title"
+              [value]="step.current" [max]="step.total"></progress>
+          </div>
+        }
+      }
+      @if (run?.stopError) {
+        <p role="alert">Не удалось отменить: {{ run?.stopError }}</p>
+      }
+      @if (failure) { <p role="alert">{{ failure }}</p> }
+    </article>
+  }
+  <footer>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h8l2 2h10v13H2ZM2 10h20"/></svg>
+    Общая папка для всех проектов: <code>%LOCALAPPDATA%\RecapStudio\models</code>
+  </footer>
+</section>

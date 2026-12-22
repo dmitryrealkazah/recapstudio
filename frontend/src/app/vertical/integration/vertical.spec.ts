@@ -32,7 +32,7 @@ function render(bridge: Bridge) {
   TestBed.overrideProvider(BRIDGE, { useValue: bridge });
   const fixture = TestBed.createComponent(App);
   fixture.detectChanges();
-  const el: HTMLElement = fixture.nativeElement;
+  const el: HTMLElement = fixture.nativeElement.querySelector('app-vertical');
   const start = el.querySelector('button')!;
   return {
     start,
