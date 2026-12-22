@@ -6,6 +6,7 @@ import stat
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 from backend.project import ProjectFile
@@ -42,7 +43,7 @@ class Files:
         self.root = project.path.parent / "cache"
         self.prefix = f"recap-{project.project_id.hex}-"
         self.pattern = re.compile(
-            rf"({self.prefix}((?:cuts|png|selection)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
+            rf"({self.prefix}((?:pts|cuts|png|selection)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
             r"(?:\.[0-9a-f]{32}\.tmp)?"
         )
         self._slots: dict[str, int] = {}
@@ -112,7 +113,7 @@ class Files:
         return None
 
     # @requirement REQ-CACHE-007
-    def put(self, key: str, data: bytes) -> None:
+    def put(self, key: str, data: bytes, *, stop: Event | None = None) -> None:
         self._check(create=True)
         path = self._slot(key)
         header = _header(path.name)
@@ -123,6 +124,8 @@ class Files:
                 stream.write(header)
                 stream.write(sha256(header + data).digest())
                 stream.write(data)
+            if stop is not None and stop.is_set():
+                raise InterruptedError("Запись кэша отменена")
             os.replace(tmp, path)
             self._slots.setdefault(key, 0)
         finally:

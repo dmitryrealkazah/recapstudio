@@ -1,9 +1,11 @@
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from backend.contracts import Source
@@ -107,8 +109,35 @@ def audio_tracks(path: Path) -> tuple[AudioTrack, ...]:
     return tuple(tracks)
 
 
-def _probe(path: Path, selector: str, entries: str, *options: str) -> dict[str, Any]:
-    result = subprocess.run(
+# @requirement REQ-RUN-005
+def _run(command: list[str], stop: Event | None) -> subprocess.CompletedProcess[bytes]:
+    if stop is None:
+        return subprocess.run(command, capture_output=True, check=False)
+    if stop.is_set():
+        raise InterruptedError("Проверка видео отменена")
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as proc:
+        try:
+            while not stop.is_set():
+                try:
+                    out, err = proc.communicate(timeout=0.2)
+                    return subprocess.CompletedProcess(
+                        command, proc.returncode, out, err
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+            raise InterruptedError("Проверка видео отменена")
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+
+
+def _probe(
+    path: Path, selector: str, entries: str, *options: str, stop: Event | None = None
+) -> dict[str, Any]:
+    result = _run(
         [
             os.getenv("RECAP_FFPROBE", "ffprobe"),
             "-v",
@@ -126,8 +155,7 @@ def _probe(path: Path, selector: str, entries: str, *options: str) -> dict[str, 
             "json",
             str(path),
         ],
-        capture_output=True,
-        check=False,
+        stop,
     )
     # При обрыве Matroska FFprobe может вернуть код 0 и корректный JSON.
     if result.returncode or result.stderr.strip():
@@ -164,7 +192,7 @@ def _frame_rate(value: str) -> Fraction:
 
 
 # @requirement REQ-CACHE-003
-def inspect_film(path: Path) -> Film:
+def inspect_film(path: Path, *, stop: Event | None = None) -> Film:
     """Быстрый признак первого видеопотока, исключая обложки."""
     if path.suffix.lower() != ".mkv" or not path.is_file():
         raise ValueError(f"Нужен доступный MKV: {path}")
@@ -176,6 +204,7 @@ def inspect_film(path: Path) -> Film:
         "stream=index,codec_name,width,height,time_base,start_pts,duration_ts,"
         "avg_frame_rate,r_frame_rate,pix_fmt,bits_per_raw_sample,nb_frames,"
         f"{','.join(_PICTURE_FIELDS)}:stream_tags=DURATION,NUMBER_OF_FRAMES",
+        stop=stop,
     )
     after = path.stat()
     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -215,13 +244,14 @@ def inspect_film(path: Path) -> Film:
         raise ValueError(f"Неполные параметры видеопотока: {exc}") from exc
 
 
-def _read_pts(path: Path, film: Film) -> tuple[int, ...]:
+def _read_pts(path: Path, film: Film, stop: Event | None = None) -> tuple[int, ...]:
     source = film.source
     data = _probe(
         path.resolve(strict=True),
         str(source.stream_index),
         "packet=pts:stream=nb_read_packets",
         "-count_packets",
+        stop=stop,
     )
     try:
         packets = data["packets"]
@@ -229,9 +259,17 @@ def _read_pts(path: Path, film: Film) -> tuple[int, ...]:
         values = [packet["pts"] for packet in packets]
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError("Нет PTS или числа прочитанных пакетов") from exc
-    if len(values) < 2 or any(type(value) is not int for value in values):
+    if len(values) != count:
+        raise ValueError("Неполный набор видеопакетов")
+    return _validate_pts(film, values)
+
+
+def _validate_pts(film: Film, values: list[int]) -> tuple[int, ...]:
+    source = film.source
+    count = len(values)
+    if count < 2 or any(type(value) is not int for value in values):
         raise ValueError("Недостаточно данных PTS для подтверждения частоты")
-    if len(values) != count or film.frame_count not in (None, count):
+    if film.frame_count not in (None, count):
         raise ValueError("Неполный набор видеопакетов")
     pts = tuple(sorted(values))
     if pts[0] != source.start_pts:
@@ -255,8 +293,17 @@ def _read_pts(path: Path, film: Film) -> tuple[int, ...]:
 
 # @requirement REQ-PRJ-003
 def admit_video(path: Path) -> AdmittedVideo:
+    return _admit_video(path, _read_pts)
+
+
+def _admit_video(
+    path: Path,
+    read_pts: Callable[[Path, Film], tuple[int, ...]],
+    *,
+    stop: Event | None = None,
+) -> AdmittedVideo:
     try:
-        film = inspect_film(path)
+        film = inspect_film(path) if stop is None else inspect_film(path, stop=stop)
         source = film.source
         if (
             source.codec != "h264"
@@ -267,10 +314,13 @@ def admit_video(path: Path) -> AdmittedVideo:
                 f"Неподдерживаемое видео: {source.codec}, {film.pixel_format}, бит: {film.raw_bits}"
             )
         timeline_fps = film.timeline_fps
-        pts = _read_pts(path, film)
-        if film != inspect_film(path):
+        pts = read_pts(path, film)
+        current = inspect_film(path) if stop is None else inspect_film(path, stop=stop)
+        if film != current:
             raise ValueError("Фильм изменился во время проверки")
         return AdmittedVideo(film, pts, timeline_fps)
+    except InterruptedError:
+        raise
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"{exc}. Подготовьте самостоятельно MKV с H.264 8 бит 4:2:0 "
