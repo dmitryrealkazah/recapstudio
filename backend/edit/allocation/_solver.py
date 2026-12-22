@@ -1,13 +1,13 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import pairwise
 from threading import Event, Thread
 
 from ortools.sat.python import cp_model as cp
 
-from backend.contracts import Frames
+from backend.contracts import Frames, Placement
 from backend.edit.variants import Fragment, PhraseVariants, Variant
 
 type Rows = tuple[PhraseVariants, ...]
@@ -16,6 +16,35 @@ type Cuts = tuple[tuple[Fragment, Frames], ...]
 
 def _duration(row: PhraseVariants) -> int:
     return row.interval.end_frame - row.interval.start_frame
+
+
+# @requirement REQ-EDIT-007
+def _retain(row: PhraseVariants, prior: list[Placement]) -> Variant:
+    ids = {p.candidate_id for p in prior}
+    old = [
+        v
+        for v in row.variants
+        if any(f.candidate.candidate_id in ids for f in v.fragments)
+    ]
+    pid = row.interval.phrase_id
+    if len(old) != 1 or len(old[0].fragments) != len(prior):
+        raise ValueError(f"Нужен один вариант прежнего выбора: {pid}")
+    variant = old[0]
+    covered = 0
+    for f, p in zip(variant.fragments, prior, strict=True):
+        # После объединения карт у прежних кадров может смениться shot_id.
+        length = p.source.end - p.source.start
+        if not (
+            f.candidate.candidate_id == f.match.candidate_id == p.candidate_id
+            and f.candidate.available == p.source
+            and f.max_frames == length
+            and p.source.start <= f.match.core.start < f.match.core.end <= p.source.end
+        ):
+            raise ValueError(f"Не совпадает прежний фрагмент: {pid}")
+        covered += length
+    if variant.max_frames != covered or covered > _duration(row):
+        raise ValueError(f"Не совпадает прежнее покрытие: {pid}")
+    return variant
 
 
 # @requirement REQ-EDIT-007
@@ -136,7 +165,10 @@ def _optimal(
 
 
 def _solve(
-    rows: list[PhraseVariants], rate: Fraction, stop: Event | None
+    rows: list[PhraseVariants],
+    rate: Fraction,
+    stop: Event | None,
+    retained: dict[str, Variant],
 ) -> dict[str, Cuts]:
     model = cp.CpModel()
     coverage: list[cp.IntVar] = []
@@ -151,9 +183,13 @@ def _solve(
         heads = []
         current: list[_Piece] = []
         pieces[row.interval.phrase_id] = current
+        old = retained.get(row.interval.phrase_id)
+        keep = None
         for variant in sorted(row.variants, key=_order):
             used = model.new_bool_var("")
             choices.append(used)
+            if variant is old:
+                keep = used
             for index, f in enumerate(variant.fragments):
                 p = _piece(
                     model, f, used, row.anchor_ms * rate.numerator, rate.denominator
@@ -186,6 +222,10 @@ def _solve(
         model.add_exactly_one(choices)
         total = model.new_int_var(0, _duration(row), "")
         model.add(total == sum(p.size for p in current))
+        # @requirement REQ-EDIT-007
+        # Сумма прежних максимумов достижима только на исходных границах.
+        if old is not None and keep is not None:
+            model.add(total >= old.max_frames + 1 - keep)
         coverage.append(total)
 
     all_parts = [p for parts in pieces.values() for p in parts]
@@ -231,11 +271,34 @@ def _solve(
 
 
 def choose(
-    rows: Rows, source_fps: Fraction, *, stop: Event | None = None
+    rows: Rows,
+    source_fps: Fraction,
+    *,
+    stop: Event | None = None,
+    prior: tuple[Placement, ...] = (),
 ) -> dict[str, Cuts]:
     _check(stop)
+    retained: dict[str, Variant] = {}
+    if prior:
+        by_phrase: dict[str, list[Placement]] = {}
+        for placement in prior:
+            by_phrase.setdefault(placement.phrase_id, []).append(placement)
+        filtered = []
+        for row in rows:
+            _check(stop)
+            pid = row.interval.phrase_id
+            if pid in by_phrase:
+                old = retained[pid] = _retain(row, by_phrase.pop(pid))
+                variants = tuple(
+                    v for v in row.variants if v is old or v.max_frames > old.max_frames
+                )
+                row = replace(row, variants=variants)
+            filtered.append(row)
+        if by_phrase:
+            raise ValueError(f"Нет реплики прежнего выбора: {next(iter(by_phrase))}")
+        rows = tuple(filtered)
     selected = {}
     for group in _groups(rows):
-        selected.update(_solve(group, 2 * source_fps / 1000, stop))
+        selected.update(_solve(group, 2 * source_fps / 1000, stop, retained))
     _check(stop)
     return selected

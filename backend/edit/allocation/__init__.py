@@ -29,12 +29,18 @@ def _reason(row: PhraseVariants, covered: int) -> str:
 
 
 def allocate(
-    rows: tuple[PhraseVariants, ...], source_fps: Fraction, *, stop: Event | None = None
+    rows: tuple[PhraseVariants, ...],
+    source_fps: Fraction,
+    *,
+    stop: Event | None = None,
+    previous: Allocation | None = None,
 ) -> Allocation:
     if source_fps <= 0:
         raise ValueError("Нужна положительная частота фильма")
     placements, issues = [], []
-    selected = choose(rows, source_fps, stop=stop)
+    selected = choose(
+        rows, source_fps, stop=stop, prior=previous.placements if previous else ()
+    )
     # @requirement REQ-EDIT-009
     for row in rows:
         interval = row.interval
