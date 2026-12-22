@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build_folder;
 mod dialogs;
 
 use recapstudio::{Backend, python};
@@ -31,6 +32,11 @@ async fn request(state: State<'_, Process>, command: Value) -> Result<(), String
         .send(command)
 }
 
+#[tauri::command]
+async fn open_build_folder(path: String) -> Result<(), String> {
+    build_folder::open(&path, build_folder::launch)
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -41,7 +47,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             connect,
             request,
-            dialogs::pick_path
+            dialogs::pick_path,
+            open_build_folder
         ])
         .build(tauri::generate_context!())
         .expect("Не удалось запустить RecapStudio")
