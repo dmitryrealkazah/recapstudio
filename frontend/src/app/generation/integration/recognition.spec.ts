@@ -172,6 +172,7 @@ it('запускает видеоряд, сохраняет результат �
   await vi.waitFor(() => expect(calls('dialogue')[2]?.params).toEqual({ ...visualParams, dialogueId: 'visual' }));
   reply(calls('dialogue')[2], { dialogue: visual });
   await vi.waitFor(() => expect(root.textContent).toContain('Друг помахал рукой.'));
+  expect(root.querySelector('.chronology article p')?.textContent).toBe('e2 · 0.201 с · Взмах.');
   const stopped = await run();
   click('Остановить');
   await vi.waitFor(() => expect(calls('stop')[0]?.params).toEqual({ runId: stopped.runId }));

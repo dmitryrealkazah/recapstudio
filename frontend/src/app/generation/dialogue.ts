@@ -25,12 +25,13 @@ export class DialogueView {
     return this.story().events.map(event => {
       const source = event.segmentIds.map(id => segments.get(id)!);
       const frames = (event.frames ?? []).map(f => ({ ...f, timecode: timecode(f.timeMs) }));
-      const times = frames.map(f => f.timeMs);
+      frames.sort((a, b) => a.timeMs - b.timeMs);
+      const start = frames[0]?.timeMs ?? Math.min(...source.map(s => s.startMs));
+      const end = frames.at(-1)?.timeMs ?? Math.max(...source.map(s => s.endMs));
       return {
-        ...event, source, frames,
+        ...event, source, frames, start,
         origin: frames.length ? (source.length ? 'Речь и кадры' : 'Кадры') : 'Речь',
-        start: Math.min(...times, ...source.map(s => s.startMs)),
-        end: Math.max(...times, ...source.map(s => s.endMs)),
+        timing: start === end ? `${start / 1000} с` : `${start / 1000} — ${end / 1000} с`,
       };
     }).sort((a, b) => a.start - b.start);
   });
@@ -39,7 +40,7 @@ export class DialogueView {
   readonly script = computed(() => {
     const events = new Map(this.chronology().map(event => [event.eventId, event]));
     return this.story().lines.map(line => ({
-      text: line.text, events: line.eventIds.map(id => events.get(id)!),
+      text: line.text, events: line.eventIds.map(id => events.get(id)!).sort((a, b) => a.start - b.start),
     }));
   });
 }

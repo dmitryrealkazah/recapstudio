@@ -3,7 +3,7 @@
 <ng-template #evidence let-event>
   <article>
     <strong>{{ event.origin }}</strong>
-    <p>{{ event.eventId }} · {{ event.start / 1000 }} — {{ event.end / 1000 }} с · {{ event.text }}</p>
+    <p>{{ event.eventId }} · {{ event.timing }} · {{ event.text }}</p>
     <div class="references">
       @for (segment of event.source; track segment.segmentId) {
         <div class="phrase">

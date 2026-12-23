@@ -3,6 +3,30 @@ import { expect, it } from 'vitest';
 import { Dialogue, Transcript } from '../../../bridge';
 import { DialogueView } from '../dialogue';
 
+// @verifies REQ-GEN-005
+// @verifies REQ-GEN-016
+it('длинная фраза не сдвигает действие на 19 с перед кадром на 15 с', () => {
+  const fixture = TestBed.createComponent(DialogueView);
+  fixture.componentRef.setInput('transcript', {
+    segments: [{ segmentId: 's', startMs: 12000, endMs: 20000, text: 'Поговорим о поездке.' }],
+  });
+  fixture.componentRef.setInput('story', {
+    mode: 'multimodal',
+    events: [
+      { eventId: 'b', segmentIds: ['s'], text: 'Прячет письмо.', frames: [{ frameId: 'f2', timeMs: 19000 }] },
+      { eventId: 'a', segmentIds: [], text: 'Берёт письмо.', frames: [{ frameId: 'f1', timeMs: 15000 }] },
+    ],
+    lines: [{ eventIds: ['b', 'a'], text: 'Герой забирает и прячет письмо.' }],
+  });
+  fixture.detectChanges();
+  const root: HTMLElement = fixture.nativeElement;
+  for (const section of ['.script', '.chronology']) {
+    expect(Array.from(root.querySelectorAll(`${section} article p`), p => p.textContent.trim()))
+      .toEqual(['a · 15 с · Берёт письмо.', 'b · 19 с · Прячет письмо.']);
+    expect(root.querySelector(`${section} blockquote`)?.textContent).toContain('12 — 20 с · Поговорим о поездке.');
+  }
+});
+
 // @verifies REQ-GEN-004
 // @verifies REQ-GEN-016
 it('показывает в реплике и хронологии немое действие и границы всех источников', () => {
