@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from backend.models.catalog import Bundle
+from backend.models.catalog import InstallBundle
 
 if sys.platform == "win32":
     import msvcrt
@@ -59,25 +59,26 @@ def exclusive(root: Path) -> Iterator[None]:
         yield
 
 
-def _signature(work: Path, bundle: Bundle) -> bytes:
+def _signature(work: Path, bundle: InstallBundle) -> bytes:
     return f"RecapStudio:1:{work.name}:{bundle.model.bundle_id}:{bundle.model.revision}".encode()
 
 
-def known_pair(path: Path, bundle: Bundle) -> bool:
-    names = {bundle.language.filename, bundle.mmproj.filename, ".verified"}
+def known_pair(path: Path, bundle: InstallBundle) -> bool:
+    names = {file.filename for file in bundle.files} | {".verified"}
     return _directory(path) and all(
         item.name in names and _regular(item) for item in path.iterdir()
     )
 
 
-def remove_pair(path: Path, bundle: Bundle) -> None:
+def remove_pair(path: Path, bundle: InstallBundle) -> None:
     if known_pair(path, bundle):
-        for name in (bundle.language.filename, bundle.mmproj.filename, ".verified"):
-            (path / name).unlink(missing_ok=True)
+        for file in bundle.files:
+            (path / file.filename).unlink(missing_ok=True)
+        (path / ".verified").unlink(missing_ok=True)
         path.rmdir()
 
 
-def _recover(work: Path, bundle: Bundle) -> None:
+def _recover(work: Path, bundle: InstallBundle) -> None:
     if not _directory(work):
         return
     names = {item.name for item in work.iterdir()}
@@ -107,7 +108,7 @@ def _recover(work: Path, bundle: Bundle) -> None:
     work.rmdir()
 
 
-def recover(root: Path, candidates: tuple[Bundle, ...]) -> None:
+def recover(root: Path, candidates: tuple[InstallBundle, ...]) -> None:
     for work in root.iterdir():
         match = re.fullmatch(r"\.recap-download-([a-f0-9]{40})-[a-f0-9]{32}", work.name)
         if match:
@@ -117,7 +118,7 @@ def recover(root: Path, candidates: tuple[Bundle, ...]) -> None:
 
 
 @contextmanager
-def attempt(root: Path, bundle: Bundle) -> Iterator[Path]:
+def attempt(root: Path, bundle: InstallBundle) -> Iterator[Path]:
     work = root / f".recap-download-{bundle.model.revision}-{uuid4().hex}"
     work.mkdir()
     (work / ".owner").write_bytes(_signature(work, bundle))

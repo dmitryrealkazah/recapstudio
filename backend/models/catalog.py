@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from backend.contracts import ModelVersion, Weights
+from backend.models.speech_catalog import SpeechBundle
 
 
 @dataclass(frozen=True)
@@ -10,8 +11,21 @@ class Bundle:
     mmproj: Weights
 
     @property
+    def files(self) -> tuple[Weights, Weights]:
+        return self.language, self.mmproj
+
+    def url(self, file: Weights) -> str:
+        return (
+            f"https://huggingface.co/{self.model.bundle_id}"
+            f"/resolve/{self.model.revision}/{file.filename}"
+        )
+
+    @property
     def size_bytes(self) -> int:
         return self.language.size_bytes + self.mmproj.size_bytes
+
+
+type InstallBundle = Bundle | SpeechBundle
 
 
 # Обе пары проверены в S06 с b13604.

@@ -1,4 +1,4 @@
-"""Локальные пары GGUF для испытаний S06."""
+"""Общее хранилище пар GGUF и комплектов распознавания речи."""
 
 import errno
 import hashlib
@@ -20,7 +20,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from backend.contracts import ModelVersion
 from backend.models import _staging
-from backend.models.catalog import CANDIDATES, Bundle
+from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
+from backend.models.speech_catalog import SPEECH_BUNDLES, SpeechBundle
 
 Stage = Literal["download", "verify"]
 Progress = Callable[[Stage, int, int, str], None]
@@ -32,6 +33,12 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class Entry:
     bundle: Bundle
+    status: Status
+
+
+@dataclass(frozen=True)
+class SpeechEntry:
+    bundle: SpeechBundle
     status: Status
 
 
@@ -47,15 +54,16 @@ class Damaged(ModelError):
     pass
 
 
-def _find(model: ModelVersion) -> Bundle:
-    for bundle in CANDIDATES:
+def _find[B: InstallBundle](model: ModelVersion, candidates: tuple[B, ...]) -> B:
+    for bundle in candidates:
         if bundle.model == model:
             return bundle
     raise ModelError("Неизвестный комплект модели или ревизия.")
 
 
 # @requirement REQ-MDL-003
-def _directory(bundle: Bundle) -> Path:
+# @requirement REQ-ASR-005
+def _directory(bundle: InstallBundle) -> Path:
     if os.name == "nt":
         base = os.getenv("LOCALAPPDATA")
         if not base or not Path(base).is_absolute():
@@ -68,11 +76,11 @@ def _directory(bundle: Bundle) -> Path:
     return root / "RecapStudio/models" / bundle.model.revision
 
 
-def _snapshot(directory: Path, bundle: Bundle) -> bytes:
+def _snapshot(directory: Path, bundle: InstallBundle) -> bytes:
     if not stat.S_ISDIR(directory.lstat().st_mode) or directory.is_junction():
         raise Damaged("Некорректный каталог комплекта.")
     records = []
-    for weights in (bundle.language, bundle.mmproj):
+    for weights in bundle.files:
         info = (directory / weights.filename).lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != weights.size_bytes:
             raise Damaged(f"Неверный размер или тип файла {weights.filename}.")
@@ -80,7 +88,7 @@ def _snapshot(directory: Path, bundle: Bundle) -> bytes:
     return repr(records).encode()
 
 
-def _status(bundle: Bundle) -> Status:
+def _status(bundle: InstallBundle) -> Status:
     directory = _directory(bundle)
     try:
         try:
@@ -100,6 +108,11 @@ def _status(bundle: Bundle) -> Status:
 
 def list_models() -> tuple[Entry, ...]:
     return tuple(Entry(bundle, _status(bundle)) for bundle in CANDIDATES)
+
+
+# @requirement REQ-ASR-002
+def list_speech_models() -> tuple[SpeechEntry, ...]:
+    return tuple(SpeechEntry(bundle, _status(bundle)) for bundle in SPEECH_BUNDLES)
 
 
 class _Redirect(HTTPRedirectHandler):
@@ -126,16 +139,16 @@ def _check(cancel: Event) -> None:
         raise Cancelled("Операция отменена.")
 
 
+# @requirement REQ-ASR-003
 def _process(
     directory: Path,
-    bundle: Bundle,
+    bundle: InstallBundle,
     stage: Stage,
     cancel: Event,
     progress: Progress | None,
 ) -> None:
     current = 0
-    model = bundle.model
-    for weights in (bundle.language, bundle.mmproj):
+    for weights in bundle.files:
         name = weights.filename
         path = directory / name
         _check(cancel)
@@ -147,9 +160,8 @@ def _process(
         digest = hashlib.sha256()
         with ExitStack() as stack:
             if stage == "download":
-                url = f"https://huggingface.co/{model.bundle_id}/resolve/{model.revision}/{name}"
                 source = stack.enter_context(
-                    build_opener(_Redirect()).open(url, timeout=30)
+                    build_opener(_Redirect()).open(bundle.url(weights), timeout=30)
                 )
                 target = stack.enter_context(path.open("xb"))
             else:
@@ -180,7 +192,7 @@ def _process(
 
 
 def _verify(
-    directory: Path, bundle: Bundle, cancel: Event, progress: Progress | None
+    directory: Path, bundle: InstallBundle, cancel: Event, progress: Progress | None
 ) -> bytes:
     before = _snapshot(directory, bundle)
     try:
@@ -199,22 +211,38 @@ def _verify(
     return before
 
 
-# @requirement REQ-RUN-001
-def verified_paths(model: ModelVersion) -> tuple[Path, Path]:
-    bundle = _find(model)
+def _verified_directory(bundle: InstallBundle, cancel: Event) -> Path:
+    model = bundle.model
     directory = _directory(bundle)
     if _status(bundle) == "available":
         raise ModelError(
             f"Скачайте {model.bundle_id} ({model.revision}) в разделе «Модели»."
         )
     try:
-        _verify(directory, bundle, Event(), None)
+        _verify(directory, bundle, cancel, None)
     except OSError:
         raise Damaged("Не удалось прочитать комплект модели.") from None
+    return directory
+
+
+# @requirement REQ-RUN-001
+def verified_paths(model: ModelVersion) -> tuple[Path, Path]:
+    bundle = _find(model, CANDIDATES)
+    directory = _verified_directory(bundle, Event())
     return directory / bundle.language.filename, directory / bundle.mmproj.filename
 
 
-def _publish(staging: Path, directory: Path, bundle: Bundle) -> Path | None:
+# @requirement REQ-ASR-004
+def verified_speech_paths(
+    model: ModelVersion, cancel: Event | None = None
+) -> tuple[Path, ...]:
+    """Проверить SHA-256 без сети и вернуть пути в порядке SpeechBundle.files."""
+    bundle = _find(model, SPEECH_BUNDLES)
+    directory = _verified_directory(bundle, cancel or Event())
+    return tuple(directory / file.filename for file in bundle.files)
+
+
+def _publish(staging: Path, directory: Path, bundle: InstallBundle) -> Path | None:
     backup = staging.parent / "damaged"
     if not os.path.lexists(directory):
         staging.rename(directory)
@@ -232,17 +260,24 @@ def _publish(staging: Path, directory: Path, bundle: Bundle) -> Path | None:
 
 
 # @requirement REQ-MDL-001
+# @requirement REQ-ASR-002
 def download(
     model: ModelVersion, cancel: Event, progress: Progress | None = None
-) -> Entry:
-    bundle = _find(model)
+) -> Entry | SpeechEntry:
+    candidates: tuple[InstallBundle, ...] = (*CANDIDATES, *SPEECH_BUNDLES)
+    bundle = _find(model, candidates)
+    result = (
+        Entry(bundle, "downloaded")
+        if isinstance(bundle, Bundle)
+        else SpeechEntry(bundle, "downloaded")
+    )
     directory = _directory(bundle)
     _check(cancel)
     installed = False
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(_staging.exclusive(directory.parent))
-            _staging.recover(directory.parent, CANDIDATES)
+            _staging.recover(directory.parent, candidates)
             _check(cancel)
             _install(directory, bundle, cancel, progress, cleanup)
             # С этого момента остаётся только очистка, в том числе при позднем stop.
@@ -256,19 +291,20 @@ def download(
             logger.warning(
                 "Модель установлена, но не удалось завершить очистку временных данных."
             )
-            return Entry(bundle, "downloaded")
+            return result
         _check(cancel)
         if isinstance(error, OSError) and error.errno == errno.ENOSPC:
             raise ModelError("Недостаточно места для комплекта модели.") from None
         raise ModelError(
             "Не удалось загрузить модель. Проверьте сеть и доступ к диску."
         ) from None
-    return Entry(bundle, "downloaded")
+    return result
 
 
+# @requirement REQ-ASR-004
 def _install(
     directory: Path,
-    bundle: Bundle,
+    bundle: InstallBundle,
     cancel: Event,
     progress: Progress | None,
     cleanup: ExitStack,
