@@ -1,0 +1,9 @@
+section { padding: 1.25rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: 1rem; }
+select {
+  display: block; width: 100%; margin-top: .5rem; padding: .6rem; font: inherit;
+  background: #11161c; color: #e2e8ee; border-radius: .45rem; border: 1px solid #414b59;
+}
+.row { flex-wrap: wrap; margin-top: 1rem; }
+summary { cursor: pointer; color: #65e5c4; }
+.segment { display: grid; grid-template-columns: min(36%, 13rem) 1fr; gap: .75rem; padding: .75rem 0; border-bottom: 1px solid #333c49; }

@@ -160,7 +160,8 @@ export class Models {
   // @requirement REQ-ASR-003
   private receive(event: RunEvent) {
     const active = this.attempt();
-    if (!active || active.runId !== event.runId || event.event === 'completed') return;
+    if (!active || active.runId !== event.runId ||
+      event.event === 'completed' || event.event === 'transcribed') return;
     if (event.event === 'progress') {
       this.attempt.set({ ...active, progress: event });
       return;

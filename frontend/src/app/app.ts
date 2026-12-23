@@ -4,6 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Tag } from 'primeng/tag';
 import { BRIDGE, connectNative, Problem, Project, Recent, Sources } from '../bridge';
 import { Materials } from './materials/materials';
+import { Recognition, SpeechChoice } from './generation/recognition';
 import { Draft, positive } from './materials/draft';
 import { Phrases } from './phrases/phrases';
 import { Models } from './models/models';
@@ -17,7 +18,7 @@ type Picker = keyof Sources | 'directory';
 
 @Component({
   selector: 'app-root',
-  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds],
+  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds, Recognition],
   providers: [Draft, AnalysisDraft, BuildRun, Transfer],
   templateUrl: './shell/app.html',
   styleUrls: ['./shell/controls.css', './shell/app.css'],
@@ -35,7 +36,11 @@ export class App {
   readonly analysis = inject(AnalysisDraft);
   readonly build = inject(BuildRun);
   readonly transfer = inject(Transfer);
-  readonly occupied = computed(() => this.pending() || this.build.active() || this.transfer.pending());
+  private readonly recognition = viewChild(Recognition);
+  readonly choice = signal<SpeechChoice>({});
+  readonly recognizing = computed(() => !!this.recognition()?.active());
+  readonly projectBusy = computed(() => this.pending() || this.build.active() || this.transfer.pending());
+  readonly occupied = computed(() => this.projectBusy() || this.recognizing());
   readonly downloading = computed(() => !!this.models()?.attempt());
   readonly building = computed(() => !!this.vertical()?.busy());
   // @requirement REQ-UI-007
@@ -84,7 +89,7 @@ export class App {
   }
 
   // @requirement REQ-UI-002
-  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки'] as const;
+  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание'] as const;
   readonly tab = signal<typeof this.tabs[number]>('Материалы');
 
   constructor() {
@@ -98,6 +103,7 @@ export class App {
   }
 
   navigate(screen: Screen) {
+    if (this.recognizing()) return;
     if (screen === 'models') {
       this.visitedModels.set(true);
       this.models()?.refresh();
@@ -176,6 +182,9 @@ export class App {
 
   // @requirement REQ-PRJ-002
   restore(project: Project) {
+    const previous = this.project();
+    if (previous?.path !== project.path || previous.film !== project.film ||
+      previous.inputRevision !== project.inputRevision) this.choice.set({});
     this.project.set(project);
     this.analysis.restore(project.analysis);
     this.build.reset();
@@ -191,10 +200,12 @@ export class App {
     if (!current || this.draft.invalid() || this.analysis.error() || !this.searchRadius()) return;
     this.run(async () => {
       const { inputRevision } = current;
+      // Сохранение других параметров не подтверждает невидимое автопредложение A1.
+      const confirmSuggestion = this.tab() === 'Материалы' && !this.draft.loading();
       if (this.dirty() && !this.draft.audioError()) await this.draft.probe();
       const result = this.dirty()
         ? await this.bridge.call('materials', {
-            inputRevision, ...this.draft.sources(), ...this.draft.settings(),
+            inputRevision, ...this.draft.sources(), ...this.draft.settings(confirmSuggestion),
             ...(this.analysis.value() && { analysis: this.analysis.value() }),
             radiusSeconds: this.searchRadius(), adaptiveSearch: this.adaptive(),
           })

@@ -88,7 +88,8 @@ export class BuildRun {
 
   // @requirement REQ-RUN-002
   private receive(event: RunEvent) {
-    if (!this.runId() || event.runId !== this.runId() || event.event === 'downloaded') return;
+    if (!this.runId() || event.runId !== this.runId() ||
+      event.event === 'downloaded' || event.event === 'transcribed') return;
     if (event.event === 'failed') return this.fail(event.error);
     if (event.event === 'progress') {
       const count = event.stage === 'selection' && event.current != null && event.total != null

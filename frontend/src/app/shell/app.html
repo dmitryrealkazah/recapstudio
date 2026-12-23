@@ -76,7 +76,7 @@
       @if (p.warning) { <p role="alert">{{ p.warning }}</p> }
       <nav class="row tabs" aria-label="Проект">
         @for (label of tabs; track label) {
-          <button [attr.aria-pressed]="tab() === label" (click)="tab.set(label)">{{ label }}</button>
+          <button [disabled]="recognizing()" [attr.aria-pressed]="tab() === label" (click)="tab.set(label)">{{ label }}</button>
         }
       </nav>
       @if (dirty()) {
@@ -88,6 +88,18 @@
         </div>
       }
       @switch (tab()) {
+        @case ('Распознавание') {
+          <!-- @requirement REQ-GEN-015 -->
+          @if (dirty()) {
+            <p>Перед распознаванием сохраните или отмените правки.</p>
+          } @else if (!p.film || p.unavailable.includes(p.film)) {
+            <p>Укажите доступный MKV в материалах и сохраните проект.</p>
+          } @else if (projectBusy() || downloading() || building()) {
+            <p>Распознавание доступно после завершения операции.</p>
+          } @else if (ready() && !connectionError()) {
+            <app-recognition [project]="p" [(choice)]="choice" (models)="navigate('models')" />
+          }
+        }
         @case ('Материалы') {
           <app-materials [project]="p" [locked]="locked()" [dirty]="dirty()"
             [picker]="picker" (pick)="pick($event)" (refresh)="save()" (clear)="clearCache()" />

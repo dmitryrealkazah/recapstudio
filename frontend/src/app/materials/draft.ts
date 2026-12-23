@@ -26,7 +26,7 @@ export class Draft {
   private readonly forcedProbe = signal(false);
   readonly loading = signal(false);
   private request = 0;
-  private pending?: Promise<void>;
+  private pending?: Promise<AudioTrack[] | undefined>;
 
   // @requirement REQ-SUB-001
   readonly readingSpeed = computed(() => positive(this.speed()));
@@ -113,6 +113,18 @@ export class Draft {
     return this.pending;
   }
 
+  // @requirement REQ-PRJ-005
+  // Python хранит одну последнюю пробу. Даже после ухода с вкладки сохранение
+  // должно дождаться этой проверки и учесть замену фильма по тому же пути.
+  async recognitionTracks({ film, inputRevision }: Project) {
+    this.invalidate();
+    this.loading.set(true);
+    this.pending = this.loadTracks(++this.request, film, inputRevision);
+    const tracks = await this.pending;
+    if (!tracks) throw new Error(this.audioError() || 'Список дорожек устарел. Повторите проверку.');
+    return tracks;
+  }
+
   private async loadTracks(request: number, film: string, inputRevision: string) {
     try {
       const result = await this.bridge.call('audioTracks', { film, inputRevision });
@@ -127,7 +139,8 @@ export class Draft {
         this.resetChoice();
         if (film === this.saved()?.film) this.changedFilm.set(film);
       }
-      this.tracks.set(result.tracks);
+      if (this.subtitles()) this.tracks.set(result.tracks);
+      return result.tracks;
     } catch (problem) {
       if (request === this.request) this.audioError.set((problem as Problem).message);
     } finally {
@@ -146,12 +159,13 @@ export class Draft {
   });
 
   // @requirement REQ-PRJ-005
-  settings(): MaterialSettings {
+  settings(confirmSuggestion = true): MaterialSettings {
     const p = this.saved()!;
     // После замены MKV stream и silent заполняются только действиями автора.
     // Автопредложение selected не подтверждает выбор в режиме диктора.
     const changedInNarration = !this.subtitles() && this.audioChanged();
-    const audioStream = changedInNarration ? this.stream() : this.selected();
+    const audioStream = this.audioChanged() && (!this.subtitles() || !confirmSuggestion)
+      ? this.stream() : this.selected();
     const allowSilent = this.silent() && !this.tracks()?.length;
     const reconfirmed = changedInNarration && this.tracks() !== null &&
       (audioStream !== null || allowSilent);

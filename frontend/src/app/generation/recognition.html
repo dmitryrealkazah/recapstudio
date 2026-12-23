@@ -1,0 +1,65 @@
+<section>
+  <h2>Распознавание речи</h2>
+  <p>{{ project().film }}</p>
+  <div class="fields">
+    <label>Звуковая дорожка
+      <select #track [disabled]="active() || tracks().length < 2" (change)="select({ streamIndex: +track.value })">
+        @for (t of tracks(); track t.index) {
+          <option [value]="t.index" [selected]="choice().streamIndex === t.index">
+            №{{ t.index }} · {{ t.language || 'Язык не указан' }} {{ t.title }} {{ t.isDefault ? '· Основная' : '' }}
+          </option>
+        }
+      </select>
+    </label>
+    <label>Модель распознавания
+      <select #speech [disabled]="active() || !installed().length" (change)="select({ modelKey: speech.value })">
+        <option value="" disabled [selected]="!selected()">Выберите установленную модель</option>
+        @for (m of catalog(); track key(m)) {
+          <option [value]="key(m)" [disabled]="m.state !== 'downloaded'" [selected]="selected() === m">
+            {{ m.title }} · {{ m.revision }}
+            {{ m.state === 'damaged' ? '· Повреждена' : m.state === 'available' ? '· Не установлена' : '' }}
+          </option>
+        }
+      </select>
+    </label>
+  </div>
+  @if (loading()) {
+    <p role="status">Проверка дорожек и моделей…</p>
+  } @else if (!error()) {
+    @if (!tracks().length) { <p>В фильме нет звуковых дорожек.</p> }
+    @if (!installed().length) {
+      <p>Нет исправной установленной модели распознавания. Скачайте комплект в разделе «Модели».</p>
+    } @else if (choice().modelKey && !selected()) {
+      <p>Выбранная модель недоступна. Выберите другую или восстановите комплект.</p>
+    }
+  }
+  <div class="row">
+    @if (active()) {
+      <progress aria-label="Распознавание"></progress>
+      <button [disabled]="!runId() || stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+    } @else {
+      <button class="primary" [disabled]="loading() || !params()" (click)="start()">Распознать речь</button>
+      <button (click)="models.emit()">Перейти к моделям</button>
+      <button [disabled]="loading()" (click)="refresh()">Обновить список</button>
+    }
+    <span role="status">{{ status() }}</span>
+  </div>
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+</section>
+<!-- @requirement REQ-GEN-007 -->
+@if (result(); as transcript) {
+  <section>
+    <details open>
+      <summary>Расшифровка · {{ transcript.title }} · версия {{ transcript.revision }} · дорожка №{{ transcript.streamIndex }}</summary>
+      <!-- @requirement REQ-GEN-003 -->
+      @for (segment of transcript.segments; track segment.segmentId) {
+        <div class="segment">
+          <small>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с</small>
+          <span>{{ segment.text }}</span>
+        </div>
+      } @empty {
+        <p>Речь не обнаружена.</p>
+      }
+    </details>
+  </section>
+}

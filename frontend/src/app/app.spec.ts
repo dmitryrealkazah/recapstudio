@@ -118,7 +118,7 @@ it('при пустой истории предлагает создать пр�
 });
 
 // @verifies REQ-UI-002
-it('показывает четыре вкладки в произвольном порядке без повторного открытия проекта', async () => {
+it('показывает пять вкладок в произвольном порядке без повторного открытия проекта', async () => {
   const { root, click, methods, fixture } = await firstLaunch();
   click('Открыть с диска');
   const directory = root.querySelector<HTMLInputElement>('#directory')!;
@@ -127,7 +127,10 @@ it('показывает четыре вкладки в произвольном
   fixture.detectChanges();
   click('Открыть');
   await vi.waitFor(() => expect(root.querySelector('app-materials')).not.toBeNull());
+  expect(Array.from(root.querySelectorAll('.tabs button'), b => b.textContent.trim()))
+    .toEqual(['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание']);
   for (const [tab, content] of [
+    ['Распознавание', 'Укажите доступный MKV'],
     ['Сборки', 'История сборок'], ['Параметры', 'Радиус поиска'],
     ['Реплики', 'Реплики пересказа'], ['Материалы', 'Исходные материалы'],
   ]) {
