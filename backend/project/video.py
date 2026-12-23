@@ -112,12 +112,19 @@ def audio_tracks(path: Path, *, stop: Event | None = None) -> tuple[AudioTrack, 
 
 # @requirement REQ-RUN-005
 def _run(command: list[str], stop: Event | None) -> subprocess.CompletedProcess[bytes]:
+    # На Windows наследование канала команд может блокировать запуск
+    # дочернего процесса, пока backend читает stdin.
     if stop is None:
-        return subprocess.run(command, capture_output=True, check=False)
+        return subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, check=False
+        )
     if stop.is_set():
         raise InterruptedError("Проверка видео отменена")
     with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     ) as proc:
         try:
             while not stop.is_set():
