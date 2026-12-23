@@ -9,6 +9,7 @@ dependencies = [
 [project.optional-dependencies]
 speech = [
     "faster-whisper==1.2.1",
+    "av==18.0.0",
     "ctranslate2==4.9.4",
     "torch==2.10.0+cu128",
     "torchaudio==2.10.0+cu128",

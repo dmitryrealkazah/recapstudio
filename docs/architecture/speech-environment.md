@@ -10,6 +10,14 @@ uv sync --locked --extra speech
 
 ## CUDA и T31
 
+`faster-whisper==1.2.1` передаёт `metadata_errors="ignore"` в `av.open`. PyAV 19.1.0 отвергает этот аргумент при первом декодировании, хотя импорт проходит. Поэтому в `speech` закреплён `av==18.0.0`. После синхронизации проверить `decode_audio` на синтетическом моно WAV без весов и вычислений на GPU:
+
+```sh
+uv run --no-sync python -c "import io, wave, av; from faster_whisper.audio import decode_audio; b = io.BytesIO(); w = wave.open(b, 'wb'); w.setparams((1, 2, 16000, 0, 'NONE', '')); w.writeframes(bytes([0, 64]) * 1600); w.close(); b.seek(0); x = decode_audio(b); assert x.shape == (1600,) and (x == 0.5).all(); print(av.__version__, x.shape, x.dtype)"
+```
+
+Ожидаемый вывод: `18.0.0 (1600,) float32`.
+
 `torch` и `torchaudio` версии `2.10.0+cu128` берутся только из индекса PyTorch для CUDA 12.8. Нужен драйвер NVIDIA; системные CUDA Toolkit и cuDNN не закладываем. Для `faster-whisper==1.2.1` с `ctranslate2==4.9.4` использовать cuBLAS 12 и cuDNN 9 из окружения Python.
 
 - На Windows в процессе распознавания зарегистрировать `importlib.metadata.distribution("torch").locate_file("torch/lib")` через `os.add_dll_directory` и сохранить возвращённый объект до завершения обработки всех сегментов. Добавить этот каталог в начало `PATH` только процесса распознавания для динамической загрузки DLL. Затем импортировать `ctranslate2` и `faster_whisper`.
