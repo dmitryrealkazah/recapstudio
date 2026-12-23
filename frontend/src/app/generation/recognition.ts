@@ -24,6 +24,7 @@ export class Recognition {
   readonly project = input.required<Project>();
   readonly choice = model<SpeechChoice>({});
   readonly models = output();
+  readonly transcribed = output();
   readonly tracks = signal<AudioTrack[]>([]);
   readonly catalog = signal<SpeechModelEntry[]>([]);
   readonly installed = computed(() => this.catalog().filter(m => m.state === 'downloaded'));
@@ -46,7 +47,11 @@ export class Recognition {
   }
 
   ngOnChanges(changes: SimpleChanges) {
-    if (changes['project']) this.refresh();
+    if (!changes['project']) return;
+    const previous: Project | undefined = changes['project'].previousValue;
+    const current = this.project();
+    if (!previous || previous.path !== current.path || previous.film !== current.film ||
+      previous.inputRevision !== current.inputRevision) this.refresh();
   }
 
   ngOnDestroy() {
@@ -182,6 +187,7 @@ export class Recognition {
         this.runId.set('');
         this.error.set('');
         this.read(event.transcriptId);
+        this.transcribed.emit();
     }
   }
 }

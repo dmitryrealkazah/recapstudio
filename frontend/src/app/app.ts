@@ -72,7 +72,7 @@ export class App {
     if (!p) return '';
     if (this.dirty()) return 'Есть изменения';
     if (this.analysis.error()) return this.analysis.error();
-    if (!p.film || !p.csv || (p.mode === 'narration' && !p.voiceDir)) return 'Укажите пути в материалах';
+    if (!p.film || !p.csv || (p.mode === 'narration' && !p.voiceDir)) return 'Для сборки укажите пути в материалах';
     if (p.mode === 'subtitles') {
       if (this.draft.loading()) return 'Проверка дорожек…';
       if (this.draft.audioChanged()) return 'Подтвердите звук в материалах';
@@ -212,6 +212,21 @@ export class App {
         : await this.bridge.call('refresh', { inputRevision });
       this.restore({ ...result, warning: current.warning });
     });
+  }
+
+  private cacheRequest = 0;
+
+  // @requirement REQ-CACHE-008
+  async refreshCache() {
+    const current = this.project();
+    if (!current) return;
+    const request = ++this.cacheRequest;
+    const cache = await this.bridge.call('cache', { inputRevision: current.inputRevision })
+      .catch((problem: Problem) => ({ bytes: null, errors: [problem.message] }));
+    // После очистки, сохранения или смены проекта снимок уже другой.
+    if (request === this.cacheRequest && this.project() === current) {
+      this.project.set({ ...current, cache });
+    }
   }
 
   // @requirement REQ-CACHE-009

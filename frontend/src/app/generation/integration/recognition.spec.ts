@@ -44,6 +44,8 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
         index, title: 'Дорожка', language: 'rus', isDefault: index === 0,
       })) });
       case 'transcribe': return reply(command, { runId: `r${calls('transcribe').length}` });
+      case 'clearCache': return reply(command, { bytes: 0, errors: [] });
+      case 'cache':
       case 'transcript':
       case 'stop': return;
       default: throw new Error(command.method);
@@ -97,6 +99,7 @@ it.each(['narration', 'subtitles'] as const)('запускает только п
   await vi.waitFor(() => expect(root.textContent).toContain('2 из 3'));
   emit({ type: 'event', stage: 'transcribe', runId: 'r1', event: 'transcribed', transcriptId: 'result' });
   await vi.waitFor(() => expect(calls('transcript')[1]?.params).toEqual({ ...params, transcriptId: 'result' }));
+  reply(calls('cache')[0], { bytes: 1024, errors: [] });
   reply(calls('transcript')[1], { transcript });
   // @verifies REQ-GEN-003
   // @verifies REQ-GEN-007
@@ -119,6 +122,52 @@ it.each(['narration', 'subtitles'] as const)('запускает только п
   reply(calls('transcript')[3], { transcript: { ...transcript, bundleId: 'whisper', revision: 'v1', segments: [] } });
   await vi.waitFor(() => expect(root.textContent).toContain('Речь не обнаружена'));
   expect(calls('transcribe')).toHaveLength(1);
+});
+
+// @verifies REQ-CACHE-008
+// @verifies REQ-CACHE-009
+it('обновляет размер без сброса расшифровки и не возвращает её после очистки', async () => {
+  const revision = '1234567890abcdef';
+  const { root, app, calls, fields, choose, click, button, emit, reply } = await setup([{ ...second, revision }]);
+  expect(root.textContent).toContain('Для сборки укажите пути в материалах');
+  expect(fields()[1].selectedOptions[0].textContent.trim()).toBe('GigaAM · 12345678');
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[0], { transcript: null });
+  reply(calls('transcript')[1], { transcript: null });
+  const run = async (n: number) => {
+    click('Распознать речь');
+    await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+    expect(calls('transcribe')[n - 1].params).toEqual({ ...params, revision });
+    emit({ type: 'event', stage: 'transcribe', runId: `r${n}`, event: 'transcribed', transcriptId: 'result' });
+    await vi.waitFor(() => expect(calls('cache')[n - 1]?.params).toEqual({ inputRevision: 'input' }));
+    reply(calls('transcript')[n + 1], { transcript: { ...transcript, revision } });
+    await vi.waitFor(() => expect(root.querySelector('summary')?.textContent).toContain(revision));
+  };
+  await run(1);
+  reply(calls('cache')[0], { bytes: 2048, errors: [] });
+  await vi.waitFor(() => expect(app.project()?.cache.bytes).toBe(2048));
+  expect(root.textContent).toContain('Привет!');
+  expect(fields()[0].value).toBe('7');
+  expect(calls('audioTracks')).toHaveLength(1);
+  expect(calls('transcript')).toHaveLength(3);
+  await run(2);
+  click('Материалы');
+  expect(root.textContent).toContain('2 КиБ');
+  expect(root.textContent).toContain('удалит анализ и расшифровки');
+  click('Очистить кэш');
+  await vi.waitFor(() => expect(root.textContent).toContain('0 Б'));
+  expect(calls('clearCache')[0].params).toEqual({ inputRevision: 'input' });
+  reply(calls('cache')[1], { bytes: 4096, errors: [] });
+  click('Распознавание');
+  await vi.waitFor(() => expect(calls('transcript')[4]?.params).toEqual({ ...params, revision }));
+  reply(calls('transcript')[4], { transcript: null });
+  await vi.waitFor(() => expect(root.textContent).not.toContain('Чтение расшифровки'));
+  expect(root.textContent).not.toContain('Привет!');
+  expect(root.querySelector('app-recognition details')).toBeNull();
+  click('Материалы');
+  expect(button('Очистить кэш').disabled).toBe(true);
+  expect(app.project()?.cache.bytes).toBe(0);
 });
 
 // @verifies REQ-PRJ-005

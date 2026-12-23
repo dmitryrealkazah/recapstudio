@@ -97,7 +97,8 @@
           } @else if (projectBusy() || downloading() || building()) {
             <p>Распознавание доступно после завершения операции.</p>
           } @else if (ready() && !connectionError()) {
-            <app-recognition [project]="p" [(choice)]="choice" (models)="navigate('models')" />
+            <app-recognition [project]="p" [(choice)]="choice" (models)="navigate('models')"
+              (transcribed)="refreshCache()" />
           }
         }
         @case ('Материалы') {

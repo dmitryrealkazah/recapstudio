@@ -16,7 +16,7 @@
         <option value="" disabled [selected]="!selected()">Выберите установленную модель</option>
         @for (m of catalog(); track key(m)) {
           <option [value]="key(m)" [disabled]="m.state !== 'downloaded'" [selected]="selected() === m">
-            {{ m.title }} · {{ m.revision }}
+            {{ m.title }} · {{ m.revision.slice(0, 8) }}
             {{ m.state === 'damaged' ? '· Повреждена' : m.state === 'available' ? '· Не установлена' : '' }}
           </option>
         }
