@@ -2,10 +2,12 @@ import hashlib
 import multiprocessing
 import os
 from dataclasses import replace
+from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -227,3 +229,138 @@ def test_qwen_install_recovers_interrupted_speech_publish(network: Mock) -> None
     assert not staging.parent.exists()
     assert models.verified_speech_paths(bundle.model)[0].parent == directory
     assert network.call_count == len(bundle.files) + 2
+
+
+# @verifies REQ-ASR-002
+# @verifies REQ-ASR-003
+@pytest.mark.parametrize("failure", ["open", "read", "reset"])
+def test_retry_only_gigaam_vad(network: Mock, failure: str) -> None:
+    bundle = models.list_speech_models()[1].bundle
+    vad = next(file for file in bundle.files if file.filename == "vad.safetensors")
+    index = bundle.files.index(vad)
+    start = sum(file.size_bytes for file in bundle.files[:index])
+    updates: list[int] = []
+    cancel = Event()
+
+    class Broken(BytesIO):
+        def read1(self, size: int | None = -1, /) -> bytes:
+            if not self.tell():
+                return self.read(3)
+            if failure == "reset":
+                raise ConnectionResetError("private")
+            raise TimeoutError("private")
+
+    streams: list[BytesIO | Exception] = [
+        BytesIO(file.filename.encode()) for file in bundle.files
+    ]
+    streams.insert(
+        index, TimeoutError("private") if failure == "open" else Broken(b"bad")
+    )
+    network.side_effect = streams
+
+    def progress(stage: str, current: int, total: int, name: str) -> None:
+        assert total == bundle.size_bytes
+        if stage == "download" and name == vad.filename:
+            updates.append(current)
+
+    with (
+        patch.object(cancel, "wait", return_value=False) as wait,
+        patch.object(models, "time", Mock(monotonic=Mock(side_effect=range(100)))),
+    ):
+        entry = models.download(bundle.model, cancel, progress)
+    wait.assert_called_once_with(0.5)
+    assert entry.status == "downloaded"
+    expected = [start] if failure == "open" else [start, start + 3]
+    assert updates == [*expected, start, start + vad.size_bytes]
+    urls = [bundle.url(file) for file in bundle.files]
+    urls.insert(index, bundle.url(vad))
+    assert [request.args[0] for request in network.call_args_list] == urls
+    paths = models.verified_speech_paths(bundle.model)
+    assert paths[index].read_bytes() == vad.filename.encode()
+
+
+# @verifies REQ-ASR-003
+# @verifies REQ-ASR-004
+@pytest.mark.parametrize(
+    ("failure", "reason", "attempts"),
+    [(503, "HTTP 503", 3), (403, "HTTP 403", 1), (0, "Истекло время", 3)],
+)
+def test_network_failure_is_bounded_and_safe(
+    network: Mock, tmp_path: Path, failure: int, reason: str, attempts: int
+) -> None:
+    secret = "https://private.example/weights?token=secret"
+    cancel = Event()
+    network.side_effect = [
+        HTTPError(secret, failure, secret, HTTPMessage(), BytesIO())
+        if failure
+        else URLError(TimeoutError(secret))
+        for _ in range(attempts)
+    ]
+    with (
+        patch.object(cancel, "wait", return_value=False) as wait,
+        pytest.raises(models.ModelError) as error,
+    ):
+        models.download(GIGAAM.model, cancel)
+    message = str(error.value)
+    assert reason in message and GIGAAM.files[0].filename in message
+    assert "private" not in message and "secret" not in message
+    assert str(tmp_path) not in message
+    assert network.call_count == attempts and wait.call_count == attempts - 1
+    assert not list((tmp_path / "RecapStudio/models").iterdir())
+
+
+# @verifies REQ-ASR-003
+def test_cancel_during_retry_pause(network: Mock, tmp_path: Path) -> None:
+    cancel = Event()
+    network.side_effect = TimeoutError()
+
+    def stop(timeout: float) -> bool:
+        assert 0 < timeout <= 1
+        with pytest.raises(models.ModelError, match="другом процессе"):
+            models.download(QWEN_4B.model, Event())
+        cancel.set()
+        return True
+
+    with patch.object(cancel, "wait", stop), pytest.raises(models.Cancelled):
+        models.download(GIGAAM.model, cancel)
+    network.assert_called_once()
+    assert not list((tmp_path / "RecapStudio/models").iterdir())
+
+
+@pytest.mark.parametrize("failure", ["write", "publish", "verify"])
+def test_local_timeout_never_retries(network: Mock, failure: str) -> None:
+    model = GIGAAM.model
+    if failure == "verify":
+        models.download(model, Event())
+        network.reset_mock()
+    error = TimeoutError("private-path")
+    original = Path.open
+
+    class FullDisk(BytesIO):
+        def write(self, data: object, /) -> int:
+            raise error
+
+    def fail_file(path: Path, mode: str = "r") -> object:
+        if path.name == GIGAAM.files[0].filename:
+            if mode == "xb" and failure == "write":
+                return FullDisk()
+            if mode == "rb" and failure == "verify":
+                raise error
+        return original(path, mode)
+
+    fault = (
+        patch.object(models, "_publish", side_effect=error)
+        if failure == "publish"
+        else patch.object(Path, "open", fail_file)
+    )
+    with fault, pytest.raises(models.ModelError) as exc:
+        models.download(model, Event())
+    message = str(exc.value)
+    assert "private-path" not in message and "сети" not in message
+    if failure == "publish":
+        assert "опубликовать" in message
+        assert network.call_count == len(GIGAAM.files)
+    else:
+        assert GIGAAM.files[0].filename in message
+        assert ("записать" if failure == "write" else "прочитать") in message
+        assert network.call_count == (1 if failure == "write" else 0)

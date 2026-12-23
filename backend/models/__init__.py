@@ -7,18 +7,19 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
-from http.client import HTTPException, HTTPMessage
+from http.client import HTTPException, HTTPMessage, HTTPResponse, IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import IO, Literal
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from backend.contracts import ModelVersion
+from backend.contracts import ModelVersion, Weights
 from backend.models import _staging
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
 from backend.models.speech_catalog import SPEECH_BUNDLES, SpeechBundle
@@ -27,6 +28,7 @@ Stage = Literal["download", "verify"]
 Progress = Callable[[Stage, int, int, str], None]
 Status = Literal["available", "downloaded", "damaged"]
 _BLOCK = 1024 * 1024
+_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
@@ -116,6 +118,10 @@ def list_speech_models() -> tuple[SpeechEntry, ...]:
 
 
 class _Redirect(HTTPRedirectHandler):
+    def __init__(self, filename: str = "модели") -> None:
+        super().__init__()
+        self.filename = filename
+
     def redirect_request(
         self,
         req: Request,
@@ -130,13 +136,56 @@ class _Redirect(HTTPRedirectHandler):
         if url.scheme != "https" or not (
             host == "huggingface.co" or host.endswith((".huggingface.co", ".hf.co"))
         ):
-            raise ModelError("Недопустимое перенаправление при загрузке модели.")
+            raise ModelError(
+                f"Недопустимое перенаправление при загрузке {self.filename}."
+            )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _check(cancel: Event) -> None:
     if cancel.is_set():
         raise Cancelled("Операция отменена.")
+
+
+class _TemporaryNetworkError(ModelError):
+    pass
+
+
+def _network_blocks(url: str, name: str, cancel: Event) -> Generator[bytes]:
+    # Только сетевые операции: ошибки записи на диск не должны вызывать повтор.
+    try:
+        with build_opener(_Redirect(name)).open(url, timeout=30) as source:
+            _check(cancel)
+            while block := source.read1(_BLOCK):
+                yield block
+            # HTTPResponse.read1 при обрыве до Content-Length может вернуть EOF.
+            if isinstance(source, HTTPResponse) and source.length:
+                raise ConnectionResetError
+    except HTTPError as error:
+        error.close()
+        _check(cancel)
+        message = f"Не удалось скачать {name}: HTTP {error.code}."
+        if 500 <= error.code < 600:
+            raise _TemporaryNetworkError(message) from None
+        raise ModelError(message) from None
+    except (OSError, HTTPException, ValueError) as error:
+        _check(cancel)
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, TimeoutError) or reason in ("timeout", "timed out"):
+            raise _TemporaryNetworkError(
+                f"Истекло время ожидания при скачивании {name}."
+            ) from None
+        if isinstance(reason, (ConnectionError, IncompleteRead)):
+            raise _TemporaryNetworkError(
+                f"Соединение прервано при скачивании {name}."
+            ) from None
+        raise ModelError(f"Ошибка сети при скачивании {name}.") from None
+
+
+def _disk_error(error: OSError, message: str) -> ModelError:
+    if error.errno == errno.ENOSPC:
+        return ModelError("Недостаточно места для комплекта модели.")
+    return ModelError(message)
 
 
 # @requirement REQ-ASR-003
@@ -152,43 +201,72 @@ def _process(
         name = weights.filename
         path = directory / name
         _check(cancel)
-        if progress:
-            progress(stage, current, bundle.size_bytes, name)
-        _check(cancel)
-        next_update = time.monotonic() + 0.1
-        end = current + weights.size_bytes
-        digest = hashlib.sha256()
-        with ExitStack() as stack:
-            if stage == "download":
-                source = stack.enter_context(
-                    build_opener(_Redirect()).open(bundle.url(weights), timeout=30)
-                )
-                target = stack.enter_context(path.open("xb"))
-            else:
-                source = stack.enter_context(path.open("rb"))
-                target = None
-            while True:
-                _check(cancel)
-                block = source.read1(_BLOCK)
-                if not block:
+        try:
+            for attempt in range(1, _ATTEMPTS + 1):
+                try:
+                    _process_file(
+                        path, bundle, weights, stage, current, cancel, progress
+                    )
                     break
-                current += len(block)
-                if current > end:
-                    raise Damaged(f"Превышен размер файла {name}.")
-                if target is not None:
-                    target.write(block)
-                else:
-                    digest.update(block)
-                if progress and current < end and time.monotonic() >= next_update:
-                    progress(stage, current, bundle.size_bytes, name)
-                    next_update = time.monotonic() + 0.1
-        if current != end:
-            raise Damaged(f"Файл {name} получен не полностью.")
-        if stage == "verify" and digest.hexdigest() != weights.sha256:
-            raise Damaged(f"Не совпадает SHA-256 файла {name}.")
+                except _TemporaryNetworkError:
+                    _check(cancel)
+                    if stage != "download" or attempt == _ATTEMPTS:
+                        raise
+                    path.unlink()
+                    cancel.wait(0.5)
+                    _check(cancel)
+        except OSError as error:
+            action = "записать" if stage == "download" else "прочитать"
+            raise _disk_error(error, f"Не удалось {action} файл {name}.") from None
+        current += weights.size_bytes
         if progress:
             progress(stage, current, bundle.size_bytes, name)
         _check(cancel)
+
+
+def _process_file(
+    path: Path,
+    bundle: InstallBundle,
+    weights: Weights,
+    stage: Stage,
+    current: int,
+    cancel: Event,
+    progress: Progress | None,
+) -> None:
+    name = weights.filename
+    if progress:
+        progress(stage, current, bundle.size_bytes, name)
+    _check(cancel)
+    next_update = time.monotonic() + 0.1
+    end = current + weights.size_bytes
+    digest = hashlib.sha256()
+    blocks: Iterator[bytes]
+    with ExitStack() as stack:
+        if stage == "download":
+            target = stack.enter_context(path.open("xb"))
+            blocks = stack.enter_context(
+                closing(_network_blocks(bundle.url(weights), name, cancel))
+            )
+        else:
+            source = stack.enter_context(path.open("rb"))
+            blocks = iter(lambda: source.read1(_BLOCK), b"")
+            target = None
+        for block in blocks:
+            current += len(block)
+            if current > end:
+                raise Damaged(f"Превышен размер файла {name}.")
+            if target is not None:
+                target.write(block)
+            else:
+                digest.update(block)
+            if progress and current < end and time.monotonic() >= next_update:
+                progress(stage, current, bundle.size_bytes, name)
+                next_update = time.monotonic() + 0.1
+            _check(cancel)
+    if current != end:
+        raise Damaged(f"Файл {name} получен не полностью.")
+    if stage == "verify" and digest.hexdigest() != weights.sha256:
+        raise Damaged(f"Не совпадает SHA-256 файла {name}.")
 
 
 def _verify(
@@ -293,11 +371,11 @@ def download(
             )
             return result
         _check(cancel)
-        if isinstance(error, OSError) and error.errno == errno.ENOSPC:
-            raise ModelError("Недостаточно места для комплекта модели.") from None
-        raise ModelError(
-            "Не удалось загрузить модель. Проверьте сеть и доступ к диску."
-        ) from None
+        if isinstance(error, OSError):
+            raise _disk_error(
+                error, "Нет доступа к хранилищу моделей на диске."
+            ) from None
+        raise ModelError("Не удалось установить комплект модели.") from None
     return result
 
 
@@ -326,8 +404,13 @@ def _install(
     staging = cleanup.enter_context(_staging.attempt(directory.parent, bundle))
     _process(staging, bundle, "download", cancel, progress)
     snapshot = _verify(staging, bundle, cancel, progress)
-    (staging / ".verified").write_bytes(snapshot)
-    _check(cancel)
-    backup = _publish(staging, directory, bundle)
+    try:
+        (staging / ".verified").write_bytes(snapshot)
+        _check(cancel)
+        backup = _publish(staging, directory, bundle)
+    except OSError as error:
+        raise _disk_error(
+            error, "Не удалось опубликовать проверенный комплект модели."
+        ) from None
     if backup is not None:
         cleanup.callback(_staging.remove_pair, backup, bundle)

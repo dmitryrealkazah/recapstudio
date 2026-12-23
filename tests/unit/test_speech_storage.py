@@ -1,14 +1,16 @@
 import hashlib
 from dataclasses import replace
+from http.client import HTTPResponse
+from io import BytesIO
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from backend import models
 from backend.contracts import Weights
-from backend.models.speech_catalog import SPEECH_BUNDLES, WHISPER, SpeechBundle
+from backend.models.speech_catalog import GIGAAM, SPEECH_BUNDLES, WHISPER, SpeechBundle
 
 
 @pytest.fixture
@@ -66,3 +68,25 @@ def test_cancel_at_verification_boundary_stops_before_next_file(tmp_path: Path) 
     with pytest.raises(models.Cancelled):
         models._process(tmp_path, bundle, "verify", cancel, progress)
     assert updates == [("verify", 0, 4, "first"), ("verify", 3, 4, "first")]
+
+
+# @verifies REQ-ASR-004
+def test_http_eof_before_declared_length_retries_from_zero(tmp_path: Path) -> None:
+    socket = Mock()
+    socket.makefile.return_value = BytesIO(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nx"
+    )
+    response = HTTPResponse(socket)
+    response.begin()
+    file = Weights("vad.safetensors", 3, hashlib.sha256(b"abc").hexdigest())
+    bundle = replace(GIGAAM, files=(file,))
+    cancel = Event()
+    with (
+        patch.object(models, "build_opener") as opener,
+        patch.object(cancel, "wait", return_value=False),
+    ):
+        opener.return_value.open.side_effect = [response, BytesIO(b"abc")]
+        models._process(tmp_path, bundle, "download", cancel, None)
+    assert response.closed
+    assert opener.return_value.open.call_count == 2
+    assert (tmp_path / file.filename).read_bytes() == b"abc"
