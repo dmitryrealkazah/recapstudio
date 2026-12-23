@@ -90,9 +90,15 @@ class DialogueGenerated(TypedDict):
 type GenerationEvent = Progress | Transcribed | DialogueGenerated | Failed | Stopped
 
 
+class FrameRef(TypedDict):
+    frameId: str
+    timeMs: int
+
+
 class StoryEvent(TypedDict):
     eventId: str
     segmentIds: list[str]
+    frames: NotRequired[list[FrameRef]]
     text: str
 
 
@@ -102,6 +108,8 @@ class ScriptLine(TypedDict):
 
 
 class Dialogue(TypedDict):
+    mode: NotRequired[Literal["dialogue", "multimodal"]]
+    elapsedMs: NotRequired[int]
     dialogueId: str
     transcriptId: str
     events: list[StoryEvent]

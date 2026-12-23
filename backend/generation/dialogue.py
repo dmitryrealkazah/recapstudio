@@ -291,6 +291,24 @@ def _batch(
         return start + size, rows
 
 
+def write_script(
+    server: Server,
+    stop: Event,
+    events: list[StoryEvent],
+    count: int,
+    progress: Callable[[int, int], None],
+) -> list[ScriptLine]:
+    lines: list[ScriptLine] = []
+    story = [(e["eventId"], e["text"]) for e in events]
+    start = 0
+    while start < len(story):
+        previous = {"text": lines[-1]["text"]} if lines else None
+        start, rows = _batch(server, stop, story, start, previous, script=True)
+        lines.extend(ScriptLine(eventIds=refs, text=text) for refs, text in rows)
+        progress(count + count * start // len(story), 2 * count)
+    return lines
+
+
 # @requirement REQ-GEN-005
 def generate_dialogue(
     transcript: Transcript, stop: Event, progress: Callable[[int, int], None]
@@ -303,7 +321,6 @@ def generate_dialogue(
     if len({key for key, _ in segments}) != count:
         raise ValueError("Повтор ID сегмента расшифровки.")
     events: list[StoryEvent] = []
-    lines: list[ScriptLine] = []
     with Server(_PROFILE, stop) as server:
         start = 0
         while start < count:
@@ -346,13 +363,7 @@ def generate_dialogue(
                 )
             progress(start, 2 * count)
 
-        story = [(e["eventId"], e["text"]) for e in events]
-        start = 0
-        while start < len(story):
-            previous = {"text": lines[-1]["text"]} if lines else None
-            start, rows = _batch(server, stop, story, start, previous, script=True)
-            lines.extend(ScriptLine(eventIds=refs, text=text) for refs, text in rows)
-            progress(count + count * start // len(story), 2 * count)
+        lines = write_script(server, stop, events, count, progress)
     _check(stop)
     return Dialogue(
         dialogueId=uuid4().hex,
