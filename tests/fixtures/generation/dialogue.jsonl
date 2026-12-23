@@ -1,0 +1,17 @@
+{"type":"command","requestId":"1","method":"transcribe","params":{"inputRevision":"film1","streamIndex":2,"bundleId":"Systran/faster-whisper-large-v3","revision":"edaa852ec7e145841d8ffdb056a99866b5f0a478"}}
+{"type":"response","requestId":"1","result":{"runId":"r1"}}
+{"type":"event","runId":"r1","stage":"transcribe","event":"progress","current":4000,"total":10000}
+{"type":"event","runId":"r1","stage":"transcribe","event":"transcribed","transcriptId":"t1"}
+{"type":"command","requestId":"2","method":"transcript","params":{"inputRevision":"film1","streamIndex":2,"bundleId":"Systran/faster-whisper-large-v3","revision":"edaa852ec7e145841d8ffdb056a99866b5f0a478","transcriptId":"t1"}}
+{"type":"response","requestId":"2","result":{"transcript":{"transcriptId":"t1","streamIndex":2,"bundleId":"Systran/faster-whisper-large-v3","revision":"edaa852ec7e145841d8ffdb056a99866b5f0a478","title":"Whisper large-v3 (faster-whisper)","segments":[{"segmentId":"s1","startMs":400,"endMs":1800,"text":"Я нашла ключ!"},{"segmentId":"s2","startMs":9000,"endMs":10000,"text":"Я открыла дверь."}]}}}
+{"type":"command","requestId":"3","method":"transcribe","params":{"inputRevision":"film1","streamIndex":2,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96"}}
+{"type":"response","requestId":"3","result":{"runId":"r2"}}
+{"type":"event","runId":"r2","stage":"transcribe","event":"transcribed","transcriptId":"t2"}
+{"type":"command","requestId":"4","method":"transcript","params":{"inputRevision":"film1","streamIndex":2,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96"}}
+{"type":"response","requestId":"4","result":{"transcript":{"transcriptId":"t2","streamIndex":2,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96","title":"GigaAM-v4 RNNT","segments":[{"segmentId":"s1","startMs":400,"endMs":1800,"text":"Я нашла ключ!"},{"segmentId":"s2","startMs":9000,"endMs":10000,"text":"Я открыла дверь."}]}}}
+{"type":"command","requestId":"5","method":"generateDialogue","params":{"inputRevision":"film1","transcriptId":"t1"}}
+{"type":"response","requestId":"5","result":{"runId":"r3"}}
+{"type":"event","runId":"r3","stage":"dialogue","event":"progress","current":1,"total":2}
+{"type":"event","runId":"r3","stage":"dialogue","event":"dialogueGenerated","dialogueId":"d1"}
+{"type":"command","requestId":"6","method":"dialogue","params":{"inputRevision":"film1","transcriptId":"t1","dialogueId":"d1"}}
+{"type":"response","requestId":"6","result":{"dialogue":{"dialogueId":"d1","transcriptId":"t1","events":[{"eventId":"e1","segmentIds":["s1"],"text":"Героиня нашла ключ."},{"eventId":"e2","segmentIds":["s2"],"text":"Героиня открыла дверь."}],"lines":[{"eventIds":["e1","e2"],"text":"Героиня нашла ключ и открыла дверь."}]}}}

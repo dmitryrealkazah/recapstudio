@@ -1,0 +1,1 @@
+{"type":"response","requestId":"6","result":{"dialogue":{"dialogueId":"d1","transcriptId":"t1","events":[{"eventId":"e1","segmentIds":["unknown"],"text":"Героиня открыла дверь."}],"lines":[{"eventIds":["e1"],"text":"Дверь открыта."}]}}}

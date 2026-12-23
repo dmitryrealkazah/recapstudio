@@ -1,0 +1,15 @@
+{"type":"command","requestId":"7","method":"transcript","params":{"inputRevision":"film1","streamIndex":2,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96","transcriptId":"unknown"}}
+{"type":"response","requestId":"7","result":{"transcript":null}}
+{"type":"command","requestId":"8","method":"transcribe","params":{"inputRevision":"film1","streamIndex":3,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96"}}
+{"type":"response","requestId":"8","result":{"runId":"r4"}}
+{"type":"event","runId":"r4","stage":"transcribe","event":"transcribed","transcriptId":"t3"}
+{"type":"command","requestId":"9","method":"transcript","params":{"inputRevision":"film1","streamIndex":3,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96","transcriptId":"t3"}}
+{"type":"response","requestId":"9","result":{"transcript":{"transcriptId":"t3","streamIndex":3,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96","title":"GigaAM-v4 RNNT","segments":[]}}}
+{"type":"command","requestId":"10","method":"transcribe","params":{"inputRevision":"film1","streamIndex":4,"bundleId":"ai-sage/GigaAM-v4","revision":"9fe3ebf50c9e0cce5eed60d546938632238b6a96"}}
+{"type":"response","requestId":"10","result":{"runId":"r5"}}
+{"type":"command","requestId":"11","method":"stop","params":{"runId":"r5"}}
+{"type":"response","requestId":"11","result":{"accepted":true}}
+{"type":"event","runId":"r5","stage":"transcribe","event":"stopped"}
+{"type":"command","requestId":"12","method":"generateDialogue","params":{"inputRevision":"film1","transcriptId":"t1"}}
+{"type":"response","requestId":"12","result":{"runId":"r6"}}
+{"type":"event","runId":"r6","stage":"dialogue","event":"failed","error":{"stage":"dialogue","code":"invalidDialogue","message":"Событие ссылается на неизвестный сегмент."}}

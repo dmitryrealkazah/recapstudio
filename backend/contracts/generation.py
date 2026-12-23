@@ -1,0 +1,112 @@
+"""Контракт T29. Параметры и результаты команд внутри конвертов T09."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
+
+from backend.contracts.ipc import Failed, Model, Progress, Stopped
+
+
+@dataclass(frozen=True)
+class AudioSource:
+    """Временный моно WAV PCM s16le 16000 Гц; смещение первого сэмпла от видео."""
+
+    path: Path
+    offset_ms: int
+    duration_ms: int
+
+
+@dataclass(frozen=True)
+class RawSegment:
+    """[start_ms, end_ms) от начала WAV, без поправки offset_ms."""
+
+    start_ms: int
+    end_ms: int
+    text: str
+
+
+type SpeechProgress = Callable[[int, int], None]  # обработано и всего, мс WAV
+
+
+class TranscribeParams(Model):
+    inputRevision: str
+    streamIndex: int
+
+
+class TranscriptParams(TranscribeParams):
+    transcriptId: NotRequired[str]
+
+
+class RunResult(TypedDict):
+    runId: str
+
+
+class Transcribed(TypedDict):
+    type: Literal["event"]
+    event: Literal["transcribed"]
+    stage: Literal["transcribe"]
+    runId: str
+    transcriptId: str
+
+
+class Segment(TypedDict):
+    """[startMs, endMs) от первого отображаемого кадра MKV."""
+
+    segmentId: str
+    startMs: int
+    endMs: int
+    text: str
+
+
+class Transcript(Model):
+    transcriptId: str
+    title: str
+    streamIndex: int
+    segments: list[Segment]
+
+
+class TranscriptResult(TypedDict):
+    transcript: Transcript | None
+
+
+class GenerateDialogueParams(TypedDict):
+    inputRevision: str
+    transcriptId: str
+
+
+class DialogueParams(GenerateDialogueParams):
+    dialogueId: str
+
+
+class DialogueGenerated(TypedDict):
+    type: Literal["event"]
+    event: Literal["dialogueGenerated"]
+    stage: Literal["dialogue"]
+    runId: str
+    dialogueId: str
+
+
+type GenerationEvent = Progress | Transcribed | DialogueGenerated | Failed | Stopped
+
+
+class StoryEvent(TypedDict):
+    eventId: str
+    segmentIds: list[str]
+    text: str
+
+
+class ScriptLine(TypedDict):
+    eventIds: list[str]
+    text: str
+
+
+class Dialogue(TypedDict):
+    dialogueId: str
+    transcriptId: str
+    events: list[StoryEvent]
+    lines: list[ScriptLine]
+
+
+class DialogueResult(TypedDict):
+    dialogue: Dialogue | None
