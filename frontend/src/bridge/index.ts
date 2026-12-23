@@ -50,7 +50,12 @@ type Phrase = { phraseId: string };
 type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
-type ModelFile = { filename: string; sizeBytes: number };
+export type ModelFile = { filename: string; sizeBytes: number };
+export type SpeechModelEntry = Model & {
+  title: string;
+  files: ModelFile[];
+  state: ModelEntry['state'];
+};
 export type ModelEntry = Model & {
   state: 'available' | 'downloaded' | 'damaged';
   language: ModelFile;
@@ -78,7 +83,11 @@ export type Operations = {
   report: [Build, Build & { issues: Issue[] }];
   cache: [Revision, CacheReport];
   clearCache: [Revision, CacheReport];
-  models: [Empty, { models: ModelEntry[]; activeDownload?: Attempt & Model }];
+  models: [Empty, {
+    models: ModelEntry[];
+    speechModels?: SpeechModelEntry[];
+    activeDownload?: Attempt & Model;
+  }];
   download: [Model, Attempt];
 };
 

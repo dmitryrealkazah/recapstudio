@@ -61,12 +61,19 @@ class ModelEntry(Model):
     mmproj: ModelFile
 
 
+class SpeechModelEntry(Model):
+    title: str
+    files: list[ModelFile]
+    state: Literal["available", "downloaded", "damaged"]
+
+
 class ActiveDownload(Model):
     runId: str
 
 
 class Models(TypedDict):
     models: list[ModelEntry]
+    speechModels: list[SpeechModelEntry]
     activeDownload: NotRequired[ActiveDownload]
 
 

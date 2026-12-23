@@ -5,13 +5,15 @@ from threading import Event
 from backend import models
 from backend.contracts import ModelVersion, Weights, ipc
 from backend.models.catalog import CANDIDATES
+from backend.models.speech_catalog import SPEECH_BUNDLES
 
 logger = logging.getLogger(__name__)
 
 
+# @requirement REQ-ASR-002
 def selection(params: dict[str, object]) -> ModelVersion | None:
     if params.keys() == {"bundleId", "revision"}:
-        for bundle in CANDIDATES:
+        for bundle in (*CANDIDATES, *SPEECH_BUNDLES):
             model = bundle.model
             if (
                 params["bundleId"] == model.bundle_id
@@ -38,11 +40,24 @@ def catalog() -> ipc.Models:
                 mmproj=_file(entry.bundle.mmproj),
             )
             for entry in models.list_models()
-        ]
+        ],
+        # @requirement REQ-ASR-001
+        # @requirement REQ-ASR-004
+        speechModels=[
+            ipc.SpeechModelEntry(
+                bundleId=entry.bundle.model.bundle_id,
+                revision=entry.bundle.model.revision,
+                title=entry.bundle.title,
+                files=[_file(file) for file in entry.bundle.files],
+                state=entry.status,
+            )
+            for entry in models.list_speech_models()
+        ],
     )
 
 
 # @requirement REQ-MDL-001
+# @requirement REQ-ASR-003
 def download(
     model: ModelVersion, run_id: str, stop: Event, emit: Callable[[ipc.Progress], None]
 ) -> ipc.Downloaded | ipc.Stopped | ipc.Failed:

@@ -1,6 +1,6 @@
 import { filter, firstValueFrom } from 'rxjs';
 import { expect, it } from 'vitest';
-import { Bridge, Operations } from '..';
+import { Bridge, Operations, RunEvent } from '..';
 
 // Vitest запускается в Node, но сборка спецификаций Angular рассчитана на браузер.
 declare const process: {
@@ -58,8 +58,12 @@ it('получает каталог, прогресс больше 4 ГиБ и �
   const data = fixture('models');
   try {
     await bridge.call('hello', data[0].params);
-    const catalog = await bridge.call('models', {});
+    const { speechModels, ...catalog } = await bridge.call('models', {});
     expect(catalog).toEqual(data[3].result);
+    expect(speechModels?.map(m => [m.bundleId, m.title, m.state])).toEqual([
+      ['Systran/faster-whisper-large-v3', 'Whisper large-v3 (faster-whisper)', 'available'],
+      ['ai-sage/GigaAM-v4', 'GigaAM-v4 RNNT', 'available'],
+    ]);
     const { bundleId, revision } = catalog.models[0];
     let active: string | undefined;
     const events: unknown[] = [];
@@ -75,6 +79,71 @@ it('получает каталог, прогресс больше 4 ГиБ и �
     active = (await bridge.call('download', { bundleId, revision })).runId;
     await done;
     expect(events).toEqual(data.slice(6).map(event => ({ ...event, runId: active })));
+  } finally { close(); }
+});
+
+// @verifies REQ-ASR-002
+// @verifies REQ-ASR-003
+it.each([0, 1])('устанавливает только выбранный комплект речи %i', async index => {
+  const { bridge, close } = python('tests.integration.test_speech_model_ipc', 'install');
+  try {
+    await bridge.call('hello', { protocolVersion: 1 });
+    const before = await bridge.call('models', {});
+    const { bundleId, revision, files } = before.speechModels![index];
+    const total = files.reduce((sum, file) => sum + file.sizeBytes, 0);
+    const events: RunEvent[] = [];
+    const done = new Promise<void>((resolve, reject) => {
+      bridge.events$.subscribe({
+        next: event => {
+          events.push(event);
+          if (event.event !== 'progress') resolve();
+        },
+        error: reject,
+      });
+    });
+    const run = await bridge.call('download', { bundleId, revision });
+    await done;
+    const after = await bridge.call('models', {});
+    expect(after).toEqual({
+      models: before.models,
+      speechModels: before.speechModels!.map((m, i) => i === index ? { ...m, state: 'downloaded' } : m),
+    });
+    const expected = ['download', 'verify'].flatMap(stage => {
+      let count = 0;
+      return files.flatMap(({ filename, sizeBytes }) => {
+        const start = count;
+        count += sizeBytes;
+        return [start, count].map(current => ({
+          type: 'event', event: 'progress', stage, filename, current, total, ...run,
+        }));
+      });
+    });
+    expect(events).toEqual([
+      ...expected, { type: 'event', event: 'downloaded', stage: 'verify', ...run },
+    ]);
+  } finally { close(); }
+});
+
+// @verifies REQ-ASR-004
+it('при падении Python после прогресса не получает итог установки речи', async () => {
+  const { bridge, close } = python('tests.integration.test_speech_model_ipc', 'crash');
+  try {
+    await bridge.call('hello', { protocolVersion: 1 });
+    const { speechModels } = await bridge.call('models', {});
+    const { bundleId, revision } = speechModels![0];
+    const events: RunEvent[] = [];
+    const disconnected = new Promise<unknown>((resolve, reject) => {
+      bridge.events$.subscribe({
+        next: event => events.push(event),
+        error: resolve,
+        complete: () => reject(new Error('Ожидалась ошибка связи')),
+      });
+    });
+    const run = await bridge.call('download', { bundleId, revision });
+    expect(await disconnected).toMatchObject({ code: 'disconnected' });
+    expect(events).toMatchObject([{ ...run, event: 'progress', stage: 'download' }]);
+    await expect(bridge.call('models', {})).rejects.toMatchObject({ code: 'disconnected' });
+    await expect(bridge.call('download', { bundleId, revision })).rejects.toMatchObject({ code: 'disconnected' });
   } finally { close(); }
 });
 
