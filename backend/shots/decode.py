@@ -92,7 +92,10 @@ def decode(
         with (
             (root / "errors").open("w+b") as errors,
             subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=errors
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
             ) as process,
         ):
             try:
