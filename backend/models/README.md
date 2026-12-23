@@ -1,4 +1,26 @@
-# Загрузка пар GGUF для S06
+# Комплекты моделей
+
+## Распознавание речи
+
+`speech_catalog.py` содержит кандидатов D10, а не результаты испытаний. T38 принимает только точную пару ID и ревизии из `ModelVersion`; неизвестная пара вызывает `ValueError`. Загружать нужно все файлы в один каталог ревизии с исходными именами. Пример без сети и весов:
+
+```python
+from backend.models.speech_catalog import SPEECH_BUNDLES, speech_bundle
+
+for entry in SPEECH_BUNDLES:
+    bundle = speech_bundle(entry.model)
+    print(bundle.title, bundle.model, bundle.size_bytes)
+    for file in bundle.files:
+        print(bundle.url(file), file.size_bytes, file.sha256)
+```
+
+Для повторной сверки запросить `https://huggingface.co/api/models/<bundle_id>/revision/<revision>?blobs=true`. Для LFS взять `siblings[].lfs.sha256` и размер, для обычных файлов посчитать SHA-256 исходных байтов по `bundle.url(file)` и сверить размер с `siblings[].size`. `blobId` не является SHA-256. В `tests/fixtures/speech_models/catalog.json` зафиксированы ревизия и общий размер каждого комплекта, а по имени каждого файла — размер в байтах и SHA-256. Тест проверяет эти значения и отсутствие повторяющихся имён в комплекте.
+
+T31: `Systran/faster-whisper-large-v3` — CTranslate2. Передавать `WhisperModel` каталог с локальным `tokenizer.json` и `preprocessor_config.json`, а не имя модели. Для длинной записи обычный `transcribe` обрабатывает последовательные окна без отдельного VAD (`vad_filter=False`).
+
+T41: для `v4_rnnt` из `salute-developers/GigaAM` выбрана официальная публикация `ai-sage/GigaAM-v4` в формате Transformers, ветка `rnnt` закреплена по SHA. Это не SSL и не `.ckpt` для `gigaam.load_model`. В `config.json` указаны `model_name: rnnt` и оба токенизатора. Для `transcribe_longform` нужны также `vad_config.json` и `vad.safetensors`. `modeling_gigaam.py` — исполняемый код из комплекта: не импортировать при установке, перед запуском проверить его SHA-256 вместе с остальными файлами. T41 предстоит проверить локальную загрузку без сети и без ранее заполненного кэша Transformers.
+
+## Загрузка пар GGUF для S06
 
 Обе пары из `qwen-runtime.md` — кандидаты для испытаний. `downloaded` означает, что размеры и SHA-256 обоих файлов проверены при публикации. Это не подтверждает совместимость с `llama-server`, не создаёт `Runtime` и не разрешает сборку. Источник размеров и SHA-256 в `catalog.py` — LFS-метаданные `https://huggingface.co/api/models/<bundle_id>/tree/<revision>`.
 
