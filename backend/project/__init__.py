@@ -6,6 +6,7 @@ import os
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import UUID, uuid4
 
 from backend.contracts import AnalysisSettings, ModelVersion, Project
@@ -129,11 +130,11 @@ class AudioProbe:
     tracks: tuple[AudioTrack, ...]
 
     @classmethod
-    def read(cls, film: Path) -> "AudioProbe":
+    def read(cls, film: Path, *, stop: Event | None = None) -> "AudioProbe":
         if not film.is_absolute() or film.suffix.lower() != ".mkv":
             raise ValueError("Укажите полный путь к MKV")
         before = _signature(film)
-        tracks = audio_tracks(film)
+        tracks = audio_tracks(film) if stop is None else audio_tracks(film, stop=stop)
         if before != _signature(film):
             raise ValueError("Фильм изменился, проверьте выбор звука заново")
         return cls(film, before, tracks)

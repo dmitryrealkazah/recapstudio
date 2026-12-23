@@ -1,6 +1,9 @@
 """Поля JSON на границе T09. Содержимое result и params зависит от операции."""
 
-from typing import Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from backend.contracts.generation import Transcribed
 
 PROTOCOL_VERSION = 1
 
@@ -97,4 +100,4 @@ class Failed(RunEvent):
 
 
 type Response = Success | Failure
-type Event = Progress | Completed | Downloaded | Stopped | Failed
+type Event = Progress | Completed | Downloaded | Transcribed | Stopped | Failed

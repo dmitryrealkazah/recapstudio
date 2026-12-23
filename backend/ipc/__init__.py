@@ -1,4 +1,4 @@
-"""JSON Lines v1. Чтение команд не ждёт окончания сборки или загрузки."""
+"""JSON Lines v1. Сборка, загрузка и распознавание делят один рабочий слот."""
 
 import json
 import logging
@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from backend import models
 from backend.contracts import ModelVersion, ipc
-from backend.ipc import model_commands, project_commands
+from backend.ipc import model_commands, project_commands, transcription_commands
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,7 @@ class _Attempt:
     stop: Event
     model: ModelVersion | None
     project: ProjectFile | None
+    speech: transcription_commands.Selection | None = None
     published: bool = False
 
 
@@ -44,7 +45,9 @@ def serve(
     ready = False
     active: _Attempt | None = None
     worker: Thread | None = None
-    history_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="versions")
+    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project-reader")
+    reader_stop = Event()
+    transcript_epoch = 0
     projects = project_commands.Session()
 
     def write(message: ipc.Response | ipc.Event) -> None:
@@ -95,8 +98,26 @@ def serve(
 
     def run(attempt: _Attempt, params: dict[str, object]) -> None:
         nonlocal active
-        if attempt.model:
-            result: ipc.Event = model_commands.download(
+        result: ipc.Event
+        # @requirement REQ-GEN-015
+        if attempt.speech:
+
+            def publish_transcript(pending: Path, final: Path) -> None:
+                with lock:
+                    if active is not attempt or attempt.stop.is_set():
+                        raise InterruptedError("Распознавание отменено")
+                    pending.replace(final)
+                    attempt.published = True
+
+            result = transcription_commands.run(
+                attempt.speech,
+                attempt.run_id,
+                attempt.stop,
+                progress,
+                publish_transcript,
+            )
+        elif attempt.model:
+            result = model_commands.download(
                 attempt.model, attempt.run_id, attempt.stop, progress
             )
         else:
@@ -107,15 +128,16 @@ def serve(
             write(result)
 
     def dispatch(command: ipc.Command) -> None:
-        nonlocal ready, active, worker
+        nonlocal ready, active, worker, transcript_epoch
         method, params = command["method"], command["params"]
 
-        def reply(**fields: object) -> None:
-            write(
-                ipc.Success(
-                    type="response", requestId=command["requestId"], result=fields
-                )
+        def success(**fields: object) -> ipc.Success:
+            return ipc.Success(
+                type="response", requestId=command["requestId"], result=fields
             )
+
+        def reply(**fields: object) -> None:
+            write(success(**fields))
 
         def fail(code: str, message: str) -> None:
             write(
@@ -146,7 +168,7 @@ def serve(
                 fail("notRunning", "Нет такой активной операции")
         elif method in ("versions", "transfer"):
             if active and method == "transfer":
-                fail("busy", "Уже выполняется сборка или загрузка модели")
+                fail("busy", "Уже выполняется другая операция")
                 return
             fields = params.copy()
             build_id = fields.pop("buildId", None) if method == "transfer" else None
@@ -170,7 +192,7 @@ def serve(
                         with lock:
                             reply(versions=versions)
 
-                history_reader.submit(read_versions, project)
+                reader.submit(read_versions, project)
                 return
             try:
                 if not isinstance(build_id, str) or not build_id:
@@ -189,7 +211,7 @@ def serve(
         elif method in project_commands.METHODS:
             # @requirement REQ-UI-007
             if active and method != "recent":
-                fail("busy", "Уже выполняется сборка или загрузка модели")
+                fail("busy", "Уже выполняется другая операция")
                 return
             try:
                 result = projects.execute(method, params)
@@ -198,6 +220,8 @@ def serve(
             except (OSError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
                 fail("projectError", f"Ошибка проекта: {exc}")
             else:
+                if method == "clearCache":
+                    transcript_epoch += 1
                 reply(**result)
         elif method == "models":
             if params:
@@ -218,13 +242,68 @@ def serve(
                     revision=active.model.revision,
                 )
             reply(**catalog)
-        elif method in ("download", "build"):
+        elif method in ("download", "build", "transcribe", "transcript"):
             if active:
-                fail("busy", "Уже выполняется сборка или загрузка модели")
+                fail("busy", "Уже выполняется другая операция")
                 return
             model = None
             project = None
-            if method == "download":
+            speech = None
+            if method in ("transcribe", "transcript"):
+                fields = params.copy()
+                revision = fields.pop("inputRevision", None)
+                try:
+                    saved = projects.snapshot({"inputRevision": revision})
+                except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                    fail("projectError", f"Ошибка проекта: {exc}")
+                    return
+                try:
+                    speech = transcription_commands.selection(
+                        saved, projects.probe, fields, method == "transcript"
+                    )
+                except transcription_commands.InvalidModel as exc:
+                    fail("invalidModel", str(exc))
+                    return
+                except ValueError as exc:
+                    fail("invalidParams", str(exc))
+                    return
+                if method == "transcript":
+                    epoch = transcript_epoch
+
+                    def read_transcript(
+                        choice: transcription_commands.Selection,
+                    ) -> None:
+                        try:
+                            transcript = transcription_commands.read(
+                                choice, reader_stop
+                            )
+                            line = json.dumps(
+                                success(transcript=transcript), ensure_ascii=False
+                            )
+                        except InterruptedError:
+                            with lock:
+                                fail("transcriptFailed", "Чтение расшифровки отменено")
+                            return
+                        except Exception as exc:
+                            logger.exception("Ошибка чтения расшифровки")
+                            with lock:
+                                fail("transcriptFailed", str(exc) or type(exc).__name__)
+                            return
+                        with lock:
+                            if (
+                                projects.revision != revision
+                                or epoch != transcript_epoch
+                            ):
+                                fail(
+                                    "projectError", "Проект или расшифровка изменились"
+                                )
+                            else:
+                                print(line, file=output, flush=True)
+
+                    reader.submit(read_transcript, speech)
+                    return
+                transcript_epoch += 1
+            elif method == "download":
                 model = model_commands.selection(params)
                 if model is None:
                     fail(
@@ -241,7 +320,7 @@ def serve(
                 except (OSError, TypeError, ValueError, RuntimeError) as exc:
                     fail("projectError", f"Ошибка проекта: {exc}")
                     return
-            active = _Attempt(uuid4().hex, Event(), model, project)
+            active = _Attempt(uuid4().hex, Event(), model, project, speech)
             worker = Thread(target=run, args=(active, params))
             worker.start()
             reply(runId=active.run_id)
@@ -267,9 +346,10 @@ def serve(
             with lock:
                 dispatch(cast(ipc.Command, command))
     finally:
+        reader_stop.set()
         with lock:
             if active and not active.published:
                 active.stop.set()
         if worker:
             worker.join()
-        history_reader.shutdown()
+        reader.shutdown()
