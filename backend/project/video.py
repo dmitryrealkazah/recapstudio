@@ -66,13 +66,14 @@ class AudioTrack:
 
 
 # @requirement REQ-AUD-004
-def audio_tracks(path: Path) -> tuple[AudioTrack, ...]:
+def audio_tracks(path: Path, *, stop: Event | None = None) -> tuple[AudioTrack, ...]:
     if not path.is_absolute() or path.suffix.lower() != ".mkv" or not path.is_file():
         raise ValueError(f"Нужен доступный MKV: {path}")
     data = _probe(
         path,
         "a",
         "stream=index:stream_disposition=default:stream_tags=language,title",
+        stop=stop,
     )
     streams = data.get("streams")
     if not isinstance(streams, list):
