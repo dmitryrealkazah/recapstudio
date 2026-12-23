@@ -76,7 +76,7 @@ class GenerateDialogueParams(TypedDict):
 
 
 class DialogueParams(GenerateDialogueParams):
-    dialogueId: str
+    dialogueId: NotRequired[str]
 
 
 class DialogueGenerated(TypedDict):

@@ -51,6 +51,12 @@ type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
 type Recognition = Model & Revision & { streamIndex: number };
+type DialogueSource = Revision & { transcriptId: string };
+export type Dialogue = {
+  dialogueId: string; transcriptId: string;
+  events: { eventId: string; segmentIds: string[]; text: string }[];
+  lines: { eventIds: string[]; text: string }[];
+};
 export type Transcript = Model & {
   transcriptId: string; title: string; streamIndex: number;
   segments: { segmentId: string; startMs: number; endMs: number; text: string }[];
@@ -85,6 +91,8 @@ export type Operations = {
   transcribe: [Recognition, Attempt];
   transcript: [Recognition & { transcriptId?: string }, { transcript: Transcript | null }];
   exportTranscript: [Revision & { transcriptId: string }, { path: string; count: number }];
+  generateDialogue: [DialogueSource, Attempt];
+  dialogue: [DialogueSource & { dialogueId?: string }, { dialogue: Dialogue | null }];
   stop: [Attempt, Attempt & { accepted: boolean }];
   versions: [Revision, { versions: Version[] }];
   transfer: [Revision & Build, { timelineFile: string }];
@@ -111,6 +119,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'progress'; current?: number; total?: number; phraseId?: string; filename?: string }
   | { event: 'downloaded' }
   | { event: 'transcribed'; stage: 'transcribe'; transcriptId: string }
+  | { event: 'dialogueGenerated'; stage: 'dialogue'; dialogueId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

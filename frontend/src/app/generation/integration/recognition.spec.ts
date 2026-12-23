@@ -18,7 +18,8 @@ const transcript = {
   segments: [{ segmentId: 's1', startMs: 1205, endMs: 3000, text: 'Привет!' }],
 };
 
-async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = 'narration', replaced = false) {
+async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = 'narration', replaced = false,
+  manualDialogue = false) {
   vi.stubGlobal('isTauri', true);
   const project: Project = {
     name: 'Фильм', path: 'D:\\Проект', film: 'D:\\видео.mkv', inputRevision: 'input',
@@ -44,6 +45,8 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
         index, title: 'Дорожка', language: 'rus', isDefault: index === 0,
       })) });
       case 'transcribe': return reply(command, { runId: `r${calls('transcribe').length}` });
+      case 'dialogue': return manualDialogue ? undefined : reply(command, { dialogue: null });
+      case 'generateDialogue': return reply(command, { runId: `d${calls('generateDialogue').length}` });
       case 'clearCache': return reply(command, { bytes: 0, errors: [] });
       case 'cache':
       case 'exportTranscript':
@@ -79,6 +82,79 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
   await vi.waitFor(() => expect(fields()[0]?.value).toBe('0'));
   return { app, project, root, calls, click, choose, fields, button, reply, emit: (m: Message) => send(m) };
 }
+
+// @verifies REQ-GEN-007
+// @verifies REQ-GEN-013
+it('восстанавливает выбранный сюжет, при возврате только читает и отбрасывает поздний ответ', async () => {
+  const { root, choose, click, calls, emit, reply, fields, button } = await setup([second], 'narration', false, true);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript });
+  const source = { inputRevision: 'input', transcriptId: 'result' };
+  await vi.waitFor(() => expect(calls('dialogue')[0]?.params).toEqual(source));
+  const dialogue = {
+    transcriptId: 'result', dialogueId: 'new',
+    events: [{ eventId: 'e1', segmentIds: ['s1'], text: 'Звучит приветствие.' }],
+    lines: [{ eventIds: ['e1'], text: 'Герои здороваются.' }],
+  };
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(calls('generateDialogue')[0]?.params).toEqual(source));
+  expect(fields()[0].disabled).toBe(true);
+  expect(button('Материалы').disabled).toBe(true);
+  expect(button('Выгрузить CSV').disabled).toBe(true);
+  const event = { type: 'event', stage: 'dialogue', runId: 'd1' } as const;
+  emit({ ...event, event: 'progress', current: 1, total: 2 });
+  await vi.waitFor(() => expect(root.textContent).toContain('Восстановление сюжета · 1 из 2'));
+  click('Остановить');
+  await vi.waitFor(() => expect(calls('stop')[0]?.params).toEqual({ runId: 'd1' }));
+  emit({ ...event, event: 'stopped' });
+  await vi.waitFor(() => expect(root.textContent).toContain('Восстановление сюжета остановлено'));
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+  emit({ ...event, event: 'dialogueGenerated', dialogueId: 'late' });
+  reply(calls('stop')[0], { accepted: false });
+  emit({ ...event, runId: 'd2', event: 'dialogueGenerated', dialogueId: 'new' });
+  await vi.waitFor(() => expect(calls('dialogue')[1]?.params).toEqual({ ...source, dialogueId: 'new' }));
+  reply(calls('dialogue')[1], { dialogue });
+  reply(calls('dialogue')[0], { dialogue: null });
+  await vi.waitFor(() => expect(root.textContent).toContain('Герои здороваются.'));
+  expect(root.textContent).not.toContain('отклонён');
+  expect(calls('cache')).toHaveLength(1);
+  click('Материалы');
+  click('Распознавание');
+  await vi.waitFor(() => expect(calls('transcript')[2]?.params).toEqual(params));
+  reply(calls('transcript')[2], { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')[2]?.params).toEqual(source));
+  reply(calls('dialogue')[2], { dialogue });
+  await vi.waitFor(() => expect(root.textContent).toContain('Герои здороваются.'));
+  choose(0, '0');
+  expect(root.textContent).not.toContain('Герои здороваются.');
+  expect(calls('generateDialogue')).toHaveLength(2);
+  expect(calls('transcribe')).toHaveLength(0);
+  expect(calls('materials')).toHaveLength(0);
+});
+
+// @verifies REQ-GEN-002
+it('без Qwen сохраняет речь и выгрузку, при утрате расшифровки снимает результат', async () => {
+  const { root, choose, click, calls, emit, reply, button } = await setup([second]);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript });
+  await vi.waitFor(() => expect(button('Восстановить сюжет')).toBeDefined());
+  const fail = async (runId: string, code: string, message: string) => {
+    click('Восстановить сюжет');
+    await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+    emit({ type: 'event', stage: 'dialogue', runId, event: 'failed', error: { code, stage: 'dialogue', message } });
+    await vi.waitFor(() => expect(root.textContent).toContain(message));
+  };
+  await fail('d1', 'dialogueFailed', 'Нет весов Qwen');
+  expect(root.textContent).toContain('Привет!');
+  expect(button('Выгрузить CSV').disabled).toBe(false);
+  expect(calls('download')).toHaveLength(0);
+  await fail('d2', 'transcriptUnavailable', 'Расшифровка удалена');
+  expect(root.textContent).not.toContain('Привет!');
+  expect(button('Выгрузить CSV')).toBeUndefined();
+});
 
 // @verifies REQ-ASR-006
 // @verifies REQ-GEN-001
@@ -123,6 +199,7 @@ it.each(['narration', 'subtitles'] as const)('запускает только п
   reply(calls('transcript')[3], { transcript: { ...transcript, bundleId: 'whisper', revision: 'v1', segments: [] } });
   await vi.waitFor(() => expect(root.textContent).toContain('Речь не обнаружена'));
   expect(button('Выгрузить CSV')).toBeUndefined();
+  expect(button('Восстановить сюжет')).toBeUndefined();
   expect(calls('transcribe')).toHaveLength(1);
 });
 
@@ -188,7 +265,7 @@ it('обновляет размер без сброса расшифровки �
   await run(2);
   click('Материалы');
   expect(root.textContent).toContain('2 КиБ');
-  expect(root.textContent).toContain('удалит анализ и расшифровки');
+  expect(root.textContent).toContain('удалит анализ, расшифровки и восстановленные сюжеты');
   click('Очистить кэш');
   await vi.waitFor(() => expect(root.textContent).toContain('0 Б'));
   expect(calls('clearCache')[0].params).toEqual({ inputRevision: 'input' });

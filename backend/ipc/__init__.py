@@ -1,4 +1,4 @@
-"""JSON Lines v1. Сборка, загрузка и распознавание делят один рабочий слот."""
+"""JSON Lines v1. Сборка, загрузка и опыты делят один рабочий слот."""
 
 import json
 import logging
@@ -13,12 +13,18 @@ from uuid import uuid4
 
 from backend import models
 from backend.contracts import ModelVersion, ipc
-from backend.ipc import model_commands, project_commands, transcription_commands
+from backend.ipc import (
+    dialogue_commands,
+    model_commands,
+    project_commands,
+    transcription_commands,
+)
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
 
 type Terminal = ipc.Completed | ipc.Stopped | ipc.Failed
+type Experiment = transcription_commands.Selection | dialogue_commands.Selection
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
 ]
@@ -30,7 +36,7 @@ class _Attempt:
     stop: Event
     model: ModelVersion | None
     project: ProjectFile | None
-    speech: transcription_commands.Selection | None = None
+    experiment: Experiment | None = None
     published: bool = False
 
 
@@ -100,22 +106,31 @@ def serve(
         nonlocal active
         result: ipc.Event
         # @requirement REQ-GEN-015
-        if attempt.speech:
+        if attempt.experiment:
 
-            def publish_transcript(pending: Path, final: Path) -> None:
+            def publish_result(pending: Path, final: Path) -> None:
                 with lock:
                     if active is not attempt or attempt.stop.is_set():
-                        raise InterruptedError("Распознавание отменено")
+                        raise InterruptedError("Операция отменена")
                     pending.replace(final)
                     attempt.published = True
 
-            result = transcription_commands.run(
-                attempt.speech,
-                attempt.run_id,
-                attempt.stop,
-                progress,
-                publish_transcript,
-            )
+            if isinstance(attempt.experiment, dialogue_commands.Selection):
+                result = dialogue_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_result,
+                )
+            else:
+                result = transcription_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_result,
+                )
         elif attempt.model:
             result = model_commands.download(
                 attempt.model, attempt.run_id, attempt.stop, progress
@@ -261,14 +276,21 @@ def serve(
                     revision=active.model.revision,
                 )
             reply(**catalog)
-        elif method in ("download", "build", "transcribe", "transcript"):
+        elif method in (
+            "download",
+            "build",
+            "transcribe",
+            "transcript",
+            "generateDialogue",
+            "dialogue",
+        ):
             if active:
                 fail("busy", "Уже выполняется другая операция")
                 return
             model = None
             project = None
-            speech = None
-            if method in ("transcribe", "transcript"):
+            experiment: Experiment | None = None
+            if method in ("transcribe", "transcript", "generateDialogue", "dialogue"):
                 fields = params.copy()
                 revision = fields.pop("inputRevision", None)
                 try:
@@ -277,36 +299,44 @@ def serve(
                     fail("projectError", f"Ошибка проекта: {exc}")
                     return
                 try:
-                    speech = transcription_commands.selection(
-                        saved, projects.probe, fields, method == "transcript"
-                    )
+                    if method in ("generateDialogue", "dialogue"):
+                        experiment = dialogue_commands.selection(
+                            saved, fields, method == "dialogue"
+                        )
+                    else:
+                        experiment = transcription_commands.selection(
+                            saved, projects.probe, fields, method == "transcript"
+                        )
                 except transcription_commands.InvalidModel as exc:
                     fail("invalidModel", str(exc))
                     return
                 except ValueError as exc:
                     fail("invalidParams", str(exc))
                     return
-                if method == "transcript":
+                if method in ("transcript", "dialogue"):
                     epoch = transcript_epoch
 
-                    def read_transcript(
-                        choice: transcription_commands.Selection,
-                    ) -> None:
+                    def read_result(choice: Experiment) -> None:
                         try:
-                            transcript = transcription_commands.read(
-                                choice, reader_stop
-                            )
-                            line = json.dumps(
-                                success(transcript=transcript), ensure_ascii=False
-                            )
+                            if isinstance(choice, dialogue_commands.Selection):
+                                response = success(
+                                    dialogue=dialogue_commands.read(choice)
+                                )
+                            else:
+                                response = success(
+                                    transcript=transcription_commands.read(
+                                        choice, reader_stop
+                                    )
+                                )
+                            line = json.dumps(response, ensure_ascii=False)
                         except InterruptedError:
                             with lock:
-                                fail("transcriptFailed", "Чтение расшифровки отменено")
+                                fail(f"{method}Failed", "Чтение результата отменено")
                             return
                         except Exception as exc:
-                            logger.exception("Ошибка чтения расшифровки")
+                            logger.exception("Ошибка чтения %s", method)
                             with lock:
-                                fail("transcriptFailed", str(exc) or type(exc).__name__)
+                                fail(f"{method}Failed", str(exc) or type(exc).__name__)
                             return
                         with lock:
                             if (
@@ -319,7 +349,7 @@ def serve(
                             else:
                                 print(line, file=output, flush=True)
 
-                    reader.submit(read_transcript, speech)
+                    reader.submit(read_result, experiment)
                     return
                 transcript_epoch += 1
             elif method == "download":
@@ -339,7 +369,7 @@ def serve(
                 except (OSError, TypeError, ValueError, RuntimeError) as exc:
                     fail("projectError", f"Ошибка проекта: {exc}")
                     return
-            active = _Attempt(uuid4().hex, Event(), model, project, speech)
+            active = _Attempt(uuid4().hex, Event(), model, project, experiment)
             worker = Thread(target=run, args=(active, params))
             worker.start()
             reply(runId=active.run_id)

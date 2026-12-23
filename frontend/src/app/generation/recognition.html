@@ -35,7 +35,7 @@
   }
   <div class="row">
     @if (active()) {
-      <progress aria-label="Распознавание"></progress>
+      <progress [attr.aria-label]="result() ? 'Восстановление сюжета' : 'Распознавание'"></progress>
       <button [disabled]="!runId() || stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
     } @else {
       <button class="primary" [disabled]="loading() || exporting() || !params()" (click)="start()">Распознать речь</button>
@@ -49,13 +49,18 @@
 <!-- @requirement REQ-GEN-007 -->
 @if (result(); as transcript) {
   <section>
+    @if (transcript.segments.length) {
+      <div class="row actions">
+        <button [disabled]="active() || exporting()" (click)="exportCsv()">Выгрузить CSV</button>
+        <button class="primary" [disabled]="active() || exporting()" (click)="generate()">Восстановить сюжет</button>
+        <small>Локальная Qwen3-VL-8B-Instruct · Q4_K_M</small>
+      </div>
+      @if (dialogue(); as story) {
+        <app-dialogue [story]="story" [transcript]="transcript" />
+      }
+    }
     <details open>
       <summary>Расшифровка · {{ transcript.title }} · версия {{ transcript.revision }} · дорожка №{{ transcript.streamIndex }}</summary>
-      @if (transcript.segments.length) {
-        <div class="row">
-          <button [disabled]="exporting()" (click)="exportCsv()">Выгрузить CSV</button>
-        </div>
-      }
       <!-- @requirement REQ-GEN-003 -->
       @for (segment of transcript.segments; track segment.segmentId) {
         <div class="segment">

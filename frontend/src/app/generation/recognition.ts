@@ -1,12 +1,14 @@
 import { Component, computed, inject, input, model, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { AudioTrack, BRIDGE, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
+import { AudioTrack, BRIDGE, Dialogue, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
 import { Draft } from '../materials/draft';
+import { DialogueView } from './dialogue';
 
 export type SpeechChoice = { streamIndex?: number; modelKey?: string };
 
 const stages: Record<string, string> = {
   verify: 'Проверка модели', audio: 'Подготовка звука', transcribe: 'Распознавание',
+  dialogue: 'Восстановление сюжета',
 };
 
 function key(entry: SpeechModelEntry) {
@@ -15,6 +17,7 @@ function key(entry: SpeechModelEntry) {
 
 @Component({
   selector: 'app-recognition',
+  imports: [DialogueView],
   templateUrl: './recognition.html',
   styleUrls: ['../shell/controls.css', './recognition.css'],
 })
@@ -37,6 +40,7 @@ export class Recognition {
   readonly status = signal('');
   readonly error = signal('');
   readonly result = signal<Transcript | null>(null);
+  readonly dialogue = signal<Dialogue | null>(null);
   readonly exporting = signal(false);
   private request = 0;
 
@@ -68,6 +72,7 @@ export class Recognition {
     this.tracks.set([]);
     this.catalog.set([]);
     this.result.set(null);
+    this.dialogue.set(null);
     try {
       const [tracks, catalog] = await Promise.all([
         this.draft.recognitionTracks(this.project()),
@@ -112,6 +117,7 @@ export class Recognition {
   private async read(transcriptId?: string) {
     const request = ++this.request;
     this.result.set(null);
+    this.dialogue.set(null);
     const params = this.params();
     if (!params) return;
     this.status.set('Чтение расшифровки…');
@@ -125,6 +131,47 @@ export class Recognition {
       }
       this.result.set(transcript);
       this.finish(transcript ? 'Расшифровка готова' : '');
+      if (transcript?.segments.length) this.readDialogue(transcript, request);
+    } catch (problem) {
+      if (request === this.request) this.finish('', (problem as Problem).message);
+    }
+  }
+
+  // @requirement REQ-GEN-013
+  private async readDialogue(transcript: Transcript, request: number, dialogueId?: string) {
+    const { transcriptId } = transcript;
+    try {
+      const { dialogue } = await this.bridge.call('dialogue', {
+        inputRevision: this.project().inputRevision, transcriptId, dialogueId,
+      });
+      if (request !== this.request) return;
+      if ((dialogueId && dialogueId !== dialogue?.dialogueId) ||
+        (dialogue && dialogue.transcriptId !== transcriptId)) {
+        throw new Error('Не найден сюжет для этой расшифровки.');
+      }
+      this.dialogue.set(dialogue);
+      if (dialogueId) this.finish('Сюжет восстановлен');
+    } catch (problem) {
+      if (request !== this.request) return;
+      const message = `Не удалось прочитать сюжет: ${(problem as Problem).message}`;
+      if (dialogueId) this.finish('', message);
+      else this.error.set(message);
+    }
+  }
+
+  // @requirement REQ-GEN-007
+  async generate() {
+    const transcript = this.result();
+    if (!transcript?.segments.length || this.active() || this.exporting()) return;
+    const request = ++this.request;
+    this.active.set(true);
+    this.status.set('Восстановление сюжета…');
+    this.error.set('');
+    try {
+      const { runId } = await this.bridge.call('generateDialogue', {
+        inputRevision: this.project().inputRevision, transcriptId: transcript.transcriptId,
+      });
+      if (request === this.request && this.active()) this.runId.set(runId);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
     }
@@ -133,8 +180,8 @@ export class Recognition {
   // @requirement REQ-ASR-010
   async exportCsv() {
     const transcript = this.result();
-    if (!transcript?.segments.length || this.exporting()) return;
-    const request = ++this.request;
+    if (!transcript?.segments.length || this.active() || this.exporting()) return;
+    const request = this.request;
     this.exporting.set(true);
     this.error.set('');
     this.status.set('Выгрузка CSV…');
@@ -158,6 +205,7 @@ export class Recognition {
     this.status.set('Запуск распознавания…');
     this.error.set('');
     this.result.set(null);
+    this.dialogue.set(null);
     try {
       const { runId } = await this.bridge.call('transcribe', params);
       if (this.active()) this.runId.set(runId);
@@ -173,7 +221,7 @@ export class Recognition {
     this.error.set('');
     try {
       const { accepted } = await this.bridge.call('stop', { runId });
-      if (!accepted) throw new Error('Запрос отклонён. Ожидается результат распознавания.');
+      if (!accepted) throw new Error('Запрос отклонён. Ожидается результат операции.');
     } catch (problem) {
       if (runId !== this.runId()) return;
       this.stopping.set(false);
@@ -194,8 +242,14 @@ export class Recognition {
   private receive(event: RunEvent) {
     if (!this.runId() || this.runId() !== event.runId) return;
     switch (event.event) {
-      case 'failed': return this.finish('', `${stages[event.stage] ?? event.stage}: ${event.error.message}`);
-      case 'stopped': return this.finish('Распознавание остановлено');
+      case 'failed':
+        if (event.error.code === 'transcriptUnavailable') {
+          this.dialogue.set(null);
+          this.result.set(null);
+        }
+        return this.finish('', `${stages[event.stage] ?? event.stage}: ${event.error.message}`);
+      case 'stopped': return this.finish(event.stage === 'dialogue'
+        ? 'Восстановление сюжета остановлено' : 'Распознавание остановлено');
       case 'progress': {
         const stage = stages[event.stage] ?? event.stage;
         const unit = event.stage === 'transcribe' ? ' мс' : '';
@@ -203,7 +257,18 @@ export class Recognition {
         this.status.set(stage + count);
         return;
       }
+      case 'dialogueGenerated': {
+        const transcript = this.result();
+        if (!transcript) return;
+        this.runId.set('');
+        this.status.set('Чтение сюжета…');
+        this.dialogue.set(null);
+        this.readDialogue(transcript, this.request, event.dialogueId);
+        this.transcribed.emit();
+        return;
+      }
       case 'transcribed':
+        if (this.result()) return;
         this.runId.set('');
         this.error.set('');
         this.read(event.transcriptId);

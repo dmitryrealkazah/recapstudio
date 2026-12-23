@@ -1,0 +1,5 @@
+:host { display: block; margin-bottom: 1.5rem; }
+summary { cursor: pointer; padding: .45rem 0; line-height: 1.5; }
+.chronology { margin-top: 1rem; }
+.chronology summary { color: #65e5c4; }
+blockquote { margin: .5rem 1rem; border-left: 2px solid #65e5c4; padding-left: .75rem; }

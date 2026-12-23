@@ -44,7 +44,7 @@ class Files:
         self.root = project.path.parent / "cache"
         self.prefix = f"recap-{project.project_id.hex}-"
         self.pattern = re.compile(
-            rf"({self.prefix}((?:pts|cuts|png|selection|transcript)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
+            rf"({self.prefix}((?:pts|cuts|png|selection|transcript|dialogue)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
             r"(?:\.[0-9a-f]{32}\.tmp)?"
         )
         self._slots: dict[str, int] = {}

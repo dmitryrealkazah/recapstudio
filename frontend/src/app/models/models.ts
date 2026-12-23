@@ -161,7 +161,7 @@ export class Models {
   private receive(event: RunEvent) {
     const active = this.attempt();
     if (!active || active.runId !== event.runId ||
-      event.event === 'completed' || event.event === 'transcribed') return;
+      event.event === 'completed' || event.event === 'transcribed' || event.event === 'dialogueGenerated') return;
     if (event.event === 'progress') {
       this.attempt.set({ ...active, progress: event });
       return;
