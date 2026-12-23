@@ -1,9 +1,13 @@
+import json
 import os
+import subprocess
+import sys
 import time
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from typing import Self
 from unittest.mock import Mock
 
 import pytest
@@ -196,12 +200,20 @@ def test_rejected_publication(
 def test_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
+    processes: list[subprocess.Popen[bytes]] = []
+
+    class TrackedProcess(subprocess.Popen[bytes]):
+        def __enter__(self) -> Self:
+            processes.append(self)
+            return super().__enter__()
+
+    monkeypatch.setattr(subprocess, "Popen", TrackedProcess)
     # Подменяем только тяжёлую библиотеку в окружении дочернего Python.
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     (tmp_path / "torch-1.dist-info").mkdir()
     (tmp_path / "torch/lib").mkdir(parents=True)
     (tmp_path / "faster_whisper.py").write_text("""
-import os, time
+import json, os, sys, time
 from types import SimpleNamespace
 assert os.getenv("HF_HUB_OFFLINE") == "1"
 os.write(1, b'not IPC')
@@ -212,6 +224,9 @@ class WhisperModel:
         self.model = SimpleNamespace(unload_model=lambda: None)
     def transcribe(self, path, **kwargs):
         def segments():
+            if path == 'stop':
+                with open(os.path.join(self.directory, 'worker.json'), 'w') as f:
+                    json.dump([os.getpid(), sys.prefix, sys.executable], f)
             yield SimpleNamespace(start=0, end=0.1, text='ok')
             if path == 'stop':
                 time.sleep(10)
@@ -231,6 +246,14 @@ class WhisperModel:
 
         def progress(done: int, total: int) -> None:
             if name == "stop" and done == 100:
+                # Получили запись из открытого progress именно этого исполнителя.
+                process = processes[-1]
+                assert process.poll() is None
+                assert json.loads((tmp_path / "worker.json").read_bytes()) == [
+                    process.pid,
+                    sys.prefix,
+                    sys.executable,
+                ]
                 stop.set()
 
         return recognizer.recognize(
@@ -244,5 +267,6 @@ class WhisperModel:
         run("crash")
     with pytest.raises(InterruptedError):
         run("stop")
+    assert processes[-1].returncode is not None
     assert not (tmp_path / "not-cancelled").exists()
     assert "not IPC" not in capfd.readouterr().out

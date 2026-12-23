@@ -63,8 +63,15 @@ def recognize(
     # библиотекой дескриптор не мешают дождаться самого процесса.
     with TemporaryDirectory(prefix="recap-asr-") as directory:
         root = Path(directory)
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        executable = sys.executable
+        if sys.platform == "win32":
+            # Как в multiprocessing CPython: сохраняем venv, но запускаем
+            # сам интерпретатор, а не launcher, который не владеет progress.
+            executable = getattr(sys, "_base_executable", sys.executable)
+            env["__PYVENV_LAUNCHER__"] = sys.executable
         command = [
-            sys.executable,
+            executable,
             "-m",
             "backend.generation.recognizer",
             directory,
@@ -81,7 +88,7 @@ def recognize(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1"),
+                env=env,
             ) as process,
         ):
             try:
@@ -103,6 +110,7 @@ def recognize(
             finally:
                 if process.poll() is None:
                     process.kill()
+                    process.wait()
         if (root / "error").exists():
             raise RuntimeError((root / "error").read_text(encoding="utf-8"))
         if process.returncode:
