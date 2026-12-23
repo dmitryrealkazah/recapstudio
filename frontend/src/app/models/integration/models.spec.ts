@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BRIDGE, Command, Message, Problem } from '../../../bridge';
+import { BRIDGE, Command, Message, Problem, Project, SpeechModelEntry } from '../../../bridge';
 import { testBridge } from '../../../bridge/testing';
 import { App } from '../../app';
 
@@ -17,7 +17,7 @@ const failure = { code: 'downloadFailed', stage: 'verify', message: 'Не сов
 
 afterEach(() => vi.unstubAllGlobals());
 
-async function open() {
+async function open(project?: Project) {
   vi.stubGlobal('isTauri', true);
   const commands: Command[] = [];
   let emit!: (message: Message) => void;
@@ -45,6 +45,7 @@ async function open() {
   expect(commands.map(c => c.method)).toEqual(['hello', 'recent']);
   reply({ projects: [] });
   await settle();
+  if (project) fixture.componentInstance.restore(project);
   const tab = (name: 'Модели' | 'Тестовый режим') =>
     Array.from(el.querySelectorAll<HTMLButtonElement>('header nav button'))
       .find(button => button.textContent.trim().startsWith(name))!.click();
@@ -52,12 +53,176 @@ async function open() {
   await settle();
   expect(commands.map(c => c.method)).toEqual(['hello', 'recent', 'models']);
   return {
-    commands, emit, reply, reject, settle, el,
+    commands, emit, reply, reject, settle, el, app: fixture.componentInstance,
     text: () => el.querySelector('app-models')!.textContent!,
-    action: (name: string) => el.querySelector<HTMLButtonElement>(`button[aria-label="${name} ${title}"]`)!,
+    card: (label: string) => el.querySelector<HTMLElement>(`article[aria-label="${label}"]`)!,
+    action: (name: string, label = title) =>
+      el.querySelector<HTMLButtonElement>(`button[aria-label="${name} ${label}"]`)!,
     tab,
   };
 }
+
+const whisper: SpeechModelEntry = {
+  bundleId: 'Systran/faster-whisper-large-v3', title: 'Whisper large-v3 (faster-whisper)',
+  revision: 'edaa852ec7e145841d8ffdb056a99866b5f0a478', state: 'available',
+  files: [{ filename: 'config.json', sizeBytes: 1024 }, { filename: 'model.bin', sizeBytes: 2048 }],
+};
+const giga: SpeechModelEntry = {
+  bundleId: 'ai-sage/GigaAM-v4', title: 'GigaAM-v4 RNNT',
+  revision: '9fe3ebf50c9e0cce5eed60d546938632238b6a96', state: 'available',
+  files: [
+    { filename: 'config.json', sizeBytes: 512 }, { filename: 'model.safetensors', sizeBytes: 4096 },
+    { filename: 'vad.safetensors', sizeBytes: 512 },
+  ],
+};
+const all = { ...catalog.result, speechModels: [whisper, giga] };
+
+// @verifies REQ-ASR-001
+it('показывает речь первой, считает размеры файлов и комплектов отдельно от Qwen', async () => {
+  const ui = await open();
+  ui.reply(all);
+  await ui.settle();
+  expect(Array.from(ui.el.querySelectorAll('app-models h2'), h => h.textContent))
+    .toEqual(['Распознавание речи', 'Комплекты GGUF']);
+  for (const [label, revision, total, files] of [
+    [whisper.title, whisper.revision, '3 КиБ', [['config.json', '1 КиБ'], ['model.bin', '2 КиБ']]],
+    [giga.title, giga.revision, '5 КиБ', [
+      ['config.json', '512 Б'], ['model.safetensors', '4 КиБ'], ['vad.safetensors', '512 Б'],
+    ]],
+    [title, model.revision, '5,76 ГиБ', [
+      [model.language.filename, '4,68 ГиБ'], [model.mmproj.filename, '1,08 ГиБ'],
+    ]],
+  ] as const) {
+    const card = ui.card(label);
+    expect(card.querySelector('strong')!.textContent).toBe(total);
+    expect(card.textContent).toContain(revision.slice(0, 8));
+    const details = card.querySelector('details')!;
+    expect(details.open).toBe(false);
+    details.querySelector('summary')!.click();
+    expect(details.open).toBe(true);
+    expect(Array.from(details.querySelectorAll('.file'), row =>
+      Array.from(row.children, cell => cell.textContent))).toEqual(files);
+    expect(ui.action('Скачать', label).disabled).toBe(false);
+  }
+  expect(ui.commands).toHaveLength(3);
+});
+
+// @verifies REQ-ASR-002
+// @verifies REQ-ASR-004
+it.each([whisper, giga])('устанавливает только $title и ждёт подтверждения каталога', async selected => {
+  const ui = await open();
+  const other = selected.bundleId === giga.bundleId ? whisper : giga;
+  const { bundleId, revision, title: label } = selected;
+  ui.reply(all);
+  await ui.settle();
+  ui.action('Скачать', label).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'download', params: { bundleId, revision } });
+  ui.reply(receipt.result);
+  const total = selected.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+  const step = { ...progress, filename: selected.files[1].filename, current: total / 2, total };
+  ui.emit(step);
+  await ui.settle();
+  expect(ui.card(label).textContent).toContain('50%');
+  for (const idle of [other.title, title]) {
+    expect(ui.card(idle).querySelector('progress')).toBeNull();
+    expect(ui.action('Скачать', idle).disabled).toBe(true);
+  }
+  ui.emit({ ...step, stage: 'verify', current: total });
+  await ui.settle();
+  expect(ui.card(label).textContent).toContain('Проверка');
+  expect(ui.card(label).textContent).toContain('100%');
+  ui.emit(downloaded);
+  await ui.settle();
+  expect(ui.text()).not.toContain('Файлы проверены');
+  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'recent', 'models', 'download', 'models']);
+  ui.reply({ ...all, speechModels: [other, { ...selected, state: 'downloaded' }] });
+  await ui.settle();
+  expect(ui.card(label).textContent).toContain('Файлы проверены');
+  expect(ui.action('Скачать', label)).toBeNull();
+  expect(ui.action('Скачать', other.title).disabled).toBe(false);
+  expect(ui.action('Скачать').disabled).toBe(false);
+});
+
+// @verifies REQ-ASR-003
+// @verifies REQ-ASR-004
+it('после восстановления отменяет загрузку, показывает сбой VAD только у GigaAM и позволяет повторить', async () => {
+  const ui = await open();
+  const params = { bundleId: giga.bundleId, revision: giga.revision };
+  const damaged = { ...all, speechModels: [whisper, { ...giga, state: 'damaged' }] };
+  ui.reply({ ...damaged, activeDownload: { ...params, ...receipt.result } });
+  await ui.settle();
+  ui.action('Отменить', giga.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'stop', params: receipt.result });
+  ui.reply({ ...receipt.result, accepted: true });
+  ui.emit({ ...downloaded, event: 'stopped' });
+  await ui.settle();
+  ui.reply(damaged);
+  await ui.settle();
+  expect(ui.card(giga.title).textContent).toContain('Загрузка отменена');
+  ui.action('Скачать заново', giga.title).click();
+  await ui.settle();
+  ui.reply({ runId: 'd2' });
+  const message = 'Не совпадает SHA-256: vad.safetensors';
+  ui.emit({ ...downloaded, runId: 'd2', event: 'failed', error: { ...failure, message } });
+  await ui.settle();
+  ui.reply(damaged);
+  await ui.settle();
+  expect(ui.card(giga.title).querySelector('[role=alert]')!.textContent).toContain(message);
+  expect(ui.card(whisper.title).textContent).not.toContain(message);
+  expect(ui.card(title).textContent).not.toContain(message);
+  ui.action('Повторить', giga.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'download', params });
+  ui.reply({ runId: 'd3' });
+  ui.emit({ ...downloaded, runId: 'd2' });
+  await ui.settle();
+  expect(ui.action('Отменить', giga.title).disabled).toBe(false);
+  ui.emit({ ...downloaded, runId: 'd3' });
+  await ui.settle();
+  ui.reply({ ...all, speechModels: [whisper, { ...giga, state: 'downloaded' }] });
+  await ui.settle();
+  expect(ui.card(giga.title).textContent).toContain('Файлы проверены');
+  expect(ui.text()).not.toContain(message);
+});
+
+// @verifies REQ-ASR-005
+it('при открытии из проекта читает общую установку и не меняет параметры подбора планов', async () => {
+  const project: Project = {
+    mode: 'narration', readingSpeed: 15, lineLimit: 42, audioStream: null, allowSilent: false,
+    name: 'Эпизод', path: 'D:\\Проект', inputRevision: 'v1', radiusSeconds: 4,
+    film: '', csv: '', voiceDir: '', unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
+    analysis: {
+      model: { bundle_id: model.bundleId, revision: model.revision },
+      sampling: 'dense', image_long_side_px: 512, images_per_shot: 3, max_images_per_request: 12,
+      context_tokens: 8192, reply_tokens: 1536, temperature: 0, top_p: 0.9, seed: 1,
+    },
+  };
+  const original = structuredClone(project.analysis);
+  const ui = await open(project);
+  expect(ui.commands.at(-1)!.params).toEqual({});
+  const installed = { ...whisper, state: 'downloaded' };
+  ui.reply({ ...all, speechModels: [installed, giga] });
+  await ui.settle();
+  expect(ui.card(whisper.title).textContent).toContain('Файлы проверены');
+  ui.action('Скачать', giga.title).click();
+  await ui.settle();
+  ui.reply(receipt.result);
+  ui.emit(downloaded);
+  await ui.settle();
+  ui.reply({ ...all, speechModels: [installed, { ...giga, state: 'damaged' }] });
+  await ui.settle();
+  expect(ui.card(giga.title).textContent).toContain('Файлы повреждены');
+  expect(ui.action('Скачать заново', giga.title).disabled).toBe(false);
+  expect(ui.card(whisper.title).textContent).toContain('Файлы проверены');
+  ui.el.querySelector<HTMLButtonElement>('.back')!.click();
+  await ui.settle();
+  expect(ui.app.screen()).toBe('projects');
+  expect(ui.app.analysis.value()).toEqual(original);
+  expect(ui.app.dirty()).toBe(false);
+  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'recent', 'models', 'download', 'models']);
+});
 
 // @verifies REQ-MDL-001
 // @verifies REQ-MDL-003

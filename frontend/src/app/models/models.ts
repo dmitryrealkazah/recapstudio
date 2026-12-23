@@ -1,6 +1,6 @@
 import { Component, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, ModelEntry, Operations, Problem, RunEvent } from '../../bridge';
+import { BRIDGE, ModelEntry, Operations, Problem, RunEvent, SpeechModelEntry } from '../../bridge';
 
 type Selection = Operations['download'][0];
 type Progress = Extract<RunEvent, { event: 'progress' }>;
@@ -15,14 +15,37 @@ function key(model: Selection) {
   return `${model.bundleId}@${model.revision}`;
 }
 
-function describe(model: ModelEntry) {
+function qwen(model: ModelEntry) {
   const parts = model.language.filename.match(/^Qwen3VL-(\w+)-Instruct-(\w+)\.gguf$/);
   const vision = model.mmproj.filename.match(/-(\w+)\.gguf$/);
   return {
-    ...model, key: key(model),
+    ...model, files: [model.language, model.mmproj],
     title: parts ? `Qwen3-VL Instruct ${parts[1]} ${parts[2]}` : model.language.filename,
     vision: vision ? `mmproj ${vision[1]}` : model.mmproj.filename,
   };
+}
+
+// @requirement REQ-ASR-001
+function describe(entry: ModelEntry | SpeechModelEntry) {
+  const model = 'files' in entry ? { ...entry, vision: undefined } : qwen(entry);
+  return {
+    ...model, key: key(model),
+    sizeBytes: model.files.reduce((sum, file) => sum + file.sizeBytes, 0),
+  };
+}
+
+function groups(models: ModelEntry[], speech: SpeechModelEntry[]) {
+  const result = [{
+    title: 'Комплекты GGUF',
+    hint: 'Оба комплекта проверены с llama.cpp b13604. Выберите модель в параметрах проекта.',
+    cards: models.map(describe),
+  }];
+  if (speech.length) result.unshift({
+    title: 'Распознавание речи',
+    hint: 'Каждый комплект можно скачать отдельно. Скачивание не запускает распознавание.',
+    cards: speech.map(describe),
+  });
+  return result;
 }
 
 const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
@@ -35,13 +58,12 @@ const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 export class Models {
   private readonly bridge = inject(BRIDGE);
   private request = 0;
-  readonly catalog = signal<ReturnType<typeof describe>[]>([]);
+  readonly catalog = signal(groups([], []));
   readonly loading = signal(false);
   readonly catalogError = signal('');
   readonly disconnected = signal('');
   readonly attempt = signal<Attempt | undefined>(undefined);
-  readonly failures = signal<Record<string, string>>({});
-  readonly cancelled = signal('');
+  readonly outcomes = signal<Record<string, { error: string } | 'cancelled' | undefined>>({});
 
   constructor() {
     this.bridge.events$.pipe(takeUntilDestroyed()).subscribe({
@@ -64,29 +86,28 @@ export class Models {
     return Math.floor(current * 100 / total);
   }
 
-  active(model: ModelEntry) {
+  active(model: Selection) {
     const attempt = this.attempt();
     return attempt && key(attempt) === key(model) ? attempt : undefined;
   }
 
   // @requirement REQ-MDL-003
+  // @requirement REQ-ASR-005
   async refresh() {
     const active = this.attempt();
     if (this.disconnected() || (active && !active.runId)) return;
     const request = ++this.request;
     this.loading.set(true);
     try {
-      const { models, activeDownload } = await this.bridge.call('models', {});
+      const { models, speechModels = [], activeDownload } = await this.bridge.call('models', {});
       if (request !== this.request || this.disconnected()) return;
-      const failures = { ...this.failures() };
-      for (const model of models) {
-        if (model.state !== 'downloaded') continue;
-        const id = key(model);
-        delete failures[id];
-        if (this.cancelled() === id) this.cancelled.set('');
+      const outcomes = { ...this.outcomes() };
+      for (const model of [...models, ...speechModels]) {
+        if (model.state === 'downloaded') delete outcomes[key(model)];
       }
-      this.failures.set(failures);
-      this.catalog.set(models.map(describe));
+      if (activeDownload) delete outcomes[key(activeDownload)];
+      this.outcomes.set(outcomes);
+      this.catalog.set(groups(models, speechModels));
       this.catalogError.set('');
       if (activeDownload?.runId !== this.attempt()?.runId) {
         this.attempt.set(activeDownload);
@@ -101,13 +122,13 @@ export class Models {
   }
 
   // @requirement REQ-MDL-001
-  async download(model: ModelEntry) {
+  // @requirement REQ-ASR-002
+  async download(model: ReturnType<typeof describe>) {
     if (this.attempt() || this.loading() || this.disconnected() || this.catalogError()
         || model.state === 'downloaded') return;
     const { bundleId, revision } = model;
     this.attempt.set({ bundleId, revision });
-    this.cancelled.set('');
-    this.failures.update(errors => ({ ...errors, [key(model)]: '' }));
+    this.outcomes.update(results => ({ ...results, [key(model)]: undefined }));
     try {
       const { runId } = await this.bridge.call('download', { bundleId, revision });
       if (!this.disconnected()) this.attempt.set({ bundleId, revision, runId });
@@ -115,7 +136,7 @@ export class Models {
       if (this.disconnected()) return;
       const problem = error as Problem;
       this.attempt.set(undefined);
-      this.failures.update(errors => ({ ...errors, [key(model)]: problem.message }));
+      this.outcomes.update(results => ({ ...results, [key(model)]: { error: problem.message } }));
       if (problem.code === 'busy') this.refresh();
     }
   }
@@ -136,6 +157,7 @@ export class Models {
     }
   }
 
+  // @requirement REQ-ASR-003
   private receive(event: RunEvent) {
     const active = this.attempt();
     if (!active || active.runId !== event.runId || event.event === 'completed') return;
@@ -144,10 +166,10 @@ export class Models {
       return;
     }
     this.attempt.set(undefined);
-    if (event.event === 'stopped') this.cancelled.set(key(active));
-    this.failures.update(errors => ({
-      ...errors, [key(active)]: event.event === 'failed' ? event.error.message : '',
-    }));
+    // @requirement REQ-ASR-004
+    const outcome = event.event === 'failed' ? { error: event.error.message }
+      : event.event === 'stopped' ? 'cancelled' : undefined;
+    this.outcomes.update(results => ({ ...results, [key(active)]: outcome }));
     this.refresh();
   }
 }
