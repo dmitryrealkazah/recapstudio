@@ -104,6 +104,7 @@ def test_silent_action_and_overlapping_speech_to_final_script(tmp_path: Path) ->
         assert body["temperature"] == 0 and body["max_tokens"] == 2048
         system, user = body["messages"]
         assert "от третьего лица" in system["content"]
+        assert "даже если их не видно на экране" in system["content"]
         context, *pictures = user["content"]
         assert "<|im_end|>" not in context["text"]
         data = json.loads(context["text"])
@@ -124,13 +125,16 @@ def test_silent_action_and_overlapping_speech_to_final_script(tmp_path: Path) ->
         assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"]
         events = fmt["json_schema"]["schema"]["properties"]["events"]
         assert "minItems" not in events
+        assert events["maxItems"] == 4
         item = events["items"]
+        assert item["properties"]["text"]["maxLength"] == 180
         assert not item["additionalProperties"] and item["required"] == [
             "text",
             "sourceIds",
         ]
         refs = item["properties"]["sourceIds"]
         assert refs["minItems"] == 1
+        assert refs["maxItems"] == min(4, size + len(data["speech"]))
         assert refs["items"]["enum"] == [f"F{j + 1}" for j in range(size)] + list(
             data["speech"]
         )
@@ -185,6 +189,96 @@ def test_mixed_action_uses_frame_time_in_context_and_script() -> None:
     assert json.loads(following[1]["content"][0]["text"])["previous"] == second
     items = json.loads(script[1]["content"].split("\n\n")[0])["items"]
     assert list(items.items()) == [("e1", first), ("e2", second)]
+
+
+# @verifies REQ-GEN-005
+# @verifies REQ-GEN-011
+def test_long_episode_recovers_from_repeated_length_without_partial_events() -> None:
+    transcript = _speech()
+    transcript["segments"] = []
+    groups = []
+    for i in range(300):
+        start = i * 13968
+        frames = tuple(
+            StoryFrame(f"f{i}_{j}", start + 800 + 1700 * j, b"png") for j in range(8)
+        )
+        phrases = tuple(
+            Segment(
+                segmentId=f"s{i}_{j}",
+                startMs=start + t,
+                endMs=start + t + 500,
+                text="Пора.",
+            )
+            for j, t in enumerate((1000, 9000))
+        )
+        transcript["segments"].extend(phrases)
+        groups.append(StoryBatch(frames, phrases, start, start + 13968))
+
+    sizes: list[int] = []
+    script_ids: list[str] = []
+
+    def request(path: str, payload: bytes) -> dict[str, object]:
+        body = json.loads(payload)
+        system, user = body["messages"]
+        content = user["content"]
+        if isinstance(content, str):
+            ids = list(json.loads(content.split("\n\n")[0])["items"])
+            script_ids.extend(ids)
+            return _answer(lines=[{"text": "Они отправились в путь.", "eventIds": ids}])
+        context = json.loads(content[0]["text"])
+        start = context["speech"]["S1"]["startMs"] - 1000
+        size = len(content) // 2
+        sizes.append(size)
+        if size == 8 and (
+            start == 139680
+            or (start < 7 * 13968 and "Исправь ответ" not in system["content"])
+        ):
+            # Даже валидный JSON при length не должен попасть в хронологию.
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": '{"events":[{"text":"Обрыв.","sourceIds":["F1"]}]}'
+                        },
+                    }
+                ]
+            }
+        if size == 4:
+            assert list(context["speech"]) == ["S1"]
+            if start == 139680:
+                return _answer(
+                    events=[{"text": "Она встала.", "sourceIds": ["F4", "S1"]}]
+                )
+            assert context["previous"] == "Она встала."
+            return _answer(events=[{"text": "Она ушла.", "sourceIds": ["S1", "F1"]}])
+        return _answer(
+            events=[
+                {"text": "Они шли.", "sourceIds": ["F1"]},
+                {"text": "Они шли.", "sourceIds": ["F1", "F2", "S1"]},
+            ]
+        )
+
+    progress = Mock()
+    with (
+        patch.object(
+            visual_story, "story_batches", return_value=nullcontext((300, iter(groups)))
+        ),
+        patch.object(Server, "_start"),
+        patch.object(Server, "_request", side_effect=request),
+    ):
+        result = visual_story.generate_visual_story(
+            Mock(), transcript, Event(), progress
+        )
+    assert sizes == [8] * 19 + [4, 4] + [8] * 289
+    assert script_ids == [f"e{i}" for i in range(1, 302)]
+    assert len(result["events"]) == 301
+    assert all(e["text"] != "Обрыв." for e in result["events"])
+    left, right = result["events"][10:12]
+    assert left["segmentIds"] == ["s10_0"] and left["frames"][0]["frameId"] == "f10_3"
+    assert right["segmentIds"] == ["s10_1"] and right["frames"][0]["frameId"] == "f10_4"
+    assert progress.call_args_list[:300] == [call(i, 600) for i in range(1, 301)]
+    progress.assert_called_with(600, 600)
 
 
 # @verifies REQ-GEN-002

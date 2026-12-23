@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from itertools import permutations
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -62,6 +63,140 @@ def test_cancel_before_retry() -> None:
     with pytest.raises(Cancelled):
         visual_story._analyse(server, stop, _group(), [])
     server.chat.assert_called_once()
+
+
+def _eight_frames() -> StoryBatch:
+    return StoryBatch(
+        tuple(StoryFrame(f"f{i}", i * 1000, b"png") for i in range(8)), (), 0, 8000
+    )
+
+
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"text": "Он вошёл.", "sourceIds": ["F1"]}] * 5,
+        [{"text": "я" * 181, "sourceIds": ["F1"]}],
+        [{"text": "Он вошёл.", "sourceIds": ["F1", "F2", "F3", "F4", "F5"]}],
+        [
+            {"text": "Он вошёл.", "sourceIds": ["F1"]},
+            {"text": "Он вошёл.", "sourceIds": ["F9"]},
+        ],
+    ],
+)
+def test_invalid_rows_not_hidden_by_merging(rows: object) -> None:
+    server = Mock()
+    server.chat.return_value = _reply(json.dumps({"events": rows}))
+    events: list[StoryEvent] = []
+    with pytest.raises(ServerError):
+        visual_story._analyse(server, Event(), _eight_frames(), events)
+    assert server.chat.call_count == 2 and not events
+
+
+# @verifies REQ-GEN-005
+def test_exact_repetitions_keep_all_valid_sources_at_limits() -> None:
+    server = Mock()
+    group = _eight_frames()
+    group.segments = (Segment(segmentId="s99", startMs=0, endMs=2000, text="Здесь!"),)
+    text = "я" * 180
+    server.chat.return_value = _reply(
+        json.dumps(
+            {
+                "events": [
+                    {"text": text, "sourceIds": ["F6", "F5", "F4", "S1"]},
+                    {"text": "Он вошёл.", "sourceIds": ["F3"]},
+                    {"text": text, "sourceIds": ["F4", "F2", "F1", "S1"]},
+                    {"text": "Она вошла.", "sourceIds": ["F7"]},
+                ]
+            }
+        )
+    )
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), group, events)
+    assert [e["text"] for e in events] == [text, "Он вошёл.", "Она вошла."]
+    assert events[0]["segmentIds"] == ["s99"]
+    assert [f["frameId"] for f in events[0]["frames"]] == ["f0", "f1", "f3", "f4", "f5"]
+
+
+# @verifies REQ-GEN-005
+@pytest.mark.parametrize("speech", [[], ["S1"]])
+def test_open_close_open_preserves_repeated_action(speech: list[str]) -> None:
+    server = Mock()
+    group = _eight_frames()
+    group.segments = (Segment(segmentId="s99", startMs=0, endMs=5000, text="Пора."),)
+    opened, closed = "Он открыл дверь.", "Он закрыл дверь."
+    server.chat.return_value = _reply(
+        json.dumps(
+            {
+                "events": [
+                    {"text": opened, "sourceIds": ["F1", *speech]},
+                    {"text": closed, "sourceIds": ["F3"]},
+                    {"text": opened, "sourceIds": ["F5", *speech]},
+                ]
+            }
+        )
+    )
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), group, events)
+    assert [e["text"] for e in events] == [opened, closed, opened]
+    assert [e["frames"][0]["frameId"] for e in events] == ["f0", "f2", "f4"]
+
+
+# @verifies REQ-GEN-011
+def test_only_speech_duplicates_share_a_segment_without_a_frame() -> None:
+    text = "Кто-то сообщил об отъезде."
+    reply = _reply(
+        json.dumps(
+            {
+                "events": [
+                    {"text": text, "sourceIds": refs}
+                    for refs in (["S1"], ["S1", "S2"], ["S3"], ["S1", "F1"])
+                ]
+            }
+        )
+    )
+    assert visual_story._read(reply, ["F1", "S1", "S2", "S3"]) == [
+        (text, ["S1", "S2"]),
+        (text, ["S3"]),
+        (text, ["F1", "S1"]),
+    ]
+
+
+# @verifies REQ-GEN-005
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+@pytest.mark.parametrize("prefix", ["F", "S"])
+def test_bridge_merges_all_matching_sources(
+    order: tuple[int, ...], prefix: str
+) -> None:
+    text = "Он открыл дверь."
+    ids = [f"{prefix}1", f"{prefix}2"]
+    sources = [ids[:1], ids[1:], ids]
+    rows = [{"text": text, "sourceIds": sources[i]} for i in order]
+    reply = _reply(json.dumps({"events": rows}))
+    assert visual_story._read(reply, ids) == [(text, ids)]
+
+
+def test_cancel_on_second_length_prevents_split() -> None:
+    server = Mock()
+    stop = Event()
+
+    def truncate(_: object) -> dict[str, object]:
+        if server.chat.call_count == 2:
+            stop.set()
+        return {"choices": [{"finish_reason": "length"}]}
+
+    server.chat.side_effect = truncate
+    with pytest.raises(Cancelled):
+        visual_story._analyse(server, stop, _eight_frames(), [])
+    assert server.chat.call_count == 2
+
+
+def test_persistent_length_stops_at_one_frame() -> None:
+    server = Mock()
+    server.chat.return_value = {"choices": [{"finish_reason": "length"}]}
+    with pytest.raises(ServerError, match="Ответ оборван"):
+        visual_story._analyse(server, Event(), _eight_frames(), [])
+    assert server.chat.call_count == 8  # две попытки на 8, 4, 2 и 1 кадр
 
 
 # @verifies REQ-GEN-005
