@@ -1,19 +1,35 @@
-<h3>По диалогам</h3>
-<p>Черновик пересказа. Раскройте реплику, чтобы сверить события и исходные фразы.</p>
-@for (line of script(); track $index) {
-  <details>
-    <summary>{{ line.text }}</summary>
-    @for (event of line.events; track event.eventId) {
-      <p>{{ event.eventId }} · {{ event.start / 1000 }} — {{ event.end / 1000 }} с · {{ event.text }}</p>
+<h3>{{ story().mode === 'multimodal' ? 'Диалоги и видеоряд' : 'По диалогам' }}</h3>
+<p>Черновик пересказа. Раскройте реплику, чтобы сверить события и источники.</p>
+<ng-template #evidence let-event>
+  <article>
+    <strong>{{ event.origin }}</strong>
+    <p>{{ event.eventId }} · {{ event.start / 1000 }} — {{ event.end / 1000 }} с · {{ event.text }}</p>
+    <div class="references">
       @for (segment of event.source; track segment.segmentId) {
-        <blockquote>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с · {{ segment.text }}</blockquote>
+        <div class="phrase">
+          <small>{{ segment.segmentId }}</small>
+          <blockquote>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с · {{ segment.text }}</blockquote>
+        </div>
       }
-    }
-  </details>
-}
+      @for (frame of event.frames; track frame.frameId) {
+        <span>{{ frame.frameId }} · {{ frame.timecode }}</span>
+      }
+    </div>
+  </article>
+</ng-template>
+<div class="script">
+  @for (line of script(); track $index) {
+    <details>
+      <summary>{{ line.text }}</summary>
+      @for (event of line.events; track event.eventId) {
+        <ng-container *ngTemplateOutlet="evidence; context: { $implicit: event }" />
+      }
+    </details>
+  }
+</div>
 <details class="chronology">
   <summary>Хронология · Событий: {{ chronology().length }}</summary>
   @for (event of chronology(); track event.eventId) {
-    <p>{{ event.eventId }} · {{ event.start / 1000 }} — {{ event.end / 1000 }} с · {{ event.text }}</p>
+    <ng-container *ngTemplateOutlet="evidence; context: { $implicit: event }" />
   }
 </details>

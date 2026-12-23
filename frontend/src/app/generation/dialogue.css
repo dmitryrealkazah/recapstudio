@@ -1,4 +1,13 @@
 :host { display: block; margin-bottom: 1.5rem; }
+article { padding: .8rem 0; border-top: 1px solid #333c49; }
+strong { color: #65e5c4; font-size: .85rem; }
+article p { margin: .4rem 0; }
+.script { max-height: 45vh; overflow: auto; }
+.phrase { display: flex; align-items: baseline; }
+.phrase small { max-width: 25%; }
+.references { max-height: 10rem; overflow: auto; line-height: 1.5; color: #bac8d8; }
+.references span { display: inline-block; font-size: .85rem; font-variant-numeric: tabular-nums;
+  background: #11161c; border-radius: .35rem; padding: .2rem .5rem; margin: .15rem .4rem .15rem 0; }
 summary { cursor: pointer; padding: .45rem 0; line-height: 1.5; }
 .chronology { margin-top: 1rem; }
 .chronology summary { color: #65e5c4; }

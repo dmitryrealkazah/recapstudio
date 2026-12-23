@@ -51,10 +51,14 @@ type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
 type Recognition = Model & Revision & { streamIndex: number };
-type DialogueSource = Revision & { transcriptId: string };
+export type DialogueMode = 'dialogue' | 'multimodal';
+type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode };
 export type Dialogue = {
-  dialogueId: string; transcriptId: string;
-  events: { eventId: string; segmentIds: string[]; text: string }[];
+  dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number;
+  events: {
+    eventId: string; segmentIds: string[]; text: string;
+    frames?: { frameId: string; timeMs: number }[];
+  }[];
   lines: { eventIds: string[]; text: string }[];
 };
 export type Transcript = Model & {

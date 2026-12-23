@@ -83,6 +83,109 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
   return { app, project, root, calls, click, choose, fields, button, reply, emit: (m: Message) => send(m) };
 }
 
+const legacy = {
+  transcriptId: 'result', dialogueId: 'old',
+  events: [{ eventId: 'e1', segmentIds: ['s1'], text: 'Приветствие.' }],
+  lines: [{ eventIds: ['e1'], text: 'Друг поздоровался.' }],
+};
+const visual = {
+  transcriptId: 'result', dialogueId: 'visual', mode: 'multimodal', elapsedMs: 12500,
+  events: [{ eventId: 'e2', segmentIds: [], frames: [{ frameId: 'f1', timeMs: 201 }], text: 'Взмах.' }],
+  lines: [{ eventIds: ['e2'], text: 'Друг помахал рукой.' }],
+};
+const visualParams = { inputRevision: 'input', transcriptId: 'result', mode: 'multimodal' };
+
+// @verifies REQ-GEN-016
+// @verifies REQ-GEN-007
+it('без расчёта сравнивает старый сюжет без замера с видеорядом, изолирует способы и модели', async () => {
+  const { root, choose, click, calls, reply, button } = await setup([first, second], 'narration', false, true);
+  choose(0, '7');
+  choose(1, 'giga@v2');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(1));
+  reply(calls('transcript')[0], { transcript });
+  const read = async (index: number) => {
+    await vi.waitFor(() => expect(calls('dialogue')[index]).toBeDefined());
+    return calls('dialogue')[index];
+  };
+  reply(await read(0), { dialogue: legacy });
+  await vi.waitFor(() => expect(root.textContent).toContain('Друг поздоровался.'));
+  expect(button('Только диалоги').getAttribute('aria-pressed')).toBe('true');
+  expect(root.textContent).toContain('По диалогам');
+  expect(root.textContent).toContain('Время неизвестно');
+  click('Диалоги и видеоряд');
+  expect(root.textContent).not.toContain('Друг поздоровался.');
+  const wrong = await read(1);
+  expect(wrong.params).toEqual(visualParams);
+  reply(wrong, { dialogue: legacy });
+  await vi.waitFor(() => expect(root.textContent).toContain('Не удалось прочитать сюжет'));
+  expect(root.querySelector('app-dialogue')).toBeNull();
+  click('Только диалоги');
+  const late = await read(2);
+  expect(root.querySelector('app-dialogue')).toBeNull();
+  click('Диалоги и видеоряд');
+  reply(await read(3), { dialogue: { ...visual, events: [{ ...visual.events[0], frames: [] }] } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Некорректные ссылки'));
+  expect(root.querySelector('app-dialogue')).toBeNull();
+  click('Диалоги и видеоряд');
+  reply(await read(4), { dialogue: visual });
+  reply(late, { dialogue: { ...legacy, elapsedMs: 99000 } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Друг помахал рукой.'));
+  expect(root.querySelector('.modes')?.textContent).toContain('Событий: 1 · 12.5 с');
+  expect(root.textContent).toContain('Время неизвестно');
+  click('Только диалоги');
+  const otherModel = await read(5);
+  choose(1, 'whisper@v1');
+  reply(otherModel, { dialogue: legacy });
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript: { ...transcript, ...first, transcriptId: 'empty', segments: [] } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Речь не обнаружена'));
+  expect(root.querySelector('.modes')).toBeNull();
+  expect(root.querySelector('app-dialogue')).toBeNull();
+  expect(calls('dialogue')).toHaveLength(6);
+  expect(calls('generateDialogue')).toHaveLength(0);
+  expect(calls('transcribe')).toHaveLength(0);
+});
+
+// @verifies REQ-GEN-016
+it('запускает видеоряд, сохраняет результат при остановке и ошибке, выгружает исходную речь', async () => {
+  const { root, choose, click, calls, emit, reply, button } = await setup([second], 'narration', false, true);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  reply(calls('dialogue')[0], { dialogue: null });
+  click('Диалоги и видеоряд');
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(2));
+  reply(calls('dialogue')[1], { dialogue: null });
+  await vi.waitFor(() => expect(root.querySelectorAll('.modes small')[1].textContent).toContain('Нет сохранённого'));
+  const run = async () => {
+    click('Восстановить сюжет');
+    await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+    expect(button('Только диалоги').disabled).toBe(true);
+    expect(calls('generateDialogue').at(-1)?.params).toEqual(visualParams);
+    return { type: 'event', stage: 'dialogue', runId: `d${calls('generateDialogue').length}` } as const;
+  };
+  const event = await run();
+  emit({ ...event, event: 'progress', current: 2, total: 5 });
+  await vi.waitFor(() => expect(root.textContent).toContain('Подготовка кадров и анализ · 2 из 5'));
+  emit({ ...event, event: 'dialogueGenerated', dialogueId: 'visual' });
+  await vi.waitFor(() => expect(calls('dialogue')[2]?.params).toEqual({ ...visualParams, dialogueId: 'visual' }));
+  reply(calls('dialogue')[2], { dialogue: visual });
+  await vi.waitFor(() => expect(root.textContent).toContain('Друг помахал рукой.'));
+  const stopped = await run();
+  click('Остановить');
+  await vi.waitFor(() => expect(calls('stop')[0]?.params).toEqual({ runId: stopped.runId }));
+  emit({ ...stopped, event: 'stopped' });
+  await vi.waitFor(() => expect(root.textContent).toContain('Восстановление сюжета остановлено'));
+  expect(root.textContent).toContain('Друг помахал рукой.');
+  emit({ ...await run(), event: 'failed', error: { code: 'dialogueFailed', stage: 'dialogue', message: 'Сбой кадров' } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Сбой кадров'));
+  expect(root.textContent).toContain('Друг помахал рукой.');
+  click('Выгрузить CSV');
+  await vi.waitFor(() => expect(calls('exportTranscript')[0]?.params)
+    .toEqual({ inputRevision: 'input', transcriptId: 'result' }));
+});
+
 // @verifies REQ-GEN-007
 // @verifies REQ-GEN-013
 it('восстанавливает выбранный сюжет, при возврате только читает и отбрасывает поздний ответ', async () => {
@@ -92,6 +195,12 @@ it('восстанавливает выбранный сюжет, при воз�
   reply(calls('transcript')[1], { transcript });
   const source = { inputRevision: 'input', transcriptId: 'result' };
   await vi.waitFor(() => expect(calls('dialogue')[0]?.params).toEqual(source));
+  // @verifies REQ-GEN-016
+  expect(button('Восстановить сюжет').disabled).toBe(true);
+  button('Восстановить сюжет').click();
+  expect(calls('generateDialogue')).toHaveLength(0);
+  reply(calls('dialogue')[0], { dialogue: legacy });
+  await vi.waitFor(() => expect(root.textContent).toContain('Друг поздоровался.'));
   const dialogue = {
     transcriptId: 'result', dialogueId: 'new',
     events: [{ eventId: 'e1', segmentIds: ['s1'], text: 'Звучит приветствие.' }],
@@ -109,6 +218,7 @@ it('восстанавливает выбранный сюжет, при воз�
   await vi.waitFor(() => expect(calls('stop')[0]?.params).toEqual({ runId: 'd1' }));
   emit({ ...event, event: 'stopped' });
   await vi.waitFor(() => expect(root.textContent).toContain('Восстановление сюжета остановлено'));
+  expect(root.textContent).toContain('Друг поздоровался.');
   click('Восстановить сюжет');
   await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
   emit({ ...event, event: 'dialogueGenerated', dialogueId: 'late' });
@@ -116,8 +226,8 @@ it('восстанавливает выбранный сюжет, при воз�
   emit({ ...event, runId: 'd2', event: 'dialogueGenerated', dialogueId: 'new' });
   await vi.waitFor(() => expect(calls('dialogue')[1]?.params).toEqual({ ...source, dialogueId: 'new' }));
   reply(calls('dialogue')[1], { dialogue });
-  reply(calls('dialogue')[0], { dialogue: null });
   await vi.waitFor(() => expect(root.textContent).toContain('Герои здороваются.'));
+  expect(root.textContent).not.toContain('Друг поздоровался.');
   expect(root.textContent).not.toContain('отклонён');
   expect(calls('cache')).toHaveLength(1);
   click('Материалы');

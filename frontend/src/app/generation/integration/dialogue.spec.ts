@@ -3,6 +3,40 @@ import { expect, it } from 'vitest';
 import { Dialogue, Transcript } from '../../../bridge';
 import { DialogueView } from '../dialogue';
 
+// @verifies REQ-GEN-004
+// @verifies REQ-GEN-016
+it('показывает в реплике и хронологии немое действие и границы всех источников', () => {
+  const fixture = TestBed.createComponent(DialogueView);
+  fixture.componentRef.setInput('transcript', {
+    segments: [{ segmentId: 's1', startMs: 2000, endMs: 4000, text: 'Уезжаем.' }],
+  });
+  fixture.componentRef.setInput('story', {
+    mode: 'multimodal',
+    events: [
+      { eventId: 'e3', segmentIds: [], text: 'Подмена конвертов.',
+        frames: [{ frameId: 'f3', timeMs: 3723004 }] },
+      { eventId: 'e1', segmentIds: ['s1'], text: 'Герои выходят.',
+        frames: [{ frameId: 'f2', timeMs: 5000 }, { frameId: 'f1', timeMs: 700 }] },
+      { eventId: 'e2', segmentIds: ['s1'], text: 'Говорят об отъезде.' },
+    ],
+    lines: [{ eventIds: ['e1', 'e2', 'e3'], text: 'Перед отъездом меняют конверты.' }],
+  });
+  fixture.detectChanges();
+  const root: HTMLElement = fixture.nativeElement;
+  expect(root.querySelector('h3')?.textContent).toBe('Диалоги и видеоряд');
+  for (const section of ['.script', '.chronology']) {
+    const articles = root.querySelectorAll(`${section} article`);
+    expect(Array.from(articles, a => a.querySelector('strong')?.textContent))
+      .toEqual(['Речь и кадры', 'Речь', 'Кадры']);
+    expect(articles[0].textContent).toContain('0.7 — 5 с');
+    expect(articles[0].textContent).toContain('2 — 4 с · Уезжаем.');
+    expect(articles[0].textContent).toContain('f1 · 00:00:00.700');
+    expect(articles[2].textContent).toContain('Подмена конвертов.');
+    expect(articles[2].textContent).toContain('f3 · 01:02:03.004');
+    expect(articles[2].querySelector('blockquote')).toBeNull();
+  }
+});
+
 // @verifies REQ-GEN-005
 // @verifies REQ-GEN-011
 it('связывает реплику с исходными фразами, включая конец серии, но показывает и пропущенные события', () => {

@@ -50,12 +50,34 @@
 @if (result(); as transcript) {
   <section>
     @if (transcript.segments.length) {
+      <h2>Способ восстановления сюжета</h2>
+      <div class="modes" role="group" aria-label="Способ восстановления сюжета">
+        @for (option of modes; track option.id) {
+          <div>
+            <button [attr.aria-pressed]="mode() === option.id" [disabled]="active() || exporting()"
+                    (click)="selectMode(option.id)">{{ option.label }}</button>
+            @let saved = stories()[option.id];
+            <small>
+              @if (saved) {
+                Событий: {{ saved.events.length }} ·
+                {{ saved.elapsedMs == null ? 'Время неизвестно' : saved.elapsedMs / 1000 + ' с' }}
+              } @else if (saved === null) {
+                Нет сохранённого сюжета
+              } @else if (mode() !== option.id) {
+                Выберите для сравнения
+              }
+            </small>
+          </div>
+        }
+      </div>
       <div class="row actions">
         <button [disabled]="active() || exporting()" (click)="exportCsv()">Выгрузить CSV</button>
-        <button class="primary" [disabled]="active() || exporting()" (click)="generate()">Восстановить сюжет</button>
+        <button class="primary" [disabled]="readingStory() || active() || exporting()" (click)="generate()">Восстановить сюжет</button>
         <small>Локальная Qwen3-VL-8B-Instruct · Q4_K_M</small>
       </div>
-      @if (dialogue(); as story) {
+      @if (readingStory()) {
+        @if (!active()) { <p role="status">Чтение сюжета…</p> }
+      } @else if (stories()[mode()]; as story) {
         <app-dialogue [story]="story" [transcript]="transcript" />
       }
     }
