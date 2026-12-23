@@ -6,6 +6,30 @@ dependencies = [
     "ortools==9.15.6755",
 ]
 
+[project.optional-dependencies]
+speech = [
+    "faster-whisper==1.2.1",
+    "ctranslate2==4.9.4",
+    "torch==2.10.0+cu128",
+    "torchaudio==2.10.0+cu128",
+    "transformers==4.57.1",
+    "sentencepiece==0.2.3",
+    "omegaconf==2.4.0",
+    "soundfile>=0.13,<1",
+    "safetensors>=0.4.3,<1",
+    "numpy>=2,<3",
+    "tqdm>=4,<5",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+
 [dependency-groups]
 dev = ["mypy>=1.15,<2", "pytest>=9,<10", "ruff>=0.14,<1"]
 
