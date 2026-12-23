@@ -15,7 +15,7 @@ recapstudio/
   frontend/src/
     app/
       shell/, materials/, phrases/, preview/
-      models/, run/, builds/
+      models/, generation/, run/, builds/
     bridge/                                    типизированная граница Angular и Tauri
   src-tauri/
     Cargo.toml, Cargo.lock, tauri.conf.json
@@ -24,7 +24,7 @@ recapstudio/
     __main__.py, ipc/, contracts/              точка входа и границы данных
     project/, recent/, script/, audio/, preview/
     shots/, analysis/, cache/
-    models/, inference/, vision/
+    models/, generation/, inference/, vision/
     edit/, subtitles/, export/, history/, pipeline/, resolve/
   tests/
     fixtures/                                  воспроизводимые примеры T01
@@ -67,6 +67,8 @@ pnpm install --frozen-lockfile
 uv sync --locked
 cargo fetch --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+Для вкладки «Распознавание» подготовить `.venv` командой `uv sync --locked --extra speech` по `speech-environment.md`. При последующей синхронизации сохранить `--extra speech`: обычный `uv sync --locked` удаляет зависимости распознавания. Для проверки готового окружения использовать `uv run --no-sync`.
 
 Для веб-интерфейса запустить `pnpm run dev:web` и открыть `http://127.0.0.1:1420`. Для нативного окна **вместо** этой команды запустить `pnpm exec tauri dev`: `beforeDevCommand` поднимает тот же сервер. Порт 1420 должен быть свободен. Ожидаются заголовок RecapStudio и метка «Среда разработки». В браузере без Tauri Python не запускается.
 
@@ -129,7 +131,9 @@ sequenceDiagram
 
 ### Расшифровка и пересказ по диалогам (контракт T29)
 
-Команды ещё не зарегистрированы (T33, T36). Примеры сообщений после `hello` — `tests/fixtures/generation/`. `inputRevision` указывает на сохранённый снимок открытого проекта с MKV, `streamIndex` — абсолютный индекс потока FFprobe, не номер в списке звуковых дорожек. `bundleId` и `revision` берутся из одной записи `speechModels`.
+В приложении зарегистрированы `transcribe` и `transcript` (T33). Команды пересказа запланированы в T36. Примеры сообщений после `hello` — `tests/fixtures/generation/`. `inputRevision` указывает на сохранённый снимок открытого проекта с MKV, `streamIndex` — абсолютный индекс потока FFprobe, не номер в списке звуковых дорожек. `bundleId` и `revision` берутся из одной записи `speechModels`.
+
+Для каждого запуска T32 создаёт отдельный процесс `backend.generation.recognizer`. При остановке процесс завершается, временный звук удаляется. Готовая расшифровка хранится в кэше проекта отдельно для каждой дорожки, модели и ревизии. Выбор в форме читает сохранённый результат, кнопка «Распознать речь» начинает новый расчёт. Очистка кэша удаляет расшифровки.
 
 - `transcribe` принимает `{ inputRevision, streamIndex, bundleId, revision }`. После квитанции `{ runId }` успех обозначает `transcribed` с `stage: "transcribe"` и `transcriptId`. Команда `transcript` принимает те же параметры с необязательным `transcriptId`. Без ID читается актуальный результат выбранной дорожки и версии модели. Если результата нет или указанный ID не соответствует выбору, ответ — `{ transcript: null }`. Пустой `segments` в найденной расшифровке означает, что речь не обнаружена.
 - `generateDialogue` принимает `{ inputRevision, transcriptId }` без повторного распознавания. После `{ runId }` успех обозначает `dialogueGenerated` с `stage: "dialogue"` и `dialogueId`. Для чтения `dialogue` к параметрам запуска добавляется `dialogueId`. Ответ — `{ dialogue }` или `{ dialogue: null }`, если результат недоступен. В пределах расшифровки уникальны `segmentId`, в пределах хронологии — `eventId`. Реплика ссылается на события через `eventIds`, событие — на исходные интервалы через `segmentIds`. Пустые или неизвестные ссылки недопустимы. Время берётся из сегментов, не из ответа языковой модели.
