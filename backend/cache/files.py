@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -43,7 +44,7 @@ class Files:
         self.root = project.path.parent / "cache"
         self.prefix = f"recap-{project.project_id.hex}-"
         self.pattern = re.compile(
-            rf"({self.prefix}((?:pts|cuts|png|selection)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
+            rf"({self.prefix}((?:pts|cuts|png|selection|transcript)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
             r"(?:\.[0-9a-f]{32}\.tmp)?"
         )
         self._slots: dict[str, int] = {}
@@ -113,7 +114,14 @@ class Files:
         return None
 
     # @requirement REQ-CACHE-007
-    def put(self, key: str, data: bytes, *, stop: Event | None = None) -> None:
+    def put(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        stop: Event | None = None,
+        publish: Callable[[Path, Path], None] | None = None,
+    ) -> None:
         self._check(create=True)
         path = self._slot(key)
         header = _header(path.name)
@@ -126,7 +134,10 @@ class Files:
                 stream.write(data)
             if stop is not None and stop.is_set():
                 raise InterruptedError("Запись кэша отменена")
-            os.replace(tmp, path)
+            if publish is None:
+                os.replace(tmp, path)
+            else:
+                publish(tmp, path)
             self._slots.setdefault(key, 0)
         finally:
             tmp.unlink(missing_ok=True)
