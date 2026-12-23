@@ -1,4 +1,4 @@
-"""Один опубликованный пересказ на расшифровку в кэше проекта."""
+"""Последний успешный пересказ для каждой пары расшифровки и способа."""
 
 import json
 import logging
@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
-from typing import cast
+from time import monotonic_ns
+from typing import Literal, cast
 
 from backend.cache.files import Files
 from backend.contracts import generation, ipc
@@ -23,16 +24,24 @@ class Selection:
     project: ProjectFile
     transcript_id: str
     dialogue_id: str | None
+    mode: Literal["dialogue", "multimodal"]
 
+    # @requirement REQ-GEN-016
     @property
     def key(self) -> str:
-        return "dialogue-" + sha256(self.transcript_id.encode()).hexdigest()
+        identity = self.transcript_id.encode()
+        if self.mode == "multimodal":
+            identity += b"\0multimodal"
+        return "dialogue-" + sha256(identity).hexdigest()
 
 
 def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Selection:
     transcript = fields.pop("transcriptId", None)
     if not isinstance(transcript, str) or not transcript.strip() or "\0" in transcript:
         raise ValueError("Укажите идентификатор расшифровки")
+    mode = fields.pop("mode", "dialogue")
+    if mode != "dialogue" and mode != "multimodal":
+        raise ValueError("Способ анализа: dialogue или multimodal")
     dialogue = None
     if read and "dialogueId" in fields:
         value = fields.pop("dialogueId")
@@ -41,7 +50,7 @@ def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Se
         dialogue = value
     if fields:
         raise ValueError("Лишние параметры пересказа")
-    return Selection(project, transcript, dialogue)
+    return Selection(project, transcript, dialogue, mode)
 
 
 # @requirement REQ-GEN-013
@@ -55,8 +64,10 @@ def read(choice: Selection) -> generation.Dialogue | None:
     ):
         return None
     result: generation.Dialogue = json.loads(data)
-    if result["transcriptId"] != choice.transcript_id or (
-        choice.dialogue_id and choice.dialogue_id != result["dialogueId"]
+    if (
+        result["transcriptId"] != choice.transcript_id
+        or result.get("mode", "dialogue") != choice.mode
+        or (choice.dialogue_id and choice.dialogue_id != result["dialogueId"])
     ):
         return None
     return result
@@ -86,10 +97,9 @@ def run(
             )
         )
 
+    project = choice.project
+    transcript = None
     try:
-        from backend.generation.dialogue import generate_dialogue
-
-        project = choice.project
         transcript = read_transcript_by_id(project, choice.transcript_id)
         if transcript is None:
             raise Unavailable(
@@ -97,10 +107,29 @@ def run(
             )
         if not transcript["segments"]:
             raise Unavailable("В расшифровке нет речи.")
+        speech = cast(generation.Transcript, transcript)
+        started = monotonic_ns()
         # @requirement REQ-GEN-002
-        result = generate_dialogue(
-            cast(generation.Transcript, transcript), stop, progress
-        )
+        # @requirement REQ-GEN-004
+        if choice.mode == "multimodal":
+            from backend.generation.visual_story import generate_visual_story
+
+            result = generate_visual_story(project, speech, stop, progress)
+        else:
+            from backend.generation.dialogue import generate_dialogue
+
+            result = generate_dialogue(speech, stop, progress)
+        if (
+            result["transcriptId"] != choice.transcript_id
+            or result.get("mode", "dialogue") != choice.mode
+        ):
+            raise ServerError("Пересказ: результат не соответствует запросу.")
+        if not result["events"]:
+            raise ServerError("Пересказ: модель не нашла событий за всю серию.")
+        if not result["lines"]:
+            raise ServerError("Пересказ: модель не составила сценарий по событиям.")
+        result["mode"] = choice.mode
+        result["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
 
         # @requirement REQ-GEN-015
         def commit(pending: Path, final: Path) -> None:
@@ -126,6 +155,21 @@ def run(
             dialogueId=result["dialogueId"],
         )
     except Exception as exc:
+        # T44 может обнаружить подмену MKV до проверки при публикации.
+        if (
+            transcript is not None
+            and not isinstance(exc, Unavailable)
+            and not stop.is_set()
+        ):
+            try:
+                current = read_transcript_by_id(project, choice.transcript_id)
+            except Exception:
+                logger.exception("Не удалось перепроверить расшифровку %s", run_id)
+            else:
+                if current != transcript:
+                    exc = Unavailable(
+                        "Расшифровка устарела или удалена. Повторите распознавание."
+                    )
         if stop.is_set():
             return ipc.Stopped(
                 type="event", event="stopped", runId=run_id, stage="dialogue"

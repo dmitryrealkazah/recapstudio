@@ -49,6 +49,11 @@ def chat(server: Server, payload: dict[str, Any]) -> dict[str, object]:
 def client(tmp_path: Path) -> Iterator[Client]:
     film = tmp_path / "Серия.mkv"
     film.write_bytes(b"film")
+    yield from dialogue_client(film, "tests.integration.test_dialogue_ipc")
+
+
+def dialogue_client(film: Path, module: str) -> Iterator[Client]:
+    tmp_path = film.parent
     csv = tmp_path / "выбор.csv"
     csv.write_bytes(b"csv")
     voice = tmp_path / "Диктор"
@@ -68,7 +73,7 @@ def client(tmp_path: Path) -> Iterator[Client]:
             "utf8",
             "-u",
             "-m",
-            "tests.integration.test_dialogue_ipc",
+            module,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -113,7 +118,12 @@ def test_generate(client: Client, source: dict[str, str], tmp_path: Path) -> Non
     assert first["event"] == "dialogueGenerated"
     assert client.call("cache", **revision)["result"]["bytes"] > size
     result = client.call("dialogue", **source, dialogueId=first["dialogueId"])["result"]
-    assert result == {"dialogue": STORY | {"dialogueId": first["dialogueId"]}}
+    elapsed = result["dialogue"]["elapsedMs"]
+    assert type(elapsed) is int and elapsed >= 0
+    assert result == {
+        "dialogue": STORY
+        | {"dialogueId": first["dialogueId"], "mode": "dialogue", "elapsedMs": elapsed}
+    }
     second = generate(client, source)
     assert second["dialogueId"] != first["dialogueId"]
     assert client.call("dialogue", **source, dialogueId=first["dialogueId"])[

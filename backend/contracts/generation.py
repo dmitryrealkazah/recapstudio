@@ -73,6 +73,7 @@ class TranscriptResult(TypedDict):
 class GenerateDialogueParams(TypedDict):
     inputRevision: str
     transcriptId: str
+    mode: NotRequired[Literal["dialogue", "multimodal"]]
 
 
 class DialogueParams(GenerateDialogueParams):
