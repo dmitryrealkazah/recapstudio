@@ -166,12 +166,17 @@ def serve(
                 reply(runId=active.run_id, accepted=True)
             else:
                 fail("notRunning", "Нет такой активной операции")
-        elif method in ("versions", "transfer"):
-            if active and method == "transfer":
+        elif method in ("versions", "transfer", "exportTranscript"):
+            if active and method != "versions":
                 fail("busy", "Уже выполняется другая операция")
                 return
             fields = params.copy()
             build_id = fields.pop("buildId", None) if method == "transfer" else None
+            transcript_id = (
+                fields.pop("transcriptId", None)
+                if method == "exportTranscript"
+                else None
+            )
             try:
                 project = projects.snapshot(fields)
             except (OSError, TypeError, ValueError, RuntimeError) as exc:
@@ -193,6 +198,20 @@ def serve(
                             reply(versions=versions)
 
                 reader.submit(read_versions, project)
+                return
+            if method == "exportTranscript":
+                if not isinstance(transcript_id, str) or not transcript_id:
+                    fail("invalidParams", "Укажите идентификатор расшифровки")
+                    return
+                try:
+                    from backend.generation.transcript_csv import export_transcript
+
+                    path, count = export_transcript(project, transcript_id)
+                except Exception as exc:
+                    logger.exception("Ошибка выгрузки расшифровки")
+                    fail("exportTranscriptFailed", str(exc) or type(exc).__name__)
+                else:
+                    reply(path=str(path), count=count)
                 return
             try:
                 if not isinstance(build_id, str) or not build_id:

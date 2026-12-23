@@ -84,6 +84,7 @@ export type Operations = {
   build: [Revision, Attempt];
   transcribe: [Recognition, Attempt];
   transcript: [Recognition & { transcriptId?: string }, { transcript: Transcript | null }];
+  exportTranscript: [Revision & { transcriptId: string }, { path: string; count: number }];
   stop: [Attempt, Attempt & { accepted: boolean }];
   versions: [Revision, { versions: Version[] }];
   transfer: [Revision & Build, { timelineFile: string }];

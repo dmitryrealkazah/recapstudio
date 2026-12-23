@@ -46,6 +46,7 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
       case 'transcribe': return reply(command, { runId: `r${calls('transcribe').length}` });
       case 'clearCache': return reply(command, { bytes: 0, errors: [] });
       case 'cache':
+      case 'exportTranscript':
       case 'transcript':
       case 'stop': return;
       default: throw new Error(command.method);
@@ -121,7 +122,40 @@ it.each(['narration', 'subtitles'] as const)('запускает только п
     .toEqual({ ...params, bundleId: 'whisper', revision: 'v1' }));
   reply(calls('transcript')[3], { transcript: { ...transcript, bundleId: 'whisper', revision: 'v1', segments: [] } });
   await vi.waitFor(() => expect(root.textContent).toContain('Речь не обнаружена'));
+  expect(button('Выгрузить CSV')).toBeUndefined();
   expect(calls('transcribe')).toHaveLength(1);
+});
+
+// @verifies REQ-ASR-010
+it('выгружает открытый результат, сохраняет его при ошибке и игнорирует поздний ответ', async () => {
+  const { root, click, calls, fields, choose, reply, emit, button } = await setup([second]);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript });
+  await vi.waitFor(() => expect(button('Выгрузить CSV')).toBeDefined());
+  click('Выгрузить CSV');
+  expect(button('Выгрузить CSV').disabled).toBe(true);
+  await vi.waitFor(() => expect(calls('exportTranscript')[0]?.params)
+    .toEqual({ inputRevision: 'input', transcriptId: 'result' }));
+  reply(calls('exportTranscript')[0], { path: 'D:\\Проект\\речь.csv', count: 1 });
+  await vi.waitFor(() => expect(root.textContent).toContain('D:\\Проект\\речь.csv · Записей: 1'));
+  click('Выгрузить CSV');
+  await vi.waitFor(() => expect(calls('exportTranscript')).toHaveLength(2));
+  emit({ type: 'response', requestId: calls('exportTranscript')[1].requestId,
+    error: { code: 'exportTranscriptFailed', stage: 'exportTranscript', message: 'Нет места' } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Нет места'));
+  expect(root.textContent).toContain('Привет!');
+  expect(fields()[0].value).toBe('7');
+  expect(fields()[1].value).toBe('giga@v2');
+  expect(calls('materials')).toHaveLength(0);
+  click('Выгрузить CSV');
+  await vi.waitFor(() => expect(calls('exportTranscript')).toHaveLength(3));
+  choose(0, '0');
+  reply(calls('exportTranscript')[2], { path: 'старый.csv', count: 1 });
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(3));
+  reply(calls('transcript')[2], { transcript: null });
+  await vi.waitFor(() => expect(root.textContent).not.toContain('Чтение расшифровки'));
+  expect(root.textContent).not.toContain('старый.csv');
 });
 
 // @verifies REQ-CACHE-008

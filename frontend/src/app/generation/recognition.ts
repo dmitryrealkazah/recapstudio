@@ -37,6 +37,7 @@ export class Recognition {
   readonly status = signal('');
   readonly error = signal('');
   readonly result = signal<Transcript | null>(null);
+  readonly exporting = signal(false);
   private request = 0;
 
   constructor() {
@@ -129,11 +130,29 @@ export class Recognition {
     }
   }
 
+  // @requirement REQ-ASR-010
+  async exportCsv() {
+    const transcript = this.result();
+    if (!transcript?.segments.length || this.exporting()) return;
+    const request = ++this.request;
+    this.exporting.set(true);
+    this.error.set('');
+    this.status.set('Выгрузка CSV…');
+    try {
+      const { path, count } = await this.bridge.call('exportTranscript', {
+        inputRevision: this.project().inputRevision, transcriptId: transcript.transcriptId,
+      });
+      if (request === this.request) this.finish(`CSV: ${path} · Записей: ${count}`);
+    } catch (problem) {
+      if (request === this.request) this.finish('', `Не удалось выгрузить CSV: ${(problem as Problem).message}`);
+    }
+  }
+
   // @requirement REQ-GEN-001
   // @requirement REQ-RUN-004
   async start() {
     const params = this.params();
-    if (!params || this.active() || this.loading()) return;
+    if (!params || this.active() || this.loading() || this.exporting()) return;
     ++this.request;
     this.active.set(true);
     this.status.set('Запуск распознавания…');
@@ -163,6 +182,7 @@ export class Recognition {
   }
 
   private finish(status: string, error = '') {
+    this.exporting.set(false);
     this.runId.set('');
     this.active.set(false);
     this.stopping.set(false);

@@ -38,7 +38,7 @@
       <progress aria-label="Распознавание"></progress>
       <button [disabled]="!runId() || stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
     } @else {
-      <button class="primary" [disabled]="loading() || !params()" (click)="start()">Распознать речь</button>
+      <button class="primary" [disabled]="loading() || exporting() || !params()" (click)="start()">Распознать речь</button>
       <button (click)="models.emit()">Перейти к моделям</button>
       <button [disabled]="loading()" (click)="refresh()">Обновить список</button>
     }
@@ -51,6 +51,11 @@
   <section>
     <details open>
       <summary>Расшифровка · {{ transcript.title }} · версия {{ transcript.revision }} · дорожка №{{ transcript.streamIndex }}</summary>
+      @if (transcript.segments.length) {
+        <div class="row">
+          <button [disabled]="exporting()" (click)="exportCsv()">Выгрузить CSV</button>
+        </div>
+      }
       <!-- @requirement REQ-GEN-003 -->
       @for (segment of transcript.segments; track segment.segmentId) {
         <div class="segment">
