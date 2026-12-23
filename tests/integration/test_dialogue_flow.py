@@ -176,3 +176,268 @@ def test_boundary_event_and_final_line() -> None:
         (50, 52),
         (52, 52),
     ]
+
+
+# @verifies REQ-GEN-005
+# @verifies REQ-GEN-011
+def test_shared_sources_after_continuation_reach_script() -> None:
+    source = speech(*(["Шаг"] * 23), "Я нашла", "ключ! Открою", "дверь. Вошла.")
+    with patch("backend.generation.dialogue.Server") as server:
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                events=[{"segmentIds": ["s23", "s24"], "text": "Сообщили о находке."}]
+            ),
+            answer(
+                events=[
+                    {"segmentIds": ["s24", "s25"], "text": "Героиня нашла ключ."},
+                    {"segmentIds": ["s25", "s26"], "text": "Она решила открыть дверь."},
+                    {"segmentIds": ["s26"], "text": "Она вошла."},
+                ]
+            ),
+            answer(
+                lines=[
+                    {
+                        "eventIds": ["e1", "e2"],
+                        "text": "Найдя ключ, она решила открыть дверь.",
+                    },
+                    {"eventIds": ["e2", "e3"], "text": "Затем она вошла."},
+                ]
+            ),
+        ]
+        result = generate_dialogue(source, Event(), Mock())
+    assert [event["segmentIds"] for event in result["events"]] == [
+        ["s23", "s24", "s25"],
+        ["s25", "s26"],
+        ["s26"],
+    ]
+    assert result["events"][0]["text"] == "Героиня нашла ключ."
+    assert [line["eventIds"] for line in result["lines"]] == [
+        ["e1", "e2"],
+        ["e2", "e3"],
+    ]
+
+
+@pytest.mark.parametrize("already_shared", [False, True])
+def test_replayed_anchor_with_matching_text_extends_previous(
+    already_shared: bool,
+) -> None:
+    source = speech(*(["Шаг"] * 23), "Я нашла", "ключ.")
+    previous = [{"segmentIds": ["s24"], "text": "Она нашла ключ."}]
+    if already_shared:
+        previous.insert(
+            0, {"segmentIds": ["s23", "s24"], "text": "Поиски закончились."}
+        )
+    with patch("backend.generation.dialogue.Server") as server:
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(events=previous),
+            answer(
+                events=[
+                    {"segmentIds": ["s24"], "text": "Ключ был найден."},
+                    {"segmentIds": ["s24", "s25"], "text": "Она нашла ключ."},
+                ]
+            ),
+            answer(
+                lines=[{"eventIds": [f"e{len(previous)}"], "text": "Она нашла ключ."}]
+            ),
+        ]
+        result = generate_dialogue(source, Event(), Mock())
+    assert len(result["events"]) == len(previous)
+    assert result["events"][-1] == {
+        "eventId": f"e{len(previous)}",
+        "segmentIds": ["s24", "s25"],
+        "text": "Она нашла ключ.",
+    }
+
+
+def test_anchor_already_shared_by_previous_events_cannot_start_a_third() -> None:
+    source = speech(*(["Шаг"] * 23), "Я нашла ключ и", "открыла дверь.")
+    progress = Mock()
+    with (
+        patch("backend.generation.dialogue.Server") as server,
+        pytest.raises(ServerError, match="ссылка s24 уже у двух записей") as caught,
+    ):
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                events=[
+                    {"segmentIds": ["s23", "s24"], "text": "Поиски закончились."},
+                    {"segmentIds": ["s24"], "text": "Она нашла ключ."},
+                ]
+            ),
+            answer(
+                events=[
+                    {"segmentIds": ["s24"], "text": "Ключ был найден."},
+                    {"segmentIds": ["s24", "s25"], "text": "Она открыла дверь ключом."},
+                ]
+            ),
+        ]
+        generate_dialogue(source, Event(), progress)
+    assert type(caught.value) is ServerError
+    progress.assert_called_once_with(24, 50)
+
+
+def test_continuation_repeating_penultimate_event_retries_before_merge() -> None:
+    source = speech(*(["Шаг"] * 23), "Я подошла", "к двери.", "Я вошла.")
+    progress = Mock()
+    with patch("backend.generation.dialogue.Server") as server:
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                events=[
+                    {"segmentIds": ["s23", "s24"], "text": "Она нашла ключ."},
+                    {"segmentIds": ["s24"], "text": "Она подошла к двери."},
+                ]
+            ),
+            answer(
+                events=[
+                    {"segmentIds": ["s24", "s25"], "text": "Она нашла ключ."},
+                    {"segmentIds": ["s26"], "text": "Она вошла."},
+                ]
+            ),
+            answer(
+                events=[{"segmentIds": ["s24", "s25"], "text": "Она подошла к двери."}]
+            ),
+            answer(events=[{"segmentIds": ["s26"], "text": "Она вошла."}]),
+            answer(
+                lines=[
+                    {"eventIds": ["e1", "e2", "e3"], "text": "Найдя ключ, она вошла."}
+                ]
+            ),
+        ]
+        result = generate_dialogue(source, Event(), progress)
+    retry = json.loads(
+        chat.call_args_list[2].args[0]["messages"][1]["content"].split("\n\n")[0]
+    )
+    assert retry["previous"]["text"] == "Она подошла к двери."
+    assert retry["items"] == {"s25": "к двери."}
+    assert result["events"] == [
+        {"eventId": "e1", "segmentIds": ["s23", "s24"], "text": "Она нашла ключ."},
+        {"eventId": "e2", "segmentIds": ["s24", "s25"], "text": "Она подошла к двери."},
+        {"eventId": "e3", "segmentIds": ["s26"], "text": "Она вошла."},
+    ]
+    assert [c.args for c in progress.call_args_list] == [
+        (24, 52),
+        (25, 52),
+        (26, 52),
+        (52, 52),
+    ]
+
+
+def test_replayed_anchor_does_not_merge_next_event_into_previous() -> None:
+    source = speech(*(["Шаг"] * 23), "Я нашла ключ и", "открыла дверь.")
+    with patch("backend.generation.dialogue.Server") as server:
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(events=[{"segmentIds": ["s24"], "text": "Она нашла ключ."}]),
+            answer(
+                events=[
+                    {"segmentIds": ["s24"], "text": "Ключ был найден."},
+                    {"segmentIds": ["s24", "s25"], "text": "Она открыла дверь ключом."},
+                ]
+            ),
+            answer(
+                lines=[
+                    {
+                        "eventIds": ["e1", "e2"],
+                        "text": "Найденным ключом она открыла дверь.",
+                    }
+                ]
+            ),
+        ]
+        result = generate_dialogue(source, Event(), Mock())
+    assert result["events"] == [
+        {"eventId": "e1", "segmentIds": ["s24"], "text": "Она нашла ключ."},
+        {
+            "eventId": "e2",
+            "segmentIds": ["s24", "s25"],
+            "text": "Она открыла дверь ключом.",
+        },
+    ]
+
+
+# @verifies REQ-GEN-005
+# @verifies REQ-GEN-011
+def test_retry_keeps_only_valid_events_and_lines_and_resumes_at_tail() -> None:
+    source = speech(*(f"Фраза {i}" for i in range(1, 7)))
+    events = [{"segmentIds": [f"s{i}"], "text": f"Факт {i}."} for i in range(1, 7)]
+    progress = Mock()
+    with patch("backend.generation.dialogue.Server") as server:
+        chat = server.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                events=[
+                    events[0],
+                    {"segmentIds": ["s3", "s2", "s6"], "text": "Возврат."},
+                ]
+            ),
+            answer(events=events[:3]),
+            answer(
+                events=[
+                    {"segmentIds": ["s3", "s4", "s5"], "text": "Не сливать."},
+                    {"segmentIds": ["s4", "s5", "s6"], "text": "Пересечение."},
+                ]
+            ),
+            answer(events=events[3:4]),
+            answer(events=events[4:]),
+            {"choices": [{"finish_reason": "length"}]},
+            answer(lines=[{"eventIds": ["e1", "e2"], "text": "Без конца."}]),
+            answer(lines=[{"eventIds": ["e1"], "text": "Начало."}]),
+            answer(
+                lines=[
+                    {"eventIds": ["e2", "e3", "e4", "e5", "e6"], "text": "Развязка."}
+                ]
+            ),
+        ]
+        result = generate_dialogue(source, Event(), progress)
+
+    ranges = [
+        ("s", 1, 6),
+        ("s", 1, 3),
+        ("s", 4, 6),
+        ("s", 4, 4),
+        ("s", 5, 6),
+        ("e", 1, 6),
+        ("e", 1, 3),
+        ("e", 1, 1),
+        ("e", 2, 6),
+    ]
+    for call, (prefix, start, end) in zip(chat.call_args_list, ranges, strict=True):
+        body = call.args[0]
+        system, user = body["messages"]
+        payload, suffix = user["content"].split("\n\n")
+        data = json.loads(payload)
+        ids = [f"{prefix}{i}" for i in range(start, end + 1)]
+        assert list(data["items"]) == ids
+        assert system["content"].endswith(f"ID: {ids[-1]}")
+        assert f"закончи {ids[-1]}." in suffix
+        if prefix == "s":
+            name, field = "events", "segmentIds"
+            if start > 1:
+                assert data["previous"] == {
+                    "segmentId": f"s{start - 1}",
+                    "speech": f"Фраза {start - 1}",
+                    "text": f"Факт {start - 1}.",
+                }
+                ids.insert(0, f"s{start - 1}")
+        else:
+            name, field = "lines", "eventIds"
+            assert data["previous"] == (None if start == 1 else {"text": "Начало."})
+        schema = body["response_format"]["json_schema"]["schema"]
+        properties = schema["properties"][name]["items"]["properties"]
+        assert properties[field]["items"]["enum"] == ids
+    assert [c.args for c in progress.call_args_list] == [
+        (3, 12),
+        (4, 12),
+        (6, 12),
+        (7, 12),
+        (12, 12),
+    ]
+    assert result["events"] == [
+        dict(event, eventId=f"e{i}") for i, event in enumerate(events, 1)
+    ]
+    assert result["lines"] == [
+        {"eventIds": ["e1"], "text": "Начало."},
+        {"eventIds": ["e2", "e3", "e4", "e5", "e6"], "text": "Развязка."},
+    ]

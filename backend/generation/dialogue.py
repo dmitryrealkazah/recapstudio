@@ -63,51 +63,127 @@ def _unique(pairs: list[tuple[str, object]]) -> Json:
     return obj
 
 
+class _RetrySmaller(Exception):
+    """Ответ можно отбросить и запросить более короткую часть."""
+
+
 # @requirement REQ-GEN-011
 def _parse(
-    reply: Json, name: str, field: str, ids: list[str]
+    reply: Json,
+    name: str,
+    field: str,
+    ids: list[str],
+    *,
+    can_shrink: bool = False,
+    previous_text: str | None = None,
+    penultimate_text: str | None = None,
 ) -> list[tuple[list[str], str]]:
+    stage = "хронология" if name == "events" else "сценарий"
+    part = f"Пересказ: {stage} ({name}), часть {ids[0]}–{ids[-1]}"
+    local_error = _RetrySmaller if can_shrink else ServerError
     try:
         choices = reply["choices"]
         if not isinstance(choices, list) or len(choices) != 1:
             raise ValueError
         choice = choices[0]
+        if choice["finish_reason"] == "length":
+            raise local_error(f"{part}: ответ Qwen оборван, исчерпан резерв токенов.")
         if choice["finish_reason"] != "stop":
-            raise ServerError("Пересказ: ответ Qwen оборван.")
+            raise ServerError(f"{part}: неизвестная причина завершения ответа Qwen.")
         data = json.loads(choice["message"]["content"], object_pairs_hook=_unique)
         if (
             not isinstance(data, dict)
             or set(data) != {name}
             or not isinstance(data[name], list)
+            or not data[name]
         ):
             raise ValueError
-        result = []
-        last = -1
-        for item in data[name]:
+        result: list[tuple[list[str], str]] = []
+        # Ошибка порядка не должна скрывать чужую ссылку или нарушение схемы
+        # дальше в ответе: такие ответы нельзя повторять даже на меньшей части.
+        last_id = None
+        for number, item in enumerate(data[name], 1):
             if not isinstance(item, dict) or set(item) != {field, "text"}:
                 raise ValueError
             refs, text = item[field], item["text"]
             if (
                 not isinstance(refs, list)
-                or not refs
                 or not isinstance(text, str)
                 or not text.strip()
             ):
                 raise ValueError
+            text = text.strip()
             text.encode("utf-8")
-            for ref in refs:
+            row = f"{part}, запись {number}"
+            if not refs:
+                raise ServerError(f"{row}: пустой список ссылок.")
+            for position, ref in enumerate(refs):
+                if not isinstance(ref, str) or ref not in ids:
+                    # Значение из ответа может оказаться фрагментом расшифровки.
+                    after = f" после {last_id}" if last_id is not None else ""
+                    raise ServerError(
+                        f"{row}: неизвестная ссылка №{position + 1}{after}."
+                    )
+                last_id = ref
+            result.append((refs, text))
+
+        # Одинокий anchor — пересказ previous, не новое событие. Если следующая
+        # запись уточняет источники того же текста, сводим её как продолжение.
+        anchor = ids[0]
+        if (
+            previous_text is not None
+            and len(result) > 1
+            and result[0][0] == [anchor]
+            and result[1][0][0] == anchor
+        ):
+            refs, text = result[1]
+            if len(refs) > 1 and text == previous_text:
+                result.pop(0)
+            elif penultimate_text is not None:
+                raise local_error(
+                    f"{part}, запись 2: ссылка {anchor} уже у двух записей."
+                )
+            else:
+                # Сравниваем с сохранённым событием, не с его перефразировкой.
+                result[0] = ([anchor], previous_text)
+
+        first_refs, first_text = result[0]
+        if (
+            len(first_refs) > 1
+            and first_refs[0] == anchor
+            and first_text == penultimate_text
+        ):
+            raise local_error(
+                f"{part}: продолжение на {anchor} повторяет предпоследнее событие."
+            )
+
+        last = -1
+        boundary_texts: set[str] = set()
+        for number, (refs, text) in enumerate(result, 1):
+            row = f"{part}, запись {number}"
+            for position, ref in enumerate(refs):
                 index = ids.index(ref)
-                if index <= last:
-                    raise ValueError
+                if index < last:
+                    raise local_error(f"{row}: возврат от {ids[last]} к {ids[index]}.")
+                if index == last:
+                    # Только первая ссылка может совпасть с концом соседней записи.
+                    if position:
+                        raise local_error(f"{row}: повтор ссылки {ids[index]}.")
+                    if text in boundary_texts:
+                        raise local_error(f"{row}: повтор записи на {ids[index]}.")
+                    if len(boundary_texts) >= 2:
+                        raise local_error(
+                            f"{row}: ссылка {ids[index]} уже у двух записей."
+                        )
+                else:
+                    boundary_texts.clear()
                 last = index
-            result.append((refs, text.strip()))
+            boundary_texts.add(text)
         if last != len(ids) - 1:
-            raise ServerError(f"Пересказ: в {name} пропущен конец части ({ids[-1]}).")
+            raise local_error(f"{part}: нет ссылки на конец части {ids[-1]}.")
         return result
     except (ValueError, KeyError, TypeError, RecursionError):
-        raise ServerError(
-            f"Пересказ: неверный ответ Qwen или ссылки в {name}."
-        ) from None
+        raise ServerError(f"{part}: неверная структура ответа Qwen.") from None
 
 
 def _check(stop: Event) -> None:
@@ -130,6 +206,7 @@ def _batch(
     previous: Json | None,
     *,
     script: bool,
+    penultimate_text: str | None = None,
 ) -> tuple[int, list[tuple[list[str], str]]]:
     name, field, task = (
         ("lines", "eventIds", _LINES) if script else ("events", "segmentIds", _EVENTS)
@@ -138,7 +215,7 @@ def _batch(
     # Ограничиваем и число возможных предложений в ответе.
     budget = _PROFILE.context_tokens - _PROFILE.reply_tokens - 256
     items: dict[str, str] = {}
-    messages: list[dict[str, str]] = []
+    prefixes: list[tuple[str, str]] = []
     first = source[start][0]
     opening = f"Начни с {first}"
     if not script and previous:
@@ -158,7 +235,7 @@ def _batch(
         available = budget - len(system.encode()) - len(suffix.encode())
         user = _input_json(previous, items)
         if (
-            not messages
+            not prefixes
             and len(user.encode()) > available
             and previous
             and "speech" in previous
@@ -169,30 +246,49 @@ def _batch(
         if len(user.encode()) > available:
             del items[key]
             break
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user + suffix},
-        ]
+        prefixes.append((system, user + suffix))
     if not items:
         raise ContextOverflow(
             f"Пересказ: {source[start][0]} не помещается в контекст Qwen."
         )
-    ids = list(items)
-    if not script and previous:
-        ids.insert(0, previous["segmentId"])
-    schema = _schema(name, field, ids)
-    _check(stop)
-    reply = server.chat(
-        {
-            "messages": messages,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": name, "strict": True, "schema": schema},
-            },
-        }
-    )
-    _check(stop)
-    return start + len(items), _parse(reply, name, field, ids)
+    # При подборе размера уже построены запросы для всех префиксов с тем же
+    # previous. Считаем только новые ID, без стыка с предыдущей частью.
+    size = len(prefixes)
+    while True:
+        _check(stop)
+        system, user = prefixes[size - 1]
+        ids = list(items)[:size]
+        if not script and previous:
+            ids.insert(0, previous["segmentId"])
+        schema = _schema(name, field, ids)
+        reply = server.chat(
+            {
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": name, "strict": True, "schema": schema},
+                },
+            }
+        )
+        _check(stop)
+        try:
+            rows = _parse(
+                reply,
+                name,
+                field,
+                ids,
+                can_shrink=size > 1,
+                previous_text=previous["text"] if not script and previous else None,
+                penultimate_text=penultimate_text,
+            )
+        except _RetrySmaller:
+            size //= 2
+            continue
+        _check(stop)
+        return start + size, rows
 
 
 # @requirement REQ-GEN-005
@@ -221,12 +317,27 @@ def generate_dialogue(
                 if events
                 else None
             )
-            start, rows = _batch(server, stop, segments, start, previous, script=False)
-            for refs, text in rows:
-                if refs[0] == anchor:
-                    if len(refs) > 1:
-                        events[-1]["segmentIds"].extend(refs[1:])
-                        events[-1]["text"] = text
+            start, rows = _batch(
+                server,
+                stop,
+                segments,
+                start,
+                previous,
+                script=False,
+                penultimate_text=(
+                    events[-2]["text"]
+                    if len(events) >= 2 and events[-2]["segmentIds"][-1] == anchor
+                    else None
+                ),
+            )
+            for index, (refs, text) in enumerate(rows):
+                # Продолжать previous может только первая запись. Общий ID у
+                # следующей записи остаётся её собственным источником.
+                if refs == [anchor]:
+                    continue
+                if index == 0 and refs[0] == anchor:
+                    events[-1]["segmentIds"].extend(refs[1:])
+                    events[-1]["text"] = text
                     continue
                 events.append(
                     StoryEvent(
