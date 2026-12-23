@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from backend.contracts.generation import Segment, Transcript
-from backend.generation.dialogue import _batch, _parse, generate_dialogue
+from backend.generation.dialogue import _PROFILE, _batch, _parse, generate_dialogue
 from backend.inference.server import Cancelled, ContextOverflow, ServerError
 
 
@@ -48,10 +48,28 @@ def test_script_continues_in_same_style_without_reusing_previous_evidence() -> N
     instruction, data = body["messages"]
     assert "нейтральный рассказ для чтения вслух" in instruction["content"]
     assert "Пиши по-русски" in instruction["content"]
-    assert json.loads(data["content"]) == {
+    payload, suffix = data["content"].split("\n\n")
+    assert "Начни с e2, закончи e2." in suffix
+    assert json.loads(payload) == {
         "previous": previous,
         "items": {"e2": "Ушла."},
     }
+
+
+def test_context_budget_includes_suffix() -> None:
+    server = Mock()
+    server.chat.return_value = response(
+        '{"events":[{"text":"Начало.","segmentIds":["s1"]}]}'
+    )
+    _batch(server, Event(), [("s1", "x")], 0, None, script=False)
+    messages = server.chat.call_args.args[0]["messages"]
+    used = sum(len(m["content"].encode()) for m in messages)
+    remaining = _PROFILE.context_tokens - _PROFILE.reply_tokens - 256 - used
+    exact = "x" * (remaining + 1)
+    _batch(server, Event(), [("s1", exact)], 0, None, script=False)
+    with pytest.raises(ContextOverflow, match="s1"):
+        _batch(server, Event(), [("s1", exact + "x")], 0, None, script=False)
+    assert server.chat.call_count == 2
 
 
 # @verifies REQ-GEN-011
@@ -127,7 +145,7 @@ def test_long_previous_speech_does_not_displace_next_segment() -> None:
         ]
         result = generate_dialogue(transcript(text, text), Event(), Mock())
     first, second, script = [
-        json.loads(call.args[0]["messages"][1]["content"])
+        json.loads(call.args[0]["messages"][1]["content"].split("\n\n")[0])
         for call in chat.call_args_list
     ]
     assert first["items"] == {"s1": text}
@@ -156,7 +174,9 @@ def test_byte_budget_and_references_are_local(bad_ref: str) -> None:
         ]
         generate_dialogue(transcript(*(["я" * 1600] * 3)), Event(), Mock())
     assert [
-        list(json.loads(call.args[0]["messages"][1]["content"])["items"])
+        list(
+            json.loads(call.args[0]["messages"][1]["content"].split("\n\n")[0])["items"]
+        )
         for call in chat.call_args_list
     ] == [["s1", "s2"], ["s3"]]
     server.return_value.__exit__.assert_called_once()
