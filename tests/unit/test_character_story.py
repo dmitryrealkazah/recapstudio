@@ -159,6 +159,18 @@ def test_previous_name_stays_checked_across_nested_splits() -> None:
     assert [e["text"] for e in events] == ["Анна вошла.", "Кто-то обещал вернуться."]
     assert events[1]["segmentIds"] == ["s8"] and not events[1]["characters"]
     assert server.chat.call_count == 8
+    correction = (
+        "Источники события не подтверждают имя. Раздели действия и речь. "
+        "Для видимых действий используй имя героя только вместе со ссылкой F на его рамку. "
+        "Содержание речи передай без имён, без указания говорящего, например: "
+        "«В разговоре упомянули поездку» со ссылкой S."
+    )
+    for index in (0, 3, 5):  # группы из трёх, двух и одного кадра
+        original, retry = server.chat.call_args_list[index : index + 2]
+        initial = original.args[0]["messages"][0]["content"]
+        repeated = retry.args[0]["messages"][0]["content"]
+        assert correction not in initial and correction in repeated
+        assert "анна" not in repeated.lower()
     for call in server.chat.call_args_list[3:7]:
         system, user = call.args[0]["messages"]
         assert characters.NAMED_GUIDE not in system["content"]
