@@ -98,6 +98,9 @@ def test_unlinked_epilogue_across_servers(external_arcs: bool) -> None:
             size += len(json.dumps(body["response_format"]).encode())
         assert size + 512 <= (65536 - 8192 if external_arcs else 12288 - 2048)
         data = json.loads(body["messages"][1]["content"])
+        if body["response_format"]["json_schema"]["name"] == "epilogue":
+            assert data["unlinked"] == list(range(559, 579))
+            return _reply({"items": []})
         if body["response_format"]["json_schema"]["name"] == "evidence":
             seen.extend(i for i, _ in data["speech"])
             ids = [
@@ -150,7 +153,7 @@ def test_unlinked_epilogue_across_servers(external_arcs: bool) -> None:
         [2048, 8192] if external_arcs else [8192, 2048]
     )
     assert seen == list(range(1, 579))
-    assert (arcs.__enter__.return_value.chat.call_count == 2) == external_arcs
+    assert (arcs.__enter__.return_value.chat.call_count == 3) == external_arcs
     assert result["histories"] == [_HISTORY]
     expected: Phase = {
         "status": "gap",
@@ -199,7 +202,14 @@ def test_all_threads_keep_scene_and_phrase_numbers_separate() -> None:
                 blocks=[{"eventIds": [f"e{i}"], "text": text}],
             )
         )
-    threads = [Thread(title="Письмо", text=_PLAN, sceneIds=[n]) for n in range(1, 14)]
+    threads = [
+        Thread(
+            title="Письмо",
+            text=_PLAN if n == 1 else "Поиск чужого письма.",
+            sceneIds=[n],
+        )
+        for n in range(1, 14)
+    ]
 
     def chat(body: Json) -> Json:
         size = len(json.dumps(body["response_format"]).encode()) + sum(
@@ -210,8 +220,21 @@ def test_all_threads_keep_scene_and_phrase_numbers_separate() -> None:
         stage = body["response_format"]["json_schema"]["name"]
         if stage == "states":
             return _reply({"histories": []})
+        if stage == "epilogue":
+            assert data["threads"] == [
+                [i, "Письмо", t["text"], [i]] for i, t in enumerate(threads, 1)
+            ]
+            assert data["scenes"][-1][-1].endswith("Конец 28.")
+            (target,) = [
+                n for n, _, text, ids in data["threads"] if text == _PLAN and ids == [1]
+            ]
+            return _reply(
+                {"items": [{"thread": target, "segmentIds": [578], "text": _END}]}
+            )
         numbers = [n for n, _, _, _ in data["threads"]]
-        assert data["threads"] == [[n, "Письмо", _PLAN, [n]] for n in numbers]
+        assert data["threads"] == [
+            [n, "Письмо", threads[n - 1]["text"], [n]] for n in numbers
+        ]
         if stage == "evidence":
             assert numbers == list(range(1, 14))
             assert data["speech"][-1] == [578, _END]
@@ -262,4 +285,79 @@ def test_all_threads_keep_scene_and_phrase_numbers_separate() -> None:
     for arc in result["arcs"]:
         assert arc["setup"]["sceneIds"] == [1]
         assert arc["setup"]["segmentIds"] == ["id-578"]
-        assert arc["outcome"]["status"] == "uncertain"
+        if arc["thread"] == 1:
+            assert arc["outcome"]["status"] == "gap"
+            assert arc["outcome"]["segmentIds"] == ["id-1"]
+        else:
+            assert arc["outcome"]["status"] == "uncertain"
+
+
+# @verifies REQ-PLT-004
+@pytest.mark.parametrize("previous", ["present", "gap"])
+def test_independent_epilogue_recovers_missed_outcome(previous: str) -> None:
+    scenes, story, speech, threads = _sources()
+    speech["segments"] = [speech["segments"][0], *speech["segments"][-2:]]
+    speech["segments"][1]["text"] = "Письмо отправили."
+    scenes[0]["summary"] = "Лена пришла на почту."
+    stages: list[str] = []
+
+    def chat(body: Json) -> Json:
+        stage = body["response_format"]["json_schema"]["name"]
+        stages.append(stage)
+        data = json.loads(body["messages"][1]["content"])
+        if stage == "states":
+            return _reply({"histories": []})
+        if stage == "evidence":
+            return _reply({"items": [{"thread": 1, "segmentIds": [1, 2]}]})
+        if stage == "arcs":
+            assert data["evidence"] == [[1, [1, 2]]]
+            phase = {
+                "status": "present",
+                "text": "Приход на почту.",
+                "sceneIds": [1],
+                "segmentIds": [1],
+            }
+            outcome = (
+                phase
+                if previous == "present"
+                else phase
+                | {"status": "gap", "text": "Отправка пропущена.", "segmentIds": [2]}
+            )
+            return _reply(
+                {
+                    "items": [
+                        {
+                            "thread": 1,
+                            "setup": phase,
+                            "development": phase,
+                            "outcome": outcome,
+                        }
+                    ]
+                }
+            )
+        assert stage == "epilogue"
+        assert data["speech"] == [
+            [1, "Отправлю письмо."],
+            [2, "Письмо отправили."],
+            [3, _END],
+        ]
+        assert data["unlinked"] == [2, 3]
+        assert data["threads"] == [[1, "Письмо", _PLAN, [1]]]
+        assert data["scenes"] == [[1, "high", "На почте", "Лена пришла на почту."]]
+        # Первая ссылка на фразу контекста недопустима, нужен повтор.
+        ids = [1] if stages.count("epilogue") == 1 else [3]
+        return _reply({"items": [{"thread": 1, "segmentIds": ids, "text": _END}]})
+
+    with patch("backend.generation.dialogue.connect") as connect:
+        connect.return_value.__enter__.return_value.chat.side_effect = chat
+        result = generate_continuity(
+            scenes, story, speech, threads, {}, Event(), Mock()
+        )
+    assert stages == ["states", "evidence", "arcs", "epilogue", "epilogue"]
+    actual = result["arcs"][0]["outcome"]
+    assert actual["status"] == "gap"
+    assert (
+        actual["text"] == ("Отправка пропущена. " if previous == "gap" else "") + _END
+    )
+    assert actual["sceneIds"] == ([1] if previous == "gap" else [])
+    assert actual["segmentIds"] == (["id-2", "id-1"] if previous == "gap" else ["id-1"])
