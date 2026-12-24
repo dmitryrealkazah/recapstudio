@@ -104,6 +104,11 @@ class NarrativeReady(RunEvent):
     narrativeId: str
 
 
+class ContinuityReady(RunEvent):
+    event: Literal["continuityReady"]
+    continuityId: str
+
+
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
@@ -128,6 +133,7 @@ type Event = (
     | AuditReady
     | ScenesReady
     | NarrativeReady
+    | ContinuityReady
     | Transcribed
     | DialogueGenerated
     | Stopped

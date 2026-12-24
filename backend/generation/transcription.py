@@ -10,7 +10,7 @@ from threading import Event
 from uuid import uuid4
 
 from backend import models
-from backend.cache.files import Files
+from backend.cache.files import Files, project_lock
 from backend.contracts import ModelVersion
 from backend.contracts.generation import AudioSource, RawSegment, Segment, Transcript
 from backend.generation import recognizer, source
@@ -226,11 +226,13 @@ def transcribe(
         segments=_segments(audio, raw),
     )
     # @requirement REQ-GEN-015
-    files = Files(project)
-    files.index()
-    if key != _key(film, stream_index, model):
-        raise ValueError("Фильм изменился во время распознавания")
-    files.put(
-        key, json.dumps(result, ensure_ascii=False).encode(), stop=stop, publish=publish
-    )
+    data = json.dumps(result, ensure_ascii=False).encode()
+    # Как для отчётов: сначала блокировка проекта, затем IPC внутри publish.
+    with project_lock(project):
+        _check(stop)
+        files = Files(project)
+        files.index()
+        if key != _key(film, stream_index, model):
+            raise ValueError("Фильм изменился во время распознавания")
+        files.put(key, data, stop=stop, publish=publish)
     return transcript_id

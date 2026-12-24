@@ -17,6 +17,7 @@ from backend.contracts import ModelVersion, ipc
 from backend.ipc import (
     audit_commands,
     cast_commands,
+    continuity_commands,
     dialogue_commands,
     local_commands,
     model_commands,
@@ -37,6 +38,7 @@ type Experiment = (
     | cast_commands.Selection
     | scene_commands.Selection
     | narrative_commands.Selection
+    | continuity_commands.Selection
 )
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
@@ -137,6 +139,7 @@ def serve(
                             dialogue_commands.Selection,
                             audit_commands.Selection,
                             narrative_commands.Selection,
+                            continuity_commands.Selection,
                         ),
                     ):
                         projects.snapshot({"inputRevision": params["inputRevision"]})
@@ -144,6 +147,8 @@ def serve(
                         attempt.experiment.check()
                     if isinstance(attempt.experiment, narrative_commands.Selection):
                         attempt.experiment.analysis.check()
+                    if isinstance(attempt.experiment, continuity_commands.Selection):
+                        attempt.experiment.check_film()
                     if isinstance(attempt.experiment, scene_commands.Selection):
                         attempt.experiment.publish(pending, final)
                     elif not replace:
@@ -155,7 +160,15 @@ def serve(
             def publish_first(pending: Path, final: Path) -> None:
                 publish_result(pending, final, replace=False)
 
-            if isinstance(attempt.experiment, narrative_commands.Selection):
+            if isinstance(attempt.experiment, continuity_commands.Selection):
+                result = continuity_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_first,
+                )
+            elif isinstance(attempt.experiment, narrative_commands.Selection):
                 result = narrative_commands.run(
                     attempt.experiment,
                     attempt.run_id,
@@ -212,10 +225,16 @@ def serve(
         else:
             result = run_build(params, attempt)
         with lock:
-            if result["event"] == "auditReady" and attempt.stop.is_set():
+            if (
+                result["event"] in ("auditReady", "continuityReady")
+                and attempt.stop.is_set()
+            ):
                 # Для уже сохранённого отчёта публикации нет, остановка ещё возможна.
                 result = ipc.Stopped(
-                    type="event", event="stopped", runId=attempt.run_id, stage="audit"
+                    type="event",
+                    event="stopped",
+                    runId=attempt.run_id,
+                    stage=result["stage"],
                 )
             # @requirement REQ-RUN-006
             active = None
@@ -393,6 +412,8 @@ def serve(
             "saveScenes",
             "narrative",
             "generateNarrative",
+            "continuity",
+            "generateContinuity",
             "recognizeCast",
             "cast",
             "castFaces",
@@ -445,6 +466,8 @@ def serve(
                             return
                     elif method in ("narrative", "generateNarrative"):
                         experiment = narrative_commands.selection(saved, fields)
+                    elif method in ("continuity", "generateContinuity"):
+                        experiment = continuity_commands.selection(saved, fields)
                     elif method == "recognizeCast":
                         experiment = cast_commands.selection(saved, fields)
                     elif method in ("generateDialogue", "dialogue"):
@@ -474,6 +497,7 @@ def serve(
                     "sceneSources",
                     "scenes",
                     "narrative",
+                    "continuity",
                 ):
                     epoch = transcript_epoch
                     catalog_epoch = cast_epoch
@@ -484,12 +508,20 @@ def serve(
                         "scenes",
                         "sceneSources",
                         "narrative",
+                        "continuity",
                     )
                     depends_on_cast = (
                         reads_cast
                         or method == "sceneSources"
                         or (
-                            method in ("dialogue", "audit", "scenes", "narrative")
+                            method
+                            in (
+                                "dialogue",
+                                "audit",
+                                "scenes",
+                                "narrative",
+                                "continuity",
+                            )
                             and params.get("mode") == "characters"
                         )
                     )
@@ -508,6 +540,10 @@ def serve(
                             elif isinstance(experiment, narrative_commands.Selection):
                                 response = success(
                                     result=narrative_commands.read(experiment)
+                                )
+                            elif isinstance(experiment, continuity_commands.Selection):
+                                response = success(
+                                    result=continuity_commands.read(experiment)
                                 )
                             elif isinstance(experiment, scene_commands.Selection):
                                 response = success(

@@ -102,6 +102,7 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
     files.index()
     analyses = _by_parent(files, "scenes", "dialogueId")
     narratives = _by_parent(files, "narrative", "analysisId")
+    checks = _by_parent(files, "continuity", "narrativeId")
     audits: dict[str, dict[str, audit_commands.Record]] = {}
     for key, record in audit_commands.records(files):
         audits.setdefault(record["report"]["dialogueId"], {})[key] = record
@@ -145,7 +146,7 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
                             len(scene["blocks"]) for scene in analysis["scenes"]
                         ),
                         "narratives": narrative_commands.summaries(
-                            selected, narratives.get(version, {})
+                            selected, narratives.get(version, {}), checks
                         ),
                     }
                 )

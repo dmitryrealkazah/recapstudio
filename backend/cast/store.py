@@ -3,9 +3,7 @@
 import json
 import os
 import re
-import sys
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -13,7 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Any
 
-from backend.cache.files import Files, _header, _owned
+from backend.cache.files import Files, _header, _owned, project_lock
 from backend.generation.transcription import _film_info
 from backend.project import ProjectFile
 
@@ -282,30 +280,7 @@ def page(project: ProjectFile, fields: Fields) -> dict[str, Any]:
     }
 
 
-@contextmanager
-def _edit_lock(project: ProjectFile) -> Iterator[None]:
-    # Не блокируем сам журнал: при os.replace он меняет файловый объект.
-    # Обе блокировки снимает ОС при закрытии дескриптора или гибели процесса.
-    Files(project)._check()
-    if sys.platform == "win32":
-        import msvcrt
-
-        # Открытый файл нельзя заменить. За EOF блокировка не мешает
-        # чтению project.json, в том числе проверке снимка внутри edit.
-        with project.path.open("rb") as stream:
-            stream.seek(1 << 30)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            yield
-    else:
-        import fcntl
-
-        # В Linux project.json можно заменить даже при открытом дескрипторе.
-        fd = os.open(project.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+_edit_lock = project_lock
 
 
 def edit(project: ProjectFile, fields: Fields) -> dict[str, Any]:

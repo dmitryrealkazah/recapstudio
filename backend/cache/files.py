@@ -3,7 +3,9 @@
 import os
 import re
 import stat
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -53,7 +55,7 @@ class Files:
         self.root = project.path.parent / "cache"
         self.prefix = f"recap-{project.project_id.hex}-"
         self.pattern = re.compile(
-            rf"({self.prefix}((?:pts|cuts|png|selection|transcript|dialogue|audit|cast|scenes|narrative)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
+            rf"({self.prefix}((?:pts|cuts|png|selection|transcript|dialogue|audit|cast|scenes|narrative|continuity)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
             r"(?:\.[0-9a-f]{32}\.tmp)?"
         )
         self._slots: dict[str, int] = {}
@@ -182,6 +184,31 @@ class Files:
         return CacheReport(size, tuple(errors))
 
 
+@contextmanager
+def project_lock(project: ProjectFile) -> Iterator[None]:
+    """Общая блокировка от проверки входов до публикации, без повторного захвата."""
+    Files(project)._check()
+    if sys.platform == "win32":
+        import msvcrt
+
+        # Открытый файл нельзя заменить. За EOF блокировка не мешает
+        # чтению project.json, в том числе проверке снимка внутри операции.
+        with project.path.open("rb") as stream:
+            stream.seek(1 << 30)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        # В Linux project.json можно заменить даже при открытом дескрипторе.
+        fd = os.open(project.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
 # @requirement REQ-CACHE-008
 def cache_size(project: ProjectFile) -> CacheReport:
     return Files(project).scan(delete=False)
@@ -189,8 +216,9 @@ def cache_size(project: ProjectFile) -> CacheReport:
 
 # @requirement REQ-CACHE-009
 def clear_cache(project: ProjectFile) -> CacheReport:
-    files = Files(project)
-    attempt = files.scan(delete=True)
-    remaining = files.scan(delete=False)
+    with project_lock(project):
+        files = Files(project)
+        attempt = files.scan(delete=True)
+        remaining = files.scan(delete=False)
     errors = tuple(dict.fromkeys(attempt.errors + remaining.errors))
     return CacheReport(remaining.size_bytes, errors)

@@ -39,16 +39,26 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
 
 # @requirement REQ-LLM-003
 def summaries(
-    analysis: scene_commands.Selection, records: dict[str, Any]
+    analysis: scene_commands.Selection,
+    records: dict[str, Any],
+    checks: dict[str, dict[str, dict[str, Any]]],
 ) -> list[dict[str, object]]:
+    from backend.ipc import continuity_commands
+
     result = []
     for key, record in records.items():
         models = targets(record["storyModels"], STAGES)
-        if key == Selection(analysis, models).key:
+        choice = Selection(analysis, models)
+        if key == choice.key:
+            version = record["narrativeId"]
+            reports = continuity_commands.summaries(
+                choice, version, checks.get(version, {})
+            )
             result.append(
                 {
                     "storyModels": models,
-                    "narrativeId": record["narrativeId"],
+                    "narrativeId": version,
+                    **({"checks": reports} if reports else {}),
                     "elapsedMs": record["elapsedMs"],
                     "threadCount": len(record["threads"]),
                     "recapCount": len(record["recap"]),
@@ -62,6 +72,10 @@ def read(choice: Selection) -> dict[str, object] | None:
     analysis = scene_commands.read(choice.analysis)
     if not analysis or analysis["analysisId"] != choice.analysis.analysis_id:
         return None
+    return stored(choice)
+
+
+def stored(choice: Selection) -> dict[str, object] | None:
     files = Files(choice.analysis.source.project)
     files.index()
     data = files.get(choice.key)
@@ -70,7 +84,7 @@ def read(choice: Selection) -> dict[str, object] | None:
     record: dict[str, object] = json.loads(data)
     if (
         record.pop("storyModels") != choice.models
-        or record["analysisId"] != analysis["analysisId"]
+        or record["analysisId"] != choice.analysis.analysis_id
     ):
         return None
     return record
