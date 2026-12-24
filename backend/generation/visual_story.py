@@ -7,6 +7,7 @@ from threading import Event
 from uuid import uuid4
 
 from backend.contracts.generation import Dialogue, FrameRef, StoryEvent, Transcript
+from backend.generation import characters
 from backend.generation.dialogue import (
     _PROFILE,
     Json,
@@ -110,7 +111,13 @@ def _read(reply: Json, ids: list[str]) -> list[tuple[str, list[str]]]:
 
 # @requirement REQ-GEN-002
 def _request(
-    server: Server, stop: Event, batch: StoryBatch, user: str, ids: list[str]
+    server: Server,
+    stop: Event,
+    batch: StoryBatch,
+    user: str,
+    ids: list[str],
+    task: str,
+    annotations: characters.Annotations | None,
 ) -> list[tuple[str, list[str]]] | None:
     """None требует дробления группы, [] означает отсутствие событий."""
     schema = _schema("events", "sourceIds", ids)
@@ -124,7 +131,10 @@ def _request(
     for index, frame in enumerate(batch.frames, 1):
         label = f"\nF{index} ({frame.time_ms} мс):\n"
         parts.append({"type": "text", "text": label})
-        url = "data:image/png;base64," + b64encode(frame.png).decode("ascii")
+        png = frame.png
+        if annotations is not None:
+            png = characters.marked(png, annotations.get(int(frame.frame_id[1:]), []))
+        url = "data:image/png;base64," + b64encode(png).decode("ascii")
         parts.append({"type": "image_url", "image_url": {"url": url}})
     correction = ""
     truncated = False
@@ -133,7 +143,7 @@ def _request(
         reply = server.chat(
             {
                 "messages": [
-                    {"role": "system", "content": _TASK + correction},
+                    {"role": "system", "content": task + correction},
                     {"role": "user", "content": parts},
                 ],
                 "response_format": {
@@ -144,7 +154,14 @@ def _request(
         )
         _check(stop)
         try:
-            return _read(reply, ids)
+            rows = _read(reply, ids)
+            if annotations is not None and any(
+                characters.has_label(text) for text, _ in rows
+            ):
+                raise _Correction(
+                    "Вместо ID рамки используй имя или нейтральное описание."
+                )
+            return rows
         except _Correction as exc:
             if isinstance(exc, _Truncated):
                 if truncated and len(batch.frames) > 1:
@@ -167,24 +184,40 @@ def _event_time(event: StoryEvent, starts: dict[str, int]) -> int:
 
 
 def _analyse(
-    server: Server, stop: Event, batch: StoryBatch, events: list[StoryEvent]
+    server: Server,
+    stop: Event,
+    batch: StoryBatch,
+    events: list[StoryEvent],
+    annotations: characters.Annotations | None = None,
 ) -> None:
     _check(stop)
     frames = {f"F{i}": f for i, f in enumerate(batch.frames, 1)}
     speech = {f"S{i}": s for i, s in enumerate(batch.segments, 1)}
-    user = json.dumps(
-        {
-            "previous": events[-1]["text"] if events else None,
-            "speech": {k: {**s, "segmentId": k} for k, s in speech.items()},
-        },
-        ensure_ascii=False,
-    ).replace("<", "\\u003c")
+    task = _TASK
+    context: Json = {
+        "previous": events[-1]["text"] if events else None,
+        "speech": {k: {**s, "segmentId": k} for k, s in speech.items()},
+    }
+    if annotations is not None:
+        task += characters.GUIDE
+        context["faces"] = {
+            key: {
+                p["id"]: p["name"]
+                for p in characters.visible(annotations, [f.frame_id])
+            }
+            for key, f in frames.items()
+        }
+    user = json.dumps(context, ensure_ascii=False).replace("<", "\\u003c")
     # Оценка до chat: HTTP-переполнение закрывает Server. До 16×16
     # визуальных токенов на PNG 512 px, плюс подписи, шаблон и уточнение.
     budget = _PROFILE.context_tokens - _PROFILE.reply_tokens
     ids = [*frames, *speech]
-    estimate = len((_TASK + user + ", ".join(ids)).encode()) + 512 + 288 * len(frames)
-    rows = _request(server, stop, batch, user, ids) if estimate <= budget else None
+    estimate = len((task + user + ", ".join(ids)).encode()) + 512 + 288 * len(frames)
+    rows = (
+        _request(server, stop, batch, user, ids, task, annotations)
+        if estimate <= budget
+        else None
+    )
     if rows is None:
         _check(stop)
         if len(frames) < 2:
@@ -196,25 +229,30 @@ def _analyse(
         j = sum((s["startMs"] + s["endMs"]) // 2 < cut for s in batch.segments)
         left = StoryBatch(batch.frames[:mid], batch.segments[:j], batch.start_ms, cut)
         right = StoryBatch(batch.frames[mid:], batch.segments[j:], cut, batch.end_ms)
-        _analyse(server, stop, left, events)
-        _analyse(server, stop, right, events)
+        _analyse(server, stop, left, events, annotations)
+        _analyse(server, stop, right, events, annotations)
         return
 
     starts = {s["segmentId"]: s["startMs"] for s in batch.segments}
     scene: list[StoryEvent] = []
     for text, refs in rows:
-        scene.append(
-            StoryEvent(
-                eventId="",
-                text=text,
-                segmentIds=[s["segmentId"] for key, s in speech.items() if key in refs],
-                frames=[
-                    FrameRef(frameId=f.frame_id, timeMs=f.time_ms)
-                    for key, f in frames.items()
-                    if key in refs
-                ],
-            )
+        event = StoryEvent(
+            eventId="",
+            text=text,
+            segmentIds=[s["segmentId"] for key, s in speech.items() if key in refs],
+            frames=[
+                FrameRef(frameId=f.frame_id, timeMs=f.time_ms)
+                for key, f in frames.items()
+                if key in refs
+            ],
         )
+        # @requirement REQ-GEN-005
+        # @requirement REQ-CAST-006
+        if annotations is not None:
+            event["characters"] = characters.visible(
+                annotations, [f["frameId"] for f in event["frames"]]
+            )
+        scene.append(event)
     events.extend(sorted(scene, key=lambda event: _event_time(event, starts)))
 
 
@@ -224,6 +262,7 @@ def generate_visual_story(
     transcript: Transcript,
     stop: Event,
     progress: Callable[[int, int], None],
+    catalog: tuple[str, characters.Annotations] | None = None,
 ) -> Dialogue:
     _check(stop)
     starts = {s["segmentId"]: s["startMs"] for s in transcript["segments"]}
@@ -234,7 +273,7 @@ def generate_visual_story(
     with Server(_PROFILE, stop) as server:
         with story_batches(project, transcript, stop) as (count, batches):
             for index, batch in enumerate(batches, 1):
-                _analyse(server, stop, batch, events)
+                _analyse(server, stop, batch, events, catalog[1] if catalog else None)
                 progress(index, 2 * count)
                 _check(stop)
         # Фраза отнесена к группе по середине, а начаться могла в предыдущей.
@@ -242,13 +281,21 @@ def generate_visual_story(
         for i, event in enumerate(events, 1):
             event["eventId"] = f"e{i}"
         lines = write_script(server, stop, events, count, progress)
+        # @requirement REQ-GEN-011
+        if catalog and any(characters.has_label(line["text"]) for line in lines):
+            raise ServerError(
+                "Пересказ: сценарий содержит ID рамки вместо описания персонажа."
+            )
         if not events:
             progress(2 * count, 2 * count)
     _check(stop)
-    return Dialogue(
+    result = Dialogue(
         dialogueId=uuid4().hex,
         transcriptId=transcript["transcriptId"],
-        mode="multimodal",
+        mode="characters" if catalog else "multimodal",
         events=events,
         lines=lines,
     )
+    if catalog:
+        result["castId"] = catalog[0]
+    return result

@@ -8,9 +8,10 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
-from typing import Literal, cast
+from typing import cast
 
 from backend.cache.files import Files
+from backend.cast import store
 from backend.contracts import generation, ipc
 from backend.generation.transcription import read_transcript_by_id
 from backend.inference.server import ServerError
@@ -24,14 +25,14 @@ class Selection:
     project: ProjectFile
     transcript_id: str
     dialogue_id: str | None
-    mode: Literal["dialogue", "multimodal"]
+    mode: generation.DialogueMode
 
     # @requirement REQ-GEN-016
     @property
     def key(self) -> str:
         identity = self.transcript_id.encode()
-        if self.mode == "multimodal":
-            identity += b"\0multimodal"
+        if self.mode != "dialogue":
+            identity += b"\0" + self.mode.encode()
         return "dialogue-" + sha256(identity).hexdigest()
 
 
@@ -40,8 +41,8 @@ def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Se
     if not isinstance(transcript, str) or not transcript.strip() or "\0" in transcript:
         raise ValueError("Укажите идентификатор расшифровки")
     mode = fields.pop("mode", "dialogue")
-    if mode != "dialogue" and mode != "multimodal":
-        raise ValueError("Способ анализа: dialogue или multimodal")
+    if mode != "dialogue" and mode != "multimodal" and mode != "characters":
+        raise ValueError("Способ анализа: dialogue, multimodal или characters")
     dialogue = None
     if read and "dialogueId" in fields:
         value = fields.pop("dialogueId")
@@ -68,6 +69,10 @@ def read(choice: Selection) -> generation.Dialogue | None:
         result["transcriptId"] != choice.transcript_id
         or result.get("mode", "dialogue") != choice.mode
         or (choice.dialogue_id and choice.dialogue_id != result["dialogueId"])
+    ):
+        return None
+    if choice.mode == "characters" and (
+        not result.get("castId") or result["castId"] != store.cast_id(choice.project)
     ):
         return None
     return result
@@ -111,7 +116,17 @@ def run(
         started = monotonic_ns()
         # @requirement REQ-GEN-002
         # @requirement REQ-GEN-004
-        if choice.mode == "multimodal":
+        if choice.mode == "characters":
+            from backend.generation.visual_story import generate_visual_story
+
+            try:
+                catalog = store.annotations(project)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{exc}. На вкладке «Персонажи» распознайте лица и оставьте хотя бы одну группу включённой."
+                ) from exc
+            result = generate_visual_story(project, speech, stop, progress, catalog)
+        elif choice.mode == "multimodal":
             from backend.generation.visual_story import generate_visual_story
 
             result = generate_visual_story(project, speech, stop, progress)
@@ -136,6 +151,13 @@ def run(
             if read_transcript_by_id(project, choice.transcript_id) != transcript:
                 raise Unavailable(
                     "Расшифровка изменилась во время восстановления сюжета."
+                )
+            # @requirement REQ-CAST-006
+            if choice.mode == "characters" and (
+                not result.get("castId") or result["castId"] != store.cast_id(project)
+            ):
+                raise ValueError(
+                    "Каталог персонажей изменился. Повторите восстановление сюжета."
                 )
             publish(pending, final)
 

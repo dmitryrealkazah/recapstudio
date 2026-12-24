@@ -70,10 +70,13 @@ class TranscriptResult(TypedDict):
     transcript: Transcript | None
 
 
+type DialogueMode = Literal["dialogue", "multimodal", "characters"]
+
+
 class GenerateDialogueParams(TypedDict):
     inputRevision: str
     transcriptId: str
-    mode: NotRequired[Literal["dialogue", "multimodal"]]
+    mode: NotRequired[DialogueMode]
 
 
 class DialogueParams(GenerateDialogueParams):
@@ -96,10 +99,16 @@ class FrameRef(TypedDict):
     timeMs: int
 
 
+class Character(TypedDict):
+    id: str
+    name: str
+
+
 class StoryEvent(TypedDict):
     eventId: str
     segmentIds: list[str]
     frames: NotRequired[list[FrameRef]]
+    characters: NotRequired[list[Character]]
     text: str
 
 
@@ -109,7 +118,8 @@ class ScriptLine(TypedDict):
 
 
 class Dialogue(TypedDict):
-    mode: NotRequired[Literal["dialogue", "multimodal"]]
+    mode: NotRequired[DialogueMode]
+    castId: NotRequired[str]
     elapsedMs: NotRequired[int]
     dialogueId: str
     transcriptId: str
