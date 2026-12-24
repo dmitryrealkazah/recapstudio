@@ -81,12 +81,16 @@ def _leak() -> dict[str, object]:
 
 # @verifies REQ-CAST-006
 # @verifies REQ-GEN-011
-def test_repeated_label_splits_and_rebinds_both_halves() -> None:
+@pytest.mark.parametrize(
+    "leak",
+    [_leak(), answer(events=[{"sourceIds": ["F1", "S1"], "text": "Анна вошла."}])],
+)
+def test_repeated_leak_splits_and_rebinds_both_halves(leak: dict[str, object]) -> None:
     server = Mock()
     texts = ["Мужчина в шляпе вошёл.", "Анна вышла."]
     server.chat.side_effect = [
-        _leak(),
-        _leak(),
+        leak,
+        leak,
         *(answer(events=[{"sourceIds": ["F1", "S1"], "text": t}]) for t in texts),
     ]
     batch = StoryBatch(
@@ -106,18 +110,166 @@ def test_repeated_label_splits_and_rebinds_both_halves() -> None:
     visual_story._analyse(server, Event(), batch, events, annotations)
     original, retry, left, right = server.chat.call_args_list
     correction = retry.args[0]["messages"][0]["content"]
-    assert "жёлтых" in correction and "одежде" in correction
+    if leak == _leak():
+        assert "жёлтых" in correction and "одежде" in correction
+    else:
+        assert "имя" in correction and "Анна" not in correction
     assert original.args[0]["messages"][1] == retry.args[0]["messages"][1]
     assert [e["text"] for e in events] == texts
     assert [e["segmentIds"] for e in events] == [["s7"], ["s8"]]
     for event, call, i in zip(events, (left, right), (5, 9), strict=True):
         face = annotations[i][0]
         system, user = call.args[0]["messages"]
-        assert system == original.args[0]["messages"][0]
+        if face["name"]:
+            assert system == original.args[0]["messages"][0]
+        else:
+            assert system["content"] == visual_story._TASK + characters.GUIDE
         data = json.loads(user["content"][0]["text"])
         assert data["faces"] == {"F1": {face["id"]: face["name"]}}
         assert event["frames"] == [{"frameId": f"f{i}", "timeMs": i * 40}]
         assert event["characters"] == [{"id": face["id"], "name": face["name"]}]
+
+
+# @verifies REQ-CAST-006
+# @verifies REQ-GEN-011
+def test_previous_name_stays_checked_across_nested_splits() -> None:
+    server = Mock()
+    leak = answer(events=[{"sourceIds": ["S1"], "text": "Анна обещала вернуться."}])
+    server.chat.side_effect = [
+        leak,
+        leak,
+        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+        leak,
+        leak,  # правая половина тоже дробится
+        leak,
+        answer(events=[{"sourceIds": ["S1"], "text": "Кто-то обещал вернуться."}]),
+        answer(events=[]),
+    ]
+    batch = StoryBatch(
+        (_frame(5), _frame(9), _frame(13)),
+        (Segment(segmentId="s8", startMs=320, endMs=400, text="Вернусь."),),
+        160,
+        560,
+    )
+    annotations: characters.Annotations = {
+        5: [{"id": "P001", "name": "Анна", "box": [0, 0, 0.2, 0.2]}],
+    }
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    assert [e["text"] for e in events] == ["Анна вошла.", "Кто-то обещал вернуться."]
+    assert events[1]["segmentIds"] == ["s8"] and not events[1]["characters"]
+    assert server.chat.call_count == 8
+    for call in server.chat.call_args_list[3:7]:
+        system, user = call.args[0]["messages"]
+        assert characters.NAMED_GUIDE not in system["content"]
+        assert "Анна" not in system["content"]
+        data = json.loads(user["content"][0]["text"])
+        assert data.pop("previous") == "Анна вошла."
+        assert "Анна" not in str(data) and not any(data["faces"].values())
+
+
+# @verifies REQ-CAST-006
+@pytest.mark.parametrize("other", ["", "ipek"])
+def test_original_dotted_i_and_case_insensitive_support(other: str) -> None:
+    server = Mock()
+    server.chat.side_effect = [
+        answer(events=[{"sourceIds": ["S1"], "text": "İpek вошла."}]),
+        answer(
+            events=[
+                {"sourceIds": ["F2" if other else "F1"], "text": "İpek вошла."},
+                {"sourceIds": ["S2"], "text": "Упоминалась İpek."},
+            ]
+        ),
+    ]
+    batch = StoryBatch(
+        (_frame(5), _frame(9)),
+        (
+            Segment(segmentId="s7", startMs=180, endMs=220, text="Входите."),
+            Segment(segmentId="s8", startMs=380, endMs=400, text="Где IPEK?"),
+        ),
+        160,
+        420,
+    )
+    annotations: characters.Annotations = {
+        5: [{"id": "P001", "name": "İpek", "box": [0, 0, 0.2, 0.2]}],
+        9: [{"id": "P002", "name": other, "box": [0, 0, 0.2, 0.2]}],
+    }
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    assert server.chat.call_count == 2
+    assert events[0]["characters"][0]["name"] == (other or "İpek")
+    assert events[1]["segmentIds"] == ["s8"] and not events[1]["frames"]
+
+
+# @verifies REQ-CAST-006
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize("refs", [["S1"], ["F2"], ["F2", "S1"]])
+def test_name_requires_its_own_frame_or_phrase(refs: list[str]) -> None:
+    server = Mock()
+    server.chat.side_effect = [
+        answer(events=[{"sourceIds": refs, "text": "Вышла АННА."}]),
+        answer(
+            events=[
+                {"sourceIds": ["S1"], "text": "Кто-то вышел."},
+                {"sourceIds": ["F1"], "text": "Анна вышла."},
+                {"sourceIds": ["S2"], "text": "Упоминалась «Анна»."},
+            ]
+        ),
+    ]
+    batch = StoryBatch(
+        (_frame(5), _frame(9)),
+        (
+            Segment(segmentId="s7", startMs=100, endMs=180, text="Марианна вышла."),
+            Segment(segmentId="s8", startMs=320, endMs=400, text="Где анна?"),
+        ),
+        80,
+        420,
+    )
+    annotations: characters.Annotations = {
+        5: [{"id": "P001", "name": "Анна", "box": [0, 0, 0.2, 0.2]}],
+        9: [{"id": "P002", "name": "Ли", "box": [0, 0, 0.2, 0.2]}],
+    }
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    original, retry = server.chat.call_args_list
+    assert original.args[0]["messages"][1] == retry.args[0]["messages"][1]
+    for call in (original, retry):
+        task = call.args[0]["messages"][0]["content"]
+        assert "Анна" not in task and "обязательно" in task
+    neutral, visible, spoken = events
+    assert neutral["text"] == "Кто-то вышел." and not neutral["frames"]
+    assert visible["characters"] == [{"id": "P001", "name": "Анна"}]
+    assert spoken["segmentIds"] == ["s8"] and spoken["characters"] == []
+    assert not spoken["frames"] and spoken["text"] == "Упоминалась «Анна»."
+
+
+# @verifies REQ-CAST-006
+def test_literal_name_boundaries_and_last_retry() -> None:
+    server = Mock()
+    batch = StoryBatch(
+        (_frame(5),),
+        (Segment(segmentId="s7", startMs=100, endMs=180, text="Идём!"),),
+        80,
+        420,
+    )
+    annotations: characters.Annotations = {
+        5: [
+            {"id": "P001", "name": "Ли", "box": [0, 0, 0.2, 0.2]},
+            {"id": "P002", "name": "Дж. К.", "box": [0.5, 0, 0.2, 0.2]},
+        ],
+    }
+    server.chat.return_value = answer(
+        events=[{"sourceIds": ["S1"], "text": "Лиза и Али ушли к Джо К."}]
+    )
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    assert server.chat.call_count == len(events) == 1
+    server.chat.return_value = answer(
+        events=[{"sourceIds": ["S1"], "text": "Ушёл Дж. К."}]
+    )
+    with pytest.raises(ServerError, match="Сцена с 80 мс"):
+        visual_story._analyse(server, Event(), batch, events, annotations)
+    assert server.chat.call_count == 3 and len(events) == 1
 
 
 # @verifies REQ-CAST-006

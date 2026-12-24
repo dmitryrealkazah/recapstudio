@@ -44,6 +44,10 @@ class _LabelLeak(_Correction):
     """Модель перенесла техническую метку лица в текст события."""
 
 
+class _UnsupportedName(_Correction):
+    """Модель взяла имя из группы, но не из источников события."""
+
+
 def _anchors(refs: set[str]) -> set[str]:
     # Одна фраза может сопровождать несколько разных видимых действий.
     return {key for key in refs if key.startswith("F")} or refs
@@ -122,6 +126,7 @@ def _request(
     ids: list[str],
     task: str,
     annotations: characters.Annotations | None,
+    name_frames: dict[str, set[str]],
 ) -> list[tuple[str, list[str]]] | None:
     """None требует дробления группы, [] означает отсутствие событий."""
     schema = _schema("events", "sourceIds", ids)
@@ -168,10 +173,19 @@ def _request(
                     "Если имя пустое, опиши человека по одежде или внешности, "
                     "например: «Женщина в пальто открыла дверь»."
                 )
+            if name_frames and any(
+                characters.unsupported_name(text, refs, name_frames, batch.segments)
+                for text, refs in rows
+            ):
+                raise _UnsupportedName(
+                    "Источники события не подтверждают имя. Укажи F с рамкой героя "
+                    "и его действием или S, где имя звучит. Если такой опоры нет, "
+                    "опиши событие без имени."
+                )
             return rows
         except _Correction as exc:
             if (
-                isinstance(exc, (_Truncated, _LabelLeak))
+                isinstance(exc, (_Truncated, _LabelLeak, _UnsupportedName))
                 and previous_error is type(exc)
                 and len(batch.frames) > 1
             ):
@@ -199,6 +213,7 @@ def _analyse(
     batch: StoryBatch,
     events: list[StoryEvent],
     annotations: characters.Annotations | None = None,
+    group_names: frozenset[str] = frozenset(),
 ) -> None:
     _check(stop)
     frames = {f"F{i}": f for i, f in enumerate(batch.frames, 1)}
@@ -208,15 +223,27 @@ def _analyse(
         "previous": events[-1]["text"] if events else None,
         "speech": {k: {**s, "segmentId": k} for k, s in speech.items()},
     }
+    name_frames: dict[str, set[str]] = {}
     if annotations is not None:
         task += characters.GUIDE
-        context["faces"] = {
+        faces = {
             key: {
                 p["id"]: p["name"]
                 for p in characters.visible(annotations, [f.frame_id])
             }
             for key, f in frames.items()
         }
+        context["faces"] = faces
+        for key, labels in faces.items():
+            for name in labels.values():
+                if name:
+                    name_frames.setdefault(name, set()).add(key)
+        if name_frames:
+            task += characters.NAMED_GUIDE
+        # Имя из previous может относиться к соседней части исходной группы.
+        # Наследуем только проверку, не кадры-опоры и не данные запроса.
+        for name in group_names:
+            name_frames.setdefault(name, set())
     user = json.dumps(context, ensure_ascii=False).replace("<", "\\u003c")
     # Оценка до chat: HTTP-переполнение закрывает Server. До 16×16
     # визуальных токенов на PNG 512 px, плюс подписи, шаблон и уточнение.
@@ -224,7 +251,7 @@ def _analyse(
     ids = [*frames, *speech]
     estimate = len((task + user + ", ".join(ids)).encode()) + 512 + 288 * len(frames)
     rows = (
-        _request(server, stop, batch, user, ids, task, annotations)
+        _request(server, stop, batch, user, ids, task, annotations, name_frames)
         if estimate <= budget
         else None
     )
@@ -239,8 +266,9 @@ def _analyse(
         j = sum((s["startMs"] + s["endMs"]) // 2 < cut for s in batch.segments)
         left = StoryBatch(batch.frames[:mid], batch.segments[:j], batch.start_ms, cut)
         right = StoryBatch(batch.frames[mid:], batch.segments[j:], cut, batch.end_ms)
-        _analyse(server, stop, left, events, annotations)
-        _analyse(server, stop, right, events, annotations)
+        names = frozenset(name_frames)
+        _analyse(server, stop, left, events, annotations, names)
+        _analyse(server, stop, right, events, annotations, names)
         return
 
     starts = {s["segmentId"]: s["startMs"] for s in batch.segments}

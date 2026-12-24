@@ -107,7 +107,10 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
                 }
             ]
         )
-        chat.side_effect = [scene, script]
+        ungrounded = answer(
+            events=[{"text": "Анна обещала вернуться.", "sourceIds": ["S1"]}]
+        )
+        chat.side_effect = [ungrounded, scene, script]
         ready = run(choice, "r", Event(), Mock(), os.replace)
         assert ready["event"] == "dialogueGenerated"
         result = read(choice)
@@ -126,7 +129,10 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
         ]
         assert alone["characters"] == [{"id": "P001", "name": "Анна"}]
         assert door["characters"] == []
-        system, user = chat.call_args_list[0].args[0]["messages"]
+        first, retry, script_call = chat.call_args_list
+        system, user = first.args[0]["messages"]
+        assert retry.args[0]["messages"][1] == user
+        assert "Анна" not in retry.args[0]["messages"][0]["content"]
         assert "не определяй говорящего" in system["content"]
         parts = user["content"]
         assert json.loads(parts[0]["text"])["faces"] == {
@@ -137,7 +143,8 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
         pictures = [b64decode(p["image_url"]["url"].split(",")[1]) for p in parts[2::2]]
         assert len(set(pictures)) == 3
         # @verifies REQ-GEN-011
-        assert "P001" not in str(chat.call_args_list[1])
+        assert "P001" not in str(script_call)
+        assert "Анна обещала" not in str(script_call)
         saved = files.get(choice.key)
         chat.side_effect = [
             scene,
