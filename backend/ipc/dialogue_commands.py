@@ -59,7 +59,7 @@ def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Se
 
 
 # @requirement REQ-GEN-013
-def read(choice: Selection) -> generation.Dialogue | None:
+def original(choice: Selection) -> generation.Dialogue | None:
     files = Files(choice.project)
     files.index()
     data = files.get(choice.key)
@@ -83,6 +83,19 @@ def read(choice: Selection) -> generation.Dialogue | None:
     ):
         return None
     return result
+
+
+# @requirement REQ-AUDIT-004
+def read(choice: Selection) -> generation.Dialogue | None:
+    from backend.ipc import audit_commands
+
+    story = original(replace(choice, dialogue_id=None))
+    if not story or not choice.dialogue_id or story["dialogueId"] == choice.dialogue_id:
+        return story
+    files = Files(choice.project)
+    files.index()
+    source = replace(choice, dialogue_id=story["dialogueId"])
+    return audit_commands.corrected(files, source, story, choice.dialogue_id)
 
 
 class Unavailable(ValueError):
@@ -179,6 +192,14 @@ def run(
             if current != previous:
                 raise ValueError("Хронология изменилась во время восстановления.")
             if current_versions != versions:
+                if any(
+                    key.startswith("audit-")
+                    and versions.get(key) != current_versions.get(key)
+                    for key in versions.keys() | current_versions.keys()
+                ):
+                    raise ValueError(
+                        "Проверка по речи изменилась во время восстановления хронологии."
+                    )
                 raise ValueError("Сцены изменились во время восстановления хронологии.")
             if read_transcript_by_id(project, choice.transcript_id) != transcript:
                 raise Unavailable(

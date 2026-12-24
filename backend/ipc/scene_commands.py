@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
@@ -15,7 +15,7 @@ from backend.cast import store
 from backend.contracts import generation, ipc
 from backend.generation.transcription import read_transcript_by_id
 from backend.inference.local_api import targets
-from backend.ipc import dialogue_commands, local_commands
+from backend.ipc import audit_commands, dialogue_commands, local_commands
 from backend.project import ProjectFile
 
 if TYPE_CHECKING:
@@ -50,13 +50,47 @@ def _by_parent(files: Files, kind: str, parent: str) -> dict[str, dict[str, Any]
 # @requirement REQ-SCN-004
 def versions(files: Files, source: dialogue_commands.Selection) -> dict[str, str]:
     result = {}
+    identities = {source.dialogue_id}
+    for key, audit in audit_commands.records(files):
+        if key == audit_commands.Selection(source, audit["auditModels"]).key:
+            result[key] = audit["report"]["auditId"]
+            identities.update(audit["copies"])
     for key, record in _records(files, "scenes"):
-        if record["dialogueId"] != source.dialogue_id:
+        if record["dialogueId"] not in identities:
             continue
         models = targets(record.get("sceneModels", {}), STAGES)
-        if key == Selection(source, None, models).key:
+        parent = replace(source, dialogue_id=record["dialogueId"])
+        if key == Selection(parent, None, models).key:
             result[key] = record["analysisId"]
     return result
+
+
+# @requirement REQ-AUDIT-004
+def _sources(
+    source: dialogue_commands.Selection,
+    count: int,
+    records: dict[str, audit_commands.Record],
+) -> Iterator[tuple[dialogue_commands.Selection, dict[str, object]]]:
+    audits = []
+    copies: list[tuple[dialogue_commands.Selection, dict[str, object]]] = []
+    for key, record in records.items():
+        models = record["auditModels"]
+        if key != audit_commands.Selection(source, models).key:
+            continue
+        audits.append({"auditModels": models, "auditId": record["report"]["auditId"]})
+        for identity, snapshot in record["copies"].items():
+            copies.append(
+                (
+                    replace(source, dialogue_id=identity),
+                    {
+                        "originalId": source.dialogue_id,
+                        "auditModels": models,
+                        "eventCount": snapshot["eventCount"],
+                    },
+                )
+            )
+    yield source, {"eventCount": count, **({"audits": audits} if audits else {})}
+    yield from copies
 
 
 # @requirement REQ-SCN-001
@@ -68,6 +102,9 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
     files.index()
     analyses = _by_parent(files, "scenes", "dialogueId")
     narratives = _by_parent(files, "narrative", "analysisId")
+    audits: dict[str, dict[str, audit_commands.Record]] = {}
+    for key, record in audit_commands.records(files):
+        audits.setdefault(record["report"]["dialogueId"], {})[key] = record
     result: list[dict[str, object]] = []
     for key, story in _records(files, "dialogue"):
         choice = dialogue_commands.Selection(
@@ -80,16 +117,21 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
         if (
             key != choice.key
             or not story["events"]
-            or not dialogue_commands.read(choice)
+            or not dialogue_commands.original(choice)
         ):
             continue
         speech = read_transcript_by_id(project, choice.transcript_id)
-        if speech is not None:
+        if speech is None:
+            continue
+        for parent, metadata in _sources(
+            choice, len(story["events"]), audits.get(story["dialogueId"], {})
+        ):
             variants = []
-            for scene_key, analysis in analyses.get(story["dialogueId"], {}).items():
+            assert parent.dialogue_id
+            for scene_key, analysis in analyses.get(parent.dialogue_id, {}).items():
                 models = targets(analysis.get("sceneModels", {}), STAGES)
                 version = analysis["analysisId"]
-                selected = Selection(choice, version, models)
+                selected = Selection(parent, version, models)
                 if scene_key != selected.key:
                     continue
                 variants.append(
@@ -112,13 +154,13 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
                     **local_commands.options(choice.models),
                     **({"variants": variants} if variants else {}),
                     "transcriptId": choice.transcript_id,
-                    "dialogueId": choice.dialogue_id,
+                    "dialogueId": parent.dialogue_id,
                     "mode": choice.mode,
                     "streamIndex": speech["streamIndex"],
                     "title": speech["title"],
                     "bundleId": speech["bundleId"],
                     "revision": speech["revision"],
-                    "eventCount": len(story["events"]),
+                    **metadata,
                 }
             )
     return result

@@ -15,6 +15,7 @@ from backend import models
 from backend.cache.files import publish_new
 from backend.contracts import ModelVersion, ipc
 from backend.ipc import (
+    audit_commands,
     cast_commands,
     dialogue_commands,
     local_commands,
@@ -32,6 +33,7 @@ type Terminal = ipc.Completed | ipc.Stopped | ipc.Failed
 type Experiment = (
     transcription_commands.Selection
     | dialogue_commands.Selection
+    | audit_commands.Selection
     | cast_commands.Selection
     | scene_commands.Selection
     | narrative_commands.Selection
@@ -133,6 +135,7 @@ def serve(
                             cast_commands.Selection,
                             scene_commands.Selection,
                             dialogue_commands.Selection,
+                            audit_commands.Selection,
                             narrative_commands.Selection,
                         ),
                     ):
@@ -160,6 +163,14 @@ def serve(
                     progress,
                     publish_result,
                     publish_first=publish_first,
+                )
+            elif isinstance(attempt.experiment, audit_commands.Selection):
+                result = audit_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_first,
                 )
             elif isinstance(attempt.experiment, scene_commands.Selection):
                 result = scene_commands.run(
@@ -201,6 +212,11 @@ def serve(
         else:
             result = run_build(params, attempt)
         with lock:
+            if result["event"] == "auditReady" and attempt.stop.is_set():
+                # Для уже сохранённого отчёта публикации нет, остановка ещё возможна.
+                result = ipc.Stopped(
+                    type="event", event="stopped", runId=attempt.run_id, stage="audit"
+                )
             # @requirement REQ-RUN-006
             active = None
             write(result)
@@ -368,6 +384,9 @@ def serve(
             "transcript",
             "generateDialogue",
             "dialogue",
+            "audit",
+            "generateAudit",
+            "saveAudit",
             "sceneSources",
             "scenes",
             "generateScenes",
@@ -402,6 +421,16 @@ def serve(
                     if method == "sceneSources":
                         if fields:
                             raise ValueError("Лишние параметры списка хронологий")
+                    elif method == "saveAudit":
+                        version = fields.pop("auditId", None)
+                        decisions = fields.pop("decisions", None)
+                        choice = audit_commands.selection(saved, fields)
+                        report = audit_commands.save(choice, version, decisions)
+                        transcript_epoch += 1
+                        reply(report=report)
+                        return
+                    elif method in ("audit", "generateAudit"):
+                        experiment = audit_commands.selection(saved, fields)
                     elif method in ("scenes", "generateScenes", "saveScenes"):
                         scenes = (
                             fields.pop("scenes", None)
@@ -439,6 +468,7 @@ def serve(
                 if method in (
                     "transcript",
                     "dialogue",
+                    "audit",
                     "cast",
                     "castFaces",
                     "sceneSources",
@@ -449,6 +479,8 @@ def serve(
                     catalog_epoch = cast_epoch
                     reads_cast = method in ("cast", "castFaces")
                     check_film = reads_cast or method in (
+                        "dialogue",
+                        "audit",
                         "scenes",
                         "sceneSources",
                         "narrative",
@@ -457,7 +489,7 @@ def serve(
                         reads_cast
                         or method == "sceneSources"
                         or (
-                            method in ("dialogue", "scenes", "narrative")
+                            method in ("dialogue", "audit", "scenes", "narrative")
                             and params.get("mode") == "characters"
                         )
                     )
@@ -471,6 +503,8 @@ def serve(
                                 response = success(
                                     sources=scene_commands.sources(saved)
                                 )
+                            elif isinstance(experiment, audit_commands.Selection):
+                                response = success(**audit_commands.read(experiment))
                             elif isinstance(experiment, narrative_commands.Selection):
                                 response = success(
                                     result=narrative_commands.read(experiment)
