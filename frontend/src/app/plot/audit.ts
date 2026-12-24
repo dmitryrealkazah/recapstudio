@@ -154,10 +154,10 @@ export class Audit {
   }
 
   // @requirement REQ-AUDIT-003
-  decide(index: number, action?: Decision['action'], text?: string) {
+  decide(index: number, action?: Decision['action'], text?: string | null) {
     if (this.blocked() || this.active() || !this.facts()[index].actionable) return;
     const next = new Map(this.decisions());
-    if (action) next.set(index, { index, action, ...(text !== undefined ? { text } : {}) });
+    if (action) next.set(index, { index, action, ...(text != null ? { text } : {}) });
     else next.delete(index);
     this.decisions.set(next);
     this.status.set('');

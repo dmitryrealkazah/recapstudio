@@ -99,6 +99,18 @@ it('показывает участки без сервера, запускае�
 });
 
 // @verifies REQ-AUDIT-003
+it('при принятии без правки отправляет только индекс и действие без поля text', async () => {
+  const { reply, click, last } = await setup();
+  await reply({ gaps, report });
+  await click('Принять');
+  await click('Сохранить решения');
+  expect(last().method).toBe('saveAudit');
+  expect(last().params).toStrictEqual({
+    ...key, auditId: report.auditId, decisions: [{ index: 1, action: 'accept' }],
+  });
+});
+
+// @verifies REQ-AUDIT-003
 // @verifies REQ-AUDIT-004
 it('различает факты одной группы, сохраняет все решения вручную, читает другой профиль без модели', async () => {
   const { root, fixture, reply, click, button, last, commands, settle, emit } = await setup();
