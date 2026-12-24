@@ -232,6 +232,12 @@ def _group(
     stage = "сцены" if cards else "блоки"
     schema = _schema(cards)
     task = _RULES + (_SCENES if cards else _BLOCKS)
+    if limits.target and not cards:
+        task += (
+            "\nНе объединяй в один блок больше 4 разных записей. "
+            "Точные повторы текста и речи считай одной записью. "
+            "При join=true учитывай в этом лимите и записи из previous."
+        )
     # Верхняя оценка byte-level BPE с запасом на обёртку чата, как в T35.
     name = "scenes" if cards else "blocks"
     budget = limits.input_budget(name, schema) - 256
@@ -246,10 +252,14 @@ def _group(
     ) // 2
     result: list[_Group] = []
     start = 0
+    maximum = (24 if cards else 20) * limits.scale
+    cap = maximum
+    stable = 0
     while start < len(items):
         previous = result[-1].fields if result else None
         tail = items[start - 1] if start else None
-        size = min((24 if cards else 20) * limits.scale, len(items) - start)
+        size = min(cap, len(items) - start)
+        rejected = False
         retry = False
         # Длинное событие T35 может включать речь из нескольких запросов.
         # Учитываем его в покрытии и прогрессе только после последней части.
@@ -335,6 +345,7 @@ def _group(
                 StructuredOutputError,
             ):
                 _check(stop)
+                rejected = True
                 if size > 1:
                     size //= 2
                     continue
@@ -368,6 +379,18 @@ def _group(
                 continuation = True
                 retry = False
                 continue
+            # @requirement REQ-LLM-002
+            # Не повторяем дорогую цепочку неудачных запросов на каждой порции.
+            # Уменьшение только из-за длины входа не меняет лимит модели.
+            if limits.target:
+                if rejected:
+                    cap = size
+                    stable = 0
+                elif size == cap and cap < maximum:
+                    stable += 1
+                    if stable == 2:
+                        cap = min(maximum, cap + max(1, cap // 2))
+                        stable = 0
             start += size
             progress(start)
             _check(stop)

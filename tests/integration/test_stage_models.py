@@ -288,3 +288,53 @@ def test_legacy_dialogue_mixed_analysis_retries_without_losing_events() -> None:
         ["e1"],
     ]
     assert source["events"][0]["text"] == "Нужно закрыть дверь."
+
+
+# @verifies REQ-LLM-002
+# @verifies REQ-SCN-002
+def test_external_group_recovers_gradually_after_rejected_batches() -> None:
+    source, transcript = _sources("dialogue", 160)
+    for i, event in enumerate(source["events"]):
+        event["text"] = f"Действие {i}."
+    model = _MODEL.copy()
+    model["context"] = 65536
+    sizes: list[int] = []
+    scene_sizes: list[int] = []
+
+    def chat(body: dialogue.Json) -> dialogue.Json:
+        system, user = (m["content"] for m in body["messages"])
+        data = json.loads(user)
+        size = len(data["items"])
+        if body["response_format"]["json_schema"]["name"] == "scenes":
+            scene_sizes.append(size)
+            assert "больше 4 разных записей" not in system
+            return _reply(False, {**_CARD, "end": size})
+        assert "больше 4 разных записей" in system and "При join=true" in system
+        sizes.append(size)
+        first = data["items"][0]["text"]
+        if first == "Действие 0." and size > 5:
+            return _reply(False, {"end": size, "text": "Всё сразу."})
+        if first == "Действие 15." and size > 1:
+            raise StructuredOutputError()
+        return _reply(
+            first == "Действие 5.",
+            *({"end": i, "text": "Действие."} for i in range(1, size + 1)),
+        )
+
+    with patch.object(dialogue, "connect") as connect:
+        connect.return_value.__enter__.return_value.chat.side_effect = chat
+        result = scenes.generate_scenes(
+            source,
+            transcript,
+            Event(),
+            Mock(),
+            models={"blocks": model, "scenes": model},
+        )
+    assert sizes[:13] == [80, 40, 20, 10, 5, 5, 5, 7, 3, 1, 1, 1, 2]
+    assert max(sizes[12:]) > 5
+    assert scene_sizes[0] == 96
+    blocks = [block for scene in result for block in scene["blocks"]]
+    assert blocks[4]["eventIds"] == ["e4", "e5"]
+    assert [key for block in blocks for key in block["eventIds"]] == [
+        event["eventId"] for event in source["events"]
+    ]
