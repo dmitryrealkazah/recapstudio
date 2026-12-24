@@ -40,6 +40,10 @@ class _Truncated(_Correction):
     """Ответ исчерпал резерв токенов; не читаем даже синтаксически целый JSON."""
 
 
+class _LabelLeak(_Correction):
+    """Модель перенесла техническую метку лица в текст события."""
+
+
 def _anchors(refs: set[str]) -> set[str]:
     # Одна фраза может сопровождать несколько разных видимых действий.
     return {key for key in refs if key.startswith("F")} or refs
@@ -137,7 +141,7 @@ def _request(
         url = "data:image/png;base64," + b64encode(png).decode("ascii")
         parts.append({"type": "image_url", "image_url": {"url": url}})
     correction = ""
-    truncated = False
+    previous_error: type[_Correction] | None = None
     while True:
         _check(stop)
         reply = server.chat(
@@ -155,18 +159,24 @@ def _request(
         _check(stop)
         try:
             rows = _read(reply, ids)
+            # @requirement REQ-CAST-006
             if annotations is not None and any(
                 characters.has_label(text) for text, _ in rows
             ):
-                raise _Correction(
-                    "Вместо ID рамки используй имя или нейтральное описание."
+                raise _LabelLeak(
+                    "Не выводи метки с жёлтых рамок. Используй заданное имя. "
+                    "Если имя пустое, опиши человека по одежде или внешности, "
+                    "например: «Женщина в пальто открыла дверь»."
                 )
             return rows
         except _Correction as exc:
-            if isinstance(exc, _Truncated):
-                if truncated and len(batch.frames) > 1:
-                    return None
-                truncated = True
+            if (
+                isinstance(exc, (_Truncated, _LabelLeak))
+                and previous_error is type(exc)
+                and len(batch.frames) > 1
+            ):
+                return None
+            previous_error = type(exc)
             reason = str(exc)
         except (ValueError, KeyError, TypeError, RecursionError):
             reason = "Неверная структура ответа."
