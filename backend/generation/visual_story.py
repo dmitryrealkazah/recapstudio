@@ -17,7 +17,8 @@ from backend.generation.dialogue import (
     write_script,
 )
 from backend.generation.story_frames import StoryBatch, story_batches
-from backend.inference.server import ContextOverflow, Server, ServerError
+from backend.generation.transcript_csv import _time as _timecode
+from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
 from backend.project import ProjectFile
 
 _MAX_EVENTS = 4
@@ -35,17 +36,42 @@ F — кадры, S — фразы, время в мс. previous — тольк�
 class _Correction(Exception):
     """Безопасная подсказка для повторного запроса без текста ответа."""
 
+    reason = "модель указала неверные источники события."
+
 
 class _Truncated(_Correction):
     """Ответ исчерпал резерв токенов; не читаем даже синтаксически целый JSON."""
+
+    reason = "модель оборвала описание."
 
 
 class _LabelLeak(_Correction):
     """Модель перенесла техническую метку лица в текст события."""
 
+    reason = "вместо описания персонажа модель вернула метку рамки."
+
 
 class _UnsupportedName(_Correction):
     """Модель взяла имя из группы, но не из источников события."""
+
+    reason = "имя персонажа не подтверждается кадрами или речью."
+
+
+def _scene_error(
+    batch: StoryBatch, reason: str, error_type: type[ServerError] = ServerError
+) -> ServerError:
+    return error_type(f"Сцена на {_timecode(batch.start_ms)}: {reason}")
+
+
+# @requirement REQ-CAST-006
+def _neutral_user(user: str) -> str:
+    # Меняем только копию запроса, а не опоры проверки и метаданные.
+    data = json.loads(user)
+    data.pop("previous")
+    for labels in data["faces"].values():
+        for key in labels:
+            labels[key] = ""
+    return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
 
 
 def _anchors(refs: set[str]) -> set[str]:
@@ -147,23 +173,33 @@ def _request(
         parts.append({"type": "image_url", "image_url": {"url": url}})
     correction = ""
     previous_error: type[_Correction] | None = None
+    neutral = False
     while True:
         _check(stop)
-        reply = server.chat(
-            {
-                "messages": [
-                    {"role": "system", "content": task + correction},
-                    {"role": "user", "content": parts},
-                ],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "events", "strict": True, "schema": schema},
-                },
-            }
-        )
+        request = {
+            "messages": [
+                {"role": "system", "content": task + correction},
+                {"role": "user", "content": parts},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "events", "strict": True, "schema": schema},
+            },
+        }
+        try:
+            reply = server.chat(request)
+        except Cancelled:
+            raise
+        except ServerError as exc:
+            if not neutral:
+                raise
+            _check(stop)
+            raise _scene_error(batch, str(exc), type(exc)) from exc
         _check(stop)
         try:
             rows = _read(reply, ids)
+            if neutral and not rows:
+                raise ValueError
             # @requirement REQ-CAST-006
             if annotations is not None and any(
                 characters.has_label(text) for text, _ in rows
@@ -185,15 +221,36 @@ def _request(
                 )
             return rows
         except _Correction as exc:
+            if neutral:
+                raise _scene_error(batch, exc.reason) from None
             if (
-                isinstance(exc, (_Truncated, _LabelLeak, _UnsupportedName))
-                and previous_error is type(exc)
+                isinstance(exc, _Truncated)
+                and previous_error is _Truncated
                 and len(batch.frames) > 1
             ):
                 return None
+            if isinstance(exc, (_LabelLeak, _UnsupportedName)) and correction:
+                if previous_error not in (_LabelLeak, _UnsupportedName):
+                    raise _scene_error(batch, exc.reason) from None
+                if len(batch.frames) > 1:
+                    return None
+                # Последняя попытка: тот же PNG и та же схема, без подсказок имён.
+                parts = [{"type": "text", "text": _neutral_user(user)}, *parts[1:]]
+                task = _TASK + characters.GUIDE + characters.NEUTRAL_GUIDE
+                correction = ""
+                neutral = True
+                continue
             previous_error = type(exc)
             reason = str(exc)
+        except ServerError as exc:
+            if neutral:
+                raise _scene_error(batch, str(exc)) from None
+            raise
         except (ValueError, KeyError, TypeError, RecursionError):
+            if neutral:
+                raise _scene_error(
+                    batch, "модель не вернула корректное описание."
+                ) from None
             reason = "Неверная структура ответа."
         if correction:
             raise ServerError(f"Сцена с {batch.start_ms} мс: {reason}")

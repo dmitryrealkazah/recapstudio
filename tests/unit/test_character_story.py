@@ -9,7 +9,7 @@ import pytest
 from backend.contracts.generation import Segment, StoryEvent
 from backend.generation import characters, visual_story
 from backend.generation.story_frames import StoryBatch, StoryFrame
-from backend.inference.server import Cancelled, ContextOverflow, ServerError
+from backend.inference.server import Cancelled, ContextOverflow, OutOfVRAM, ServerError
 from tests.integration.test_dialogue_flow import answer
 
 
@@ -279,20 +279,156 @@ def test_literal_name_boundaries_and_last_retry() -> None:
     server.chat.return_value = answer(
         events=[{"sourceIds": ["S1"], "text": "Ушёл Дж. К."}]
     )
-    with pytest.raises(ServerError, match="Сцена с 80 мс"):
+    with pytest.raises(ServerError, match=r"00:00:00\.080"):
         visual_story._analyse(server, Event(), batch, events, annotations)
-    assert server.chat.call_count == 3 and len(events) == 1
+    assert server.chat.call_count == 4 and len(events) == 1
 
 
 # @verifies REQ-CAST-006
-def test_repeated_label_on_one_frame_stops_after_retry() -> None:
+# @verifies REQ-GEN-005
+def test_mixed_errors_split_then_hide_only_prompt_names() -> None:
+    batch = StoryBatch(
+        (_frame(5), _frame(9)),
+        (Segment(segmentId="s8", startMs=320, endMs=400, text="Вернусь."),),
+        160,
+        420,
+    )
+    annotations: characters.Annotations = {
+        5: [{"id": "P001", "name": "Анна", "box": [0, 0, 0.2, 0.2]}],
+        9: [{"id": "P002", "name": "Мария", "box": [0, 0, 0.2, 0.2]}],
+    }
     server = Mock()
-    server.chat.side_effect = [_leak(), _leak()]
-    batch = StoryBatch((_frame(1),), (), 0, 80)
+    leak = answer(events=[{"sourceIds": ["S1"], "text": "Анна вернётся."}])
+    server.chat.side_effect = [
+        _leak(),
+        leak,
+        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+        leak,
+        _leak(),
+        answer(
+            events=[
+                {"sourceIds": ["F1"], "text": "Женщина закрыла дверь."},
+                {"sourceIds": ["S1"], "text": "Прозвучало обещание вернуться."},
+            ]
+        ),
+    ]
     events: list[StoryEvent] = []
-    with pytest.raises(ServerError, match="Сцена с 0 мс: .*рам"):
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    assert server.chat.call_count == 6
+    original, retry, final = [call.args[0] for call in server.chat.call_args_list[-3:]]
+    assert original["messages"][1] == retry["messages"][1]
+    parts = original["messages"][1]["content"]
+    before = json.loads(parts[0]["text"])
+    assert before["previous"] == "Анна вошла." and before["faces"] == {
+        "F1": {"P002": "Мария"}
+    }
+    system, user = final["messages"]
+    assert characters.NAMED_GUIDE not in system["content"]
+    assert (
+        "без имён" in system["content"]
+        and "Не указывай говорящего" in system["content"]
+    )
+    context, *pictures = user["content"]
+    assert json.loads(context["text"]) == {
+        "faces": {"F1": {"P002": ""}},
+        "speech": before["speech"],
+    }
+    assert (
+        pictures == parts[1:]
+        and final["response_format"] == original["response_format"]
+    )
+    previous, speech, action = events
+    assert previous["text"] == "Анна вошла."
+    assert speech["segmentIds"] == ["s8"] and not speech["characters"]
+    assert action["frames"] == [{"frameId": "f9", "timeMs": 360}]
+    assert action["characters"] == [{"id": "P002", "name": "Мария"}]
+
+
+# @verifies REQ-CAST-006
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize(
+    "final,reason",
+    [
+        (_leak(), "метку рамки"),
+        (
+            answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+            "имя персонажа",
+        ),
+        (
+            answer(events=[{"sourceIds": ["S1"], "text": "Мария вернётся."}]),
+            "имя персонажа",
+        ),
+        (
+            answer(events=[{"sourceIds": ["F2"], "text": "Она вошла."}]),
+            "неверные источники",
+        ),
+        (answer(events=[]), "не вернула корректное описание"),
+        ({"choices": [{"finish_reason": "length"}]}, "оборвала описание"),
+        ({"choices": [{"message": {"refusal": "Нет"}}]}, "отказалась"),
+    ],
+)
+def test_final_neutral_attempt_still_checks_original_sources(
+    final: dict[str, object],
+    reason: str,
+) -> None:
+    server = Mock()
+    server.chat.side_effect = [_leak(), _leak(), final]
+    batch = StoryBatch(
+        (_frame(4207),),
+        (Segment(segmentId="s8", startMs=168250, endMs=168300, text="Вернусь."),),
+        168240,
+        168320,
+    )
+    annotations: characters.Annotations = {
+        4207: [{"id": "P002", "name": "Мария", "box": [0, 0, 0.2, 0.2]}],
+    }
+    events: list[StoryEvent] = []
+    with pytest.raises(ServerError, match=r"00:02:48\.240") as error:
+        visual_story._analyse(
+            server, Event(), batch, events, annotations, frozenset({"Анна"})
+        )
+    assert reason in str(error.value)
+    assert "ID" not in str(error.value) and "Раздели" not in str(error.value)
+    assert server.chat.call_count == 3 and not events
+
+
+# @verifies REQ-CAST-006
+@pytest.mark.parametrize(
+    "error_type", [ServerError, ContextOverflow, OutOfVRAM, Cancelled]
+)
+def test_neutral_chat_failure_keeps_type_and_scene_time(
+    error_type: type[ServerError],
+) -> None:
+    server = Mock()
+    failure = error_type("Ошибка Qwen")
+    server.chat.side_effect = [_leak(), _leak(), failure]
+    batch = StoryBatch((_frame(4207),), (), 168240, 168320)
+    events: list[StoryEvent] = []
+    with pytest.raises(error_type) as caught:
         visual_story._analyse(server, Event(), batch, events, {})
-    assert server.chat.call_count == 2 and not events
+    assert type(caught.value) is error_type
+    if error_type is Cancelled:
+        assert caught.value is failure
+    else:
+        assert str(caught.value) == "Сцена на 00:02:48.240: Ошибка Qwen"
+    assert server.chat.call_count == 3 and not events
+
+
+@pytest.mark.parametrize("attempt", [2, 3])
+def test_cancel_before_or_during_neutral_attempt(attempt: int) -> None:
+    stop = Event()
+    server = Mock()
+
+    def reply(_: object) -> dict[str, object]:
+        if server.chat.call_count == attempt:
+            stop.set()
+        return _leak()
+
+    server.chat.side_effect = reply
+    batch = StoryBatch((_frame(1),), (), 0, 80)
+    with pytest.raises(Cancelled):
+        visual_story._analyse(server, stop, batch, [], {})
+    assert server.chat.call_count == attempt
 
 
 def test_cancel_on_repeated_label_prevents_split() -> None:
