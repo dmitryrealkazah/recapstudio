@@ -29,6 +29,15 @@ def _header(name: str) -> bytes:
     return f"RecapStudio/1 {name}\n".encode("ascii")
 
 
+def publish_new(pending: Path, final: Path) -> None:
+    if os.name == "nt":
+        os.rename(pending, final)
+    else:
+        # В отличие от rename на POSIX, link не заменит занятый путь.
+        # Files.put удалит временную ссылку до снятия блокировки.
+        os.link(pending, final)
+
+
 def _owned(path: Path, name: str) -> int | None:
     info = path.lstat()
     if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -44,7 +53,7 @@ class Files:
         self.root = project.path.parent / "cache"
         self.prefix = f"recap-{project.project_id.hex}-"
         self.pattern = re.compile(
-            rf"({self.prefix}((?:pts|cuts|png|selection|transcript|dialogue|cast|scenes)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
+            rf"({self.prefix}((?:pts|cuts|png|selection|transcript|dialogue|cast|scenes|narrative)-[0-9a-f]{{64}})-([0-9]+)\.bin)"
             r"(?:\.[0-9a-f]{32}\.tmp)?"
         )
         self._slots: dict[str, int] = {}
@@ -83,8 +92,10 @@ class Files:
     def keys(self, kind: str) -> list[str]:
         return [key for key in self._slots if key.startswith(kind + "-")]
 
-    def _path(self, key: str) -> Path:
-        return self.root / f"{self.prefix}{key}-{self._slots.get(key, 0)}.bin"
+    def _path(self, key: str, slot: int | None = None) -> Path:
+        if slot is None:
+            slot = self._slots.get(key, 0)
+        return self.root / f"{self.prefix}{key}-{slot}.bin"
 
     def _slot(self, key: str) -> Path:
         # Не затираем чужой файл или запись с утраченным заголовком.
@@ -121,9 +132,17 @@ class Files:
         *,
         stop: Event | None = None,
         publish: Callable[[Path, Path], None] | None = None,
+        fresh_slot: bool = False,
     ) -> None:
         self._check(create=True)
-        path = self._slot(key)
+        # При первой публикации занятый слот может содержать повреждённую
+        # запись. До проверки версии в publish оставляем старый индекс для get.
+        if fresh_slot and key in self._slots:
+            slot = self._slots[key] + 1
+            path = self._path(key, slot)
+        else:
+            path = self._slot(key)
+            slot = self._slots.get(key, 0)
         header = _header(path.name)
         tmp = path.with_suffix(f".bin.{uuid4().hex}.tmp")
         stream = tmp.open("xb")
@@ -138,7 +157,7 @@ class Files:
                 os.replace(tmp, path)
             else:
                 publish(tmp, path)
-            self._slots.setdefault(key, 0)
+            self._slots[key] = slot
         finally:
             tmp.unlink(missing_ok=True)
 

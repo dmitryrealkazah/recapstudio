@@ -1,10 +1,9 @@
-"""Последний успешный пересказ для каждой пары расшифровки и способа."""
+"""Последняя успешная хронология для расшифровки, способа и назначений моделей."""
 
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
-from hashlib import sha256
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
@@ -14,10 +13,13 @@ from backend.cache.files import Files
 from backend.cast import store
 from backend.contracts import generation, ipc
 from backend.generation.transcription import read_transcript_by_id
+from backend.inference.local_api import targets
 from backend.inference.server import ServerError
+from backend.ipc import local_commands
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
+STAGES = {"events", "draft"}
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,7 @@ class Selection:
     transcript_id: str
     dialogue_id: str | None
     mode: generation.DialogueMode
+    models: local_commands.Models = field(default_factory=dict)
 
     # @requirement REQ-GEN-016
     @property
@@ -33,7 +36,7 @@ class Selection:
         identity = self.transcript_id.encode()
         if self.mode != "dialogue":
             identity += b"\0" + self.mode.encode()
-        return "dialogue-" + sha256(identity).hexdigest()
+        return local_commands.variant_key("dialogue", identity, self.models)
 
 
 def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Selection:
@@ -49,9 +52,10 @@ def selection(project: ProjectFile, fields: dict[str, object], read: bool) -> Se
         if not isinstance(value, str) or not value.strip() or "\0" in value:
             raise ValueError("Неверный идентификатор пересказа")
         dialogue = value
+    models = targets(fields.pop("models", {}), STAGES)
     if fields:
         raise ValueError("Лишние параметры пересказа")
-    return Selection(project, transcript, dialogue, mode)
+    return Selection(project, transcript, dialogue, mode, models)
 
 
 # @requirement REQ-GEN-013
@@ -64,7 +68,10 @@ def read(choice: Selection) -> generation.Dialogue | None:
         or read_transcript_by_id(choice.project, choice.transcript_id) is None
     ):
         return None
-    result: generation.Dialogue = json.loads(data)
+    record = json.loads(data)
+    if record.pop("models", {}) != choice.models:
+        return None
+    result: generation.Dialogue = record
     if (
         result["transcriptId"] != choice.transcript_id
         or result.get("mode", "dialogue") != choice.mode
@@ -82,6 +89,17 @@ class Unavailable(ValueError):
     pass
 
 
+# @requirement REQ-SCN-004
+def _snapshot(files: Files, choice: Selection) -> tuple[bytes | None, dict[str, str]]:
+    from backend.ipc import scene_commands
+
+    previous = files.get(choice.key)
+    if previous is None:
+        return None, {}
+    source = replace(choice, dialogue_id=json.loads(previous)["dialogueId"])
+    return previous, scene_commands.versions(files, source)
+
+
 # @requirement REQ-GEN-007
 def run(
     choice: Selection,
@@ -89,6 +107,8 @@ def run(
     stop: Event,
     emit: Callable[[ipc.Progress], None],
     publish: Callable[[Path, Path], None],
+    *,
+    publish_first: Callable[[Path, Path], None] | None = None,
 ) -> generation.DialogueGenerated | ipc.Stopped | ipc.Failed:
     def progress(current: int, total: int) -> None:
         emit(
@@ -113,6 +133,11 @@ def run(
         if not transcript["segments"]:
             raise Unavailable("В расшифровке нет речи.")
         speech = cast(generation.Transcript, transcript)
+        with store._edit_lock(project):
+            files = Files(project)
+            files.index()
+            previous, versions = _snapshot(files, choice)
+        options = local_commands.options(choice.models)
         started = monotonic_ns()
         # @requirement REQ-GEN-002
         # @requirement REQ-GEN-004
@@ -125,15 +150,17 @@ def run(
                 raise ValueError(
                     f"{exc}. На вкладке «Персонажи» распознайте лица и оставьте хотя бы одну группу включённой."
                 ) from exc
-            result = generate_visual_story(project, speech, stop, progress, catalog)
+            result = generate_visual_story(
+                project, speech, stop, progress, catalog, **options
+            )
         elif choice.mode == "multimodal":
             from backend.generation.visual_story import generate_visual_story
 
-            result = generate_visual_story(project, speech, stop, progress)
+            result = generate_visual_story(project, speech, stop, progress, **options)
         else:
             from backend.generation.dialogue import generate_dialogue
 
-            result = generate_dialogue(speech, stop, progress)
+            result = generate_dialogue(speech, stop, progress, **options)
         if (
             result["transcriptId"] != choice.transcript_id
             or result.get("mode", "dialogue") != choice.mode
@@ -148,6 +175,11 @@ def run(
 
         # @requirement REQ-GEN-015
         def commit(pending: Path, final: Path) -> None:
+            current, current_versions = _snapshot(files, choice)
+            if current != previous:
+                raise ValueError("Хронология изменилась во время восстановления.")
+            if current_versions != versions:
+                raise ValueError("Сцены изменились во время восстановления хронологии.")
             if read_transcript_by_id(project, choice.transcript_id) != transcript:
                 raise Unavailable(
                     "Расшифровка изменилась во время восстановления сюжета."
@@ -159,16 +191,22 @@ def run(
                 raise ValueError(
                     "Каталог персонажей изменился. Повторите восстановление сюжета."
                 )
-            publish(pending, final)
+            if previous is None and publish_first is not None:
+                publish_first(pending, final)
+            else:
+                publish(pending, final)
 
-        files = Files(project)
-        files.index()
-        files.put(
-            choice.key,
-            json.dumps(result, ensure_ascii=False).encode(),
-            stop=stop,
-            publish=commit,
-        )
+        data = json.dumps({**result, **options}, ensure_ascii=False).encode()
+        with store._edit_lock(project):
+            files = Files(project)
+            files.index()
+            files.put(
+                choice.key,
+                data,
+                stop=stop,
+                publish=commit,
+                fresh_slot=previous is None,
+            )
         return generation.DialogueGenerated(
             type="event",
             event="dialogueGenerated",

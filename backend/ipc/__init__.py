@@ -12,11 +12,14 @@ from typing import TextIO, cast
 from uuid import uuid4
 
 from backend import models
+from backend.cache.files import publish_new
 from backend.contracts import ModelVersion, ipc
 from backend.ipc import (
     cast_commands,
     dialogue_commands,
+    local_commands,
     model_commands,
+    narrative_commands,
     project_commands,
     scene_commands,
     transcription_commands,
@@ -31,6 +34,7 @@ type Experiment = (
     | dialogue_commands.Selection
     | cast_commands.Selection
     | scene_commands.Selection
+    | narrative_commands.Selection
 )
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
@@ -59,6 +63,7 @@ def serve(
     active: _Attempt | None = None
     worker: Thread | None = None
     reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project-reader")
+    diagnostics = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-probe")
     reader_stop = Event()
     transcript_epoch = 0
     cast_epoch = 0
@@ -116,24 +121,47 @@ def serve(
         # @requirement REQ-GEN-015
         if attempt.experiment:
 
-            def publish_result(pending: Path, final: Path) -> None:
+            def publish_result(
+                pending: Path, final: Path, replace: bool = True
+            ) -> None:
                 with lock:
                     if active is not attempt or attempt.stop.is_set():
                         raise InterruptedError("Операция отменена")
                     if isinstance(
                         attempt.experiment,
-                        (cast_commands.Selection, scene_commands.Selection),
+                        (
+                            cast_commands.Selection,
+                            scene_commands.Selection,
+                            dialogue_commands.Selection,
+                            narrative_commands.Selection,
+                        ),
                     ):
                         projects.snapshot({"inputRevision": params["inputRevision"]})
                     if isinstance(attempt.experiment, cast_commands.Selection):
                         attempt.experiment.check()
+                    if isinstance(attempt.experiment, narrative_commands.Selection):
+                        attempt.experiment.analysis.check()
                     if isinstance(attempt.experiment, scene_commands.Selection):
                         attempt.experiment.publish(pending, final)
+                    elif not replace:
+                        publish_new(pending, final)
                     else:
                         pending.replace(final)
                     attempt.published = True
 
-            if isinstance(attempt.experiment, scene_commands.Selection):
+            def publish_first(pending: Path, final: Path) -> None:
+                publish_result(pending, final, replace=False)
+
+            if isinstance(attempt.experiment, narrative_commands.Selection):
+                result = narrative_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_result,
+                    publish_first=publish_first,
+                )
+            elif isinstance(attempt.experiment, scene_commands.Selection):
                 result = scene_commands.run(
                     attempt.experiment,
                     attempt.run_id,
@@ -156,6 +184,7 @@ def serve(
                     attempt.stop,
                     progress,
                     publish_result,
+                    publish_first=publish_first,
                 )
             else:
                 result = transcription_commands.run(
@@ -292,6 +321,27 @@ def serve(
                     transcript_epoch += 1
                     cast_epoch += 1
                 reply(**result)
+        elif method in ("localModels", "probeModel"):
+
+            def diagnose() -> None:
+                try:
+                    if reader_stop.is_set():
+                        raise InterruptedError("Проверка отменена")
+                    diagnosis = local_commands.execute(method, params)
+                except Exception as exc:
+                    logger.exception("Ошибка проверки локальной модели: %s", method)
+                    with lock:
+                        code = (
+                            "invalidParams"
+                            if isinstance(exc, ValueError)
+                            else f"{method}Failed"
+                        )
+                        fail(code, str(exc) or type(exc).__name__)
+                else:
+                    with lock:
+                        reply(**diagnosis)
+
+            diagnostics.submit(diagnose)
         elif method == "models":
             if params:
                 fail("invalidParams", "Список моделей не принимает параметров")
@@ -322,6 +372,8 @@ def serve(
             "scenes",
             "generateScenes",
             "saveScenes",
+            "narrative",
+            "generateNarrative",
             "recognizeCast",
             "cast",
             "castFaces",
@@ -362,6 +414,8 @@ def serve(
                             transcript_epoch += 1
                             reply(analysis=analysis)
                             return
+                    elif method in ("narrative", "generateNarrative"):
+                        experiment = narrative_commands.selection(saved, fields)
                     elif method == "recognizeCast":
                         experiment = cast_commands.selection(saved, fields)
                     elif method in ("generateDialogue", "dialogue"):
@@ -389,16 +443,21 @@ def serve(
                     "castFaces",
                     "sceneSources",
                     "scenes",
+                    "narrative",
                 ):
                     epoch = transcript_epoch
                     catalog_epoch = cast_epoch
                     reads_cast = method in ("cast", "castFaces")
-                    check_film = reads_cast or method in ("scenes", "sceneSources")
+                    check_film = reads_cast or method in (
+                        "scenes",
+                        "sceneSources",
+                        "narrative",
+                    )
                     depends_on_cast = (
                         reads_cast
                         or method == "sceneSources"
                         or (
-                            method in ("dialogue", "scenes")
+                            method in ("dialogue", "scenes", "narrative")
                             and params.get("mode") == "characters"
                         )
                     )
@@ -411,6 +470,10 @@ def serve(
                             if method == "sceneSources":
                                 response = success(
                                     sources=scene_commands.sources(saved)
+                                )
+                            elif isinstance(experiment, narrative_commands.Selection):
+                                response = success(
+                                    result=narrative_commands.read(experiment)
                                 )
                             elif isinstance(experiment, scene_commands.Selection):
                                 response = success(
@@ -516,3 +579,4 @@ def serve(
         if worker:
             worker.join()
         reader.shutdown()
+        diagnostics.shutdown()

@@ -2,27 +2,27 @@
 
 import json
 import logging
-import os
-from collections.abc import Callable
-from dataclasses import dataclass
-from hashlib import sha256
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 from uuid import uuid4
 
-from backend.cache.files import Files
+from backend.cache.files import Files, publish_new
 from backend.cast import store
 from backend.contracts import generation, ipc
 from backend.generation.transcription import read_transcript_by_id
-from backend.ipc import dialogue_commands
+from backend.inference.local_api import targets
+from backend.ipc import dialogue_commands, local_commands
 from backend.project import ProjectFile
 
 if TYPE_CHECKING:
     from backend.generation.scenes import Scene
 
 logger = logging.getLogger(__name__)
+STAGES = {"blocks", "scenes"}
 
 
 class Analysis(TypedDict):
@@ -33,21 +33,49 @@ class Analysis(TypedDict):
     edited: bool
 
 
+def _records(files: Files, kind: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    for key in sorted(files.keys(kind)):
+        data = files.get(key)
+        if data is not None:
+            yield key, json.loads(data)
+
+
+def _by_parent(files: Files, kind: str, parent: str) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for key, record in _records(files, kind):
+        grouped.setdefault(record[parent], {})[key] = record
+    return grouped
+
+
+# @requirement REQ-SCN-004
+def versions(files: Files, source: dialogue_commands.Selection) -> dict[str, str]:
+    result = {}
+    for key, record in _records(files, "scenes"):
+        if record["dialogueId"] != source.dialogue_id:
+            continue
+        models = targets(record.get("sceneModels", {}), STAGES)
+        if key == Selection(source, None, models).key:
+            result[key] = record["analysisId"]
+    return result
+
+
 # @requirement REQ-SCN-001
+# @requirement REQ-LLM-003
 def sources(project: ProjectFile) -> list[dict[str, object]]:
+    from backend.ipc import narrative_commands
+
     files = Files(project)
     files.index()
+    analyses = _by_parent(files, "scenes", "dialogueId")
+    narratives = _by_parent(files, "narrative", "analysisId")
     result: list[dict[str, object]] = []
-    for key in sorted(files.keys("dialogue")):
-        data = files.get(key)
-        if data is None:
-            continue
-        story: generation.Dialogue = json.loads(data)
+    for key, story in _records(files, "dialogue"):
         choice = dialogue_commands.Selection(
             project,
             story["transcriptId"],
             story["dialogueId"],
             story.get("mode", "dialogue"),
+            targets(story.get("models", {}), dialogue_commands.STAGES),
         )
         if (
             key != choice.key
@@ -57,8 +85,32 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
             continue
         speech = read_transcript_by_id(project, choice.transcript_id)
         if speech is not None:
+            variants = []
+            for scene_key, analysis in analyses.get(story["dialogueId"], {}).items():
+                models = targets(analysis.get("sceneModels", {}), STAGES)
+                version = analysis["analysisId"]
+                selected = Selection(choice, version, models)
+                if scene_key != selected.key:
+                    continue
+                variants.append(
+                    {
+                        "sceneModels": models,
+                        "analysisId": version,
+                        "edited": analysis["edited"],
+                        "elapsedMs": analysis["elapsedMs"],
+                        "sceneCount": len(analysis["scenes"]),
+                        "blockCount": sum(
+                            len(scene["blocks"]) for scene in analysis["scenes"]
+                        ),
+                        "narratives": narrative_commands.summaries(
+                            selected, narratives.get(version, {})
+                        ),
+                    }
+                )
             result.append(
                 {
+                    **local_commands.options(choice.models),
+                    **({"variants": variants} if variants else {}),
                     "transcriptId": choice.transcript_id,
                     "dialogueId": choice.dialogue_id,
                     "mode": choice.mode,
@@ -76,11 +128,12 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
 class Selection:
     source: dialogue_commands.Selection
     analysis_id: str | None
+    models: local_commands.Models = field(default_factory=dict)
 
     @property
     def key(self) -> str:
         identity = json.dumps([self.source.key, self.source.dialogue_id]).encode()
-        return "scenes-" + sha256(identity).hexdigest()
+        return local_commands.variant_key("scenes", identity, self.models)
 
     # @requirement REQ-SCN-004
     def check(self) -> tuple[generation.Dialogue, Analysis | None]:
@@ -98,12 +151,8 @@ class Selection:
         self.check()
         if self.analysis_id is not None:
             pending.replace(final)
-        elif os.name == "nt":
-            os.rename(pending, final)
         else:
-            # В отличие от rename на POSIX, link не заменит занятый путь.
-            # Files.put удалит временную ссылку до снятия блокировки.
-            os.link(pending, final)
+            publish_new(pending, final)
 
 
 def selection(
@@ -120,7 +169,10 @@ def selection(
             raise ValueError("Неверная версия разбора")
     if "dialogueId" not in fields or "mode" not in fields:
         raise ValueError("Укажите хронологию и способ анализа")
-    return Selection(dialogue_commands.selection(project, fields, True), version)
+    models = targets(fields.pop("sceneModels", {}), STAGES)
+    return Selection(
+        dialogue_commands.selection(project, fields, True), version, models
+    )
 
 
 def _stored(choice: Selection) -> Analysis | None:
@@ -129,7 +181,10 @@ def _stored(choice: Selection) -> Analysis | None:
     data = files.get(choice.key)
     if data is None:
         return None
-    analysis: Analysis = json.loads(data)
+    record = json.loads(data)
+    if record.pop("sceneModels", {}) != choice.models:
+        raise ValueError("Разбор не соответствует настройкам")
+    analysis: Analysis = record
     if analysis["dialogueId"] != choice.source.dialogue_id:
         raise ValueError("Разбор не соответствует хронологии")
     return analysis
@@ -159,13 +214,22 @@ def _store(
         elapsedMs=elapsed,
         edited=edited,
     )
-    data = json.dumps(analysis, ensure_ascii=False).encode()
+    record = dict(analysis)
+    if choice.models:
+        record["sceneModels"] = choice.models
+    data = json.dumps(record, ensure_ascii=False).encode()
     # Один замок с правками персонажей для обоих путей записи сцен.
     # Ждём его до входа в критическую секцию IPC, чтобы оставалась доступна остановка.
     with store._edit_lock(choice.source.project):
         files = Files(choice.source.project)
         files.index()
-        files.put(choice.key, data, stop=stop, publish=publish)
+        files.put(
+            choice.key,
+            data,
+            stop=stop,
+            publish=publish,
+            fresh_slot=choice.analysis_id is None,
+        )
     return analysis
 
 
@@ -207,7 +271,11 @@ def run(
             raise ValueError("Расшифровка устарела или удалена")
         started = monotonic_ns()
         scenes = generate_scenes(
-            story, cast(generation.Transcript, speech), stop, progress
+            story,
+            cast(generation.Transcript, speech),
+            stop,
+            progress,
+            **local_commands.options(choice.models),
         )
         elapsed = (monotonic_ns() - started) // 1_000_000
         analysis = _store(choice, story, scenes, elapsed, False, publish, stop)

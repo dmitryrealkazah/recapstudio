@@ -513,7 +513,7 @@ IPC: `localModels({baseUrl}) -> {models: string[]}`, `probeModel({target, vision
 
 ### T60 — Команды и хранение вариантов
 
-После: контракты T57–T59. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/integration/test_variants_ipc.py`, `tests/unit/test_variants.py`. Связи: REQ-LLM-001–003, REQ-PLT-001–002, REQ-SCN-004.
+После: контракты T57–T59. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/integration/test_variants_ipc.py`, `tests/unit/test_model_variants.py`. Связи: REQ-LLM-001–003, REQ-PLT-001–002, REQ-SCN-004.
 
 - **Worker:** подключить проверки сервера, назначения моделей, раздельную запись и чтение по полной версии входов, генерацию пересказа, прогресс и остановку.
 - **Reviewer:** проверить совместимость ключей, одновременные операции, замену источника и правки во время работы, ошибки и очистку.
