@@ -1,0 +1,131 @@
+<section>
+  <div class="row">
+    <h2>Хронология серии</h2>
+    <button [disabled]="active() || dirty() || loading()" (click)="refresh()">Обновить список</button>
+  </div>
+  <p>Сохранённые правки сцен хранятся в кэше проекта. После повторного распознавания речи они станут недоступны.
+    Для хронологии с персонажами правки также станут недоступны после изменения каталога персонажей.</p>
+  @if (sources().length) {
+    <p>Выберите готовую хронологию. Локальная Qwen объединит события в блоки и сцены без повторного анализа фильма.</p>
+    <div class="sources" role="group" aria-label="Готовые хронологии">
+      @for (source of sources(); track source.dialogueId) {
+        <button [attr.aria-pressed]="source === selected()" [disabled]="active() || dirty()" (click)="select(source)">
+          <span>№{{ source.streamIndex }} · {{ source.title }} <small>{{ source.revision.slice(0, 8) }}</small></span>
+          <span>{{ modes[source.mode] }}</span>
+          <small>Событий: {{ source.eventCount }}</small>
+        </button>
+      }
+    </div>
+    @if (selected(); as source) {
+      <p class="accent">Дорожка №{{ source.streamIndex }} · {{ source.title }} · {{ modes[source.mode] }} · Событий: {{ source.eventCount }}</p>
+    }
+  } @else if (!loading() && !error()) {
+    <p>Нет готовых хронологий. Откройте расшифровку и нажмите «Восстановить сюжет».</p>
+    <button (click)="recognition.emit()">Перейти к распознаванию</button>
+  }
+  @if (loading()) { <p role="status">Чтение хронологии…</p> }
+  @if (events().size && !active()) {
+    <div class="row">
+      <button [class.primary]="!analysis()" [disabled]="dirty()" (click)="generate()">
+        {{ analysis() ? 'Разобрать заново' : 'Разобрать на сцены' }}
+      </button>
+      @if (analysis(); as result) {
+        <small>Сцен: {{ scenes().length }} · Разбор: {{ result.elapsedMs / 1000 }} с
+          {{ result.edited ? ' · Есть сохранённые правки' : '' }}</small>
+      }
+    </div>
+  }
+</section>
+@if (active() || dirty() || error() || status()) {
+  <section class="notice">
+    @if (error()) { <div role="alert">{{ error() }}</div> }
+    <div class="row" role="status">
+      @if (active()) { <progress aria-label="Операция со сценами"></progress> }
+      {{ status() }}
+      @if (runId()) {
+        <button [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+      }
+      @if (dirty() && !active()) {
+        <span>{{ invalid() ? 'Заполните названия, описания и тексты блоков' : 'Несохранённые правки сцен' }}</span>
+        <button (click)="discard()">Отменить правки</button>
+        <button class="primary" [disabled]="invalid()" (click)="save()">Сохранить сцены</button>
+      }
+    </div>
+  </section>
+}
+@for (card of cards(); track card.scene.blocks[0].eventIds[0]; let i = $index) {
+  @let scene = card.scene;
+  <section class="card">
+    <div class="row">
+      <small class="accent">Сцена {{ i + 1 }} · {{ time(card.start) }} — {{ time(card.end) }}</small>
+      <small>Значимость: {{ importance[scene.importance] }}</small>
+    </div>
+    <h2>{{ scene.title }}</h2>
+    <p>{{ scene.summary }}</p>
+    @if (card.people) { <p>В кадре: {{ card.people }}</p> }
+    <details lazy #editor="lazy">
+      <summary>Изменить сцену</summary>
+      @if (editor.open()) {
+        <label>Название
+          <input #title [disabled]="active()" [value]="scene.title" (input)="edit(i, { title: title.value })">
+        </label>
+        <label>Описание
+          <textarea #description rows="4" [disabled]="active()" [value]="scene.summary"
+            (input)="edit(i, { summary: description.value })"></textarea>
+        </label>
+        <label>Значимость
+          <select #level [disabled]="active()" [value]="scene.importance" (change)="edit(i, { importance: $any(level.value) })">
+            <option value="high">Высокая</option>
+            <option value="medium">Средняя</option>
+            <option value="low">Низкая</option>
+          </select>
+        </label>
+        @if (!$last) {
+          <button [disabled]="active()" (click)="merge(i)">Объединить со следующей</button>
+        }
+      }
+    </details>
+    <details lazy #blocks="lazy">
+      <summary>Смысловые блоки · {{ scene.blocks.length }}</summary>
+      @if (blocks.open()) {
+        @for (block of scene.blocks; track block.eventIds[0]; let j = $index) {
+          <article>
+            <label>Блок {{ j + 1 }}
+              <textarea #text rows="3" [disabled]="active()" [value]="block.text"
+                (input)="editBlock(i, j, text.value)"></textarea>
+            </label>
+            <details lazy #sourcesList="lazy">
+              <summary>Исходные события · {{ block.eventIds.length }}</summary>
+              @if (sourcesList.open()) {
+                @for (id of block.eventIds; track id; let k = $index) {
+                  @let event = events().get(id)!;
+                  <div class="event">
+                    <div class="row">
+                      <small>{{ id }} · {{ time(event.start) }} — {{ time(event.end) }}</small>
+                      @if (j || k) {
+                        <button [disabled]="active()" (click)="split(i, j, k)">Разделить перед событием</button>
+                      }
+                    </div>
+                    <p>{{ event.text }}</p>
+                    @for (person of event.characters; track person.id) {
+                      <span class="accent">В кадре: {{ person.name }} {{ person.id }}</span>
+                    }
+                    @for (phrase of event.phrases; track phrase.segmentId) {
+                      <blockquote>
+                        <small>{{ phrase.segmentId }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small>
+                        <p>{{ phrase.text }}</p>
+                      </blockquote>
+                    }
+                    @for (frame of event.frames; track frame.frameId) {
+                      <small>Кадр {{ frame.frameId }} · {{ time(frame.timeMs) }}</small>
+                    }
+                  </div>
+                }
+              }
+            </details>
+          </article>
+        }
+      }
+    </details>
+  </section>
+}

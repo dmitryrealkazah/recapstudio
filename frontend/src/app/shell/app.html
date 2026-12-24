@@ -88,6 +88,18 @@
         </div>
       }
       @switch (tab()) {
+        @case ('Сюжет') {
+          @if (dirty()) {
+            <p>Перед разбором сохраните или отмените правки проекта.</p>
+          } @else if (!p.film || p.unavailable.includes(p.film)) {
+            <p>Укажите доступный MKV в материалах и сохраните проект.</p>
+          } @else if (projectBusy() || downloading() || building()) {
+            <p>Разбор доступен после завершения операции.</p>
+          } @else if (ready()) {
+            <app-plot [revision]="p.inputRevision" [(choice)]="plotChoice" (saved)="refreshCache()"
+              (recognition)="tab.set('Распознавание')" />
+          }
+        }
         @case ('Персонажи')
         @case ('Распознавание') {
           <!-- @requirement REQ-GEN-015 -->

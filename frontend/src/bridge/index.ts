@@ -63,6 +63,18 @@ export type CastEdit =
   | { action: 'move'; faceIds: string[]; targetId: string }
   | { action: 'split'; faceIds: string[] };
 export type DialogueMode = 'dialogue' | 'multimodal' | 'characters';
+export type SceneSource = Model & {
+  transcriptId: string; dialogueId: string; mode: DialogueMode;
+  streamIndex: number; title: string; eventCount: number;
+};
+type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mode'>;
+export type Scene = {
+  title: string; summary: string; importance: 'high' | 'medium' | 'low';
+  blocks: { text: string; eventIds: string[] }[];
+};
+export type SceneAnalysis = {
+  analysisId: string; dialogueId: string; scenes: Scene[]; elapsedMs: number; edited: boolean;
+};
 type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode };
 export type Dialogue = {
   dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number; castId?: string;
@@ -113,6 +125,10 @@ export type Operations = {
   exportTranscript: [Revision & { transcriptId: string }, { path: string; count: number }];
   generateDialogue: [DialogueSource, Attempt];
   dialogue: [DialogueSource & { dialogueId?: string }, { dialogue: Dialogue | null }];
+  sceneSources: [Revision, { sources: SceneSource[] }];
+  scenes: [SceneKey, { analysis: SceneAnalysis | null }];
+  generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
+  saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
   stop: [Attempt, Attempt & { accepted: boolean }];
   versions: [Revision, { versions: Version[] }];
   transfer: [Revision & Build, { timelineFile: string }];
@@ -142,6 +158,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'castReady'; stage: 'cast' }
   | { event: 'transcribed'; stage: 'transcribe'; transcriptId: string }
   | { event: 'dialogueGenerated'; stage: 'dialogue'; dialogueId: string }
+  | { event: 'scenesReady'; stage: 'scenes'; analysisId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

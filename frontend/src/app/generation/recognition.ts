@@ -199,6 +199,9 @@ export class Recognition {
   async generate() {
     const transcript = this.result();
     if (!transcript?.segments.length || this.readingStory() || this.active() || this.exporting()) return;
+    // @requirement REQ-SCN-004
+    if (this.stories()[this.mode()] !== null &&
+      !window.confirm('Восстановить сюжет заново? При замене этой хронологии будет потерян её разбор сцен со всеми правками.')) return;
     const request = ++this.request;
     this.active.set(true);
     this.status.set(this.mode() !== 'dialogue' ? 'Подготовка кадров и анализ…' : 'Восстановление сюжета…');
@@ -299,6 +302,11 @@ export class Recognition {
         if (!transcript) return;
         this.runId.set('');
         this.status.set('Чтение сюжета…');
+        // @requirement REQ-SCN-004
+        const mode = this.mode();
+        if (this.stories()[mode] === null) {
+          this.stories.update(previous => ({ ...previous, [mode]: undefined }));
+        }
         this.readDialogue(transcript, this.request, event.dialogueId);
         this.transcribed.emit();
         return;

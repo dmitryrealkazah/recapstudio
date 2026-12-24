@@ -108,7 +108,7 @@ export class Vertical {
   private receive(event: RunEvent) {
     if (!this.runId() || event.runId !== this.runId() ||
       event.event === 'downloaded' || event.event === 'transcribed' ||
-      event.event === 'dialogueGenerated' || event.event === 'castReady') return;
+      event.event === 'dialogueGenerated' || event.event === 'castReady' || event.event === 'scenesReady') return;
     if (event.event === 'progress') {
       this.status.set(`${stages[event.stage] ?? event.stage}…`);
       return;

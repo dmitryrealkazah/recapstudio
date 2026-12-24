@@ -21,6 +21,7 @@ const transcript = {
 async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = 'narration', replaced = false,
   manualDialogue = false) {
   vi.stubGlobal('isTauri', true);
+  vi.stubGlobal('confirm', vi.fn(() => true));
   const project: Project = {
     name: 'Фильм', path: 'D:\\Проект', film: 'D:\\видео.mkv', inputRevision: 'input',
     radiusSeconds: 4, csv: '', voiceDir: '', mode, lineLimit: 42, readingSpeed: 15,
@@ -119,6 +120,12 @@ it('читает третий сюжет отдельно, показывает 
   expect(line.textContent).toContain('p2');
   expect(line.textContent).toContain('00:00:00.201');
   expect(root.querySelector('.modes')?.textContent).toContain('Время неизвестно');
+  // @verifies REQ-SCN-004
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  click('Восстановить сюжет');
+  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('правками'));
+  expect(calls('generateDialogue')).toHaveLength(0);
+  expect(root.querySelector('.script')?.textContent).toContain('Лена · p1');
   click('Восстановить сюжет');
   await vi.waitFor(() => expect(calls('generateDialogue')[0]?.params).toEqual(source));
   emit({ type: 'event', event: 'stopped', runId: 'd1', stage: 'dialogue' });
@@ -216,6 +223,31 @@ it('запускает видеоряд, сохраняет результат �
   click('Выгрузить CSV');
   await vi.waitFor(() => expect(calls('exportTranscript')[0]?.params)
     .toEqual({ inputRevision: 'input', transcriptId: 'result' }));
+});
+
+// @verifies REQ-SCN-004
+it('после ошибки чтения первой созданной хронологии спрашивает о замене и принимает отказ', async () => {
+  const { root, choose, click, calls, emit, reply, button } = await setup([second], 'narration', false, true);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript')).toHaveLength(2));
+  reply(calls('transcript')[1], { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  reply(calls('dialogue')[0], { dialogue: null });
+  await vi.waitFor(() => expect(root.textContent).toContain('Нет сохранённого сюжета'));
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+  expect(window.confirm).not.toHaveBeenCalled();
+  emit({ type: 'event', stage: 'dialogue', runId: 'd1', event: 'dialogueGenerated', dialogueId: 'new' });
+  await vi.waitFor(() => expect(calls('dialogue')[1]?.params).toMatchObject({ dialogueId: 'new' }));
+  emit({ type: 'response', requestId: calls('dialogue')[1].requestId,
+    error: { code: 'dialogueFailed', stage: 'dialogue', message: 'Ошибка чтения' } });
+  await vi.waitFor(() => expect(root.textContent).toContain('Ошибка чтения'));
+  expect(root.textContent).not.toContain('Нет сохранённого сюжета');
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  click('Восстановить сюжет');
+  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('правками'));
+  expect(button('Восстановить сюжет').disabled).toBe(false);
+  expect(calls('generateDialogue')).toHaveLength(1);
 });
 
 // @verifies REQ-GEN-007

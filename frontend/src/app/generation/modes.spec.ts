@@ -51,6 +51,7 @@ it('дожидается кэша и не заменяет готовый вид
   await view.generate();
   expect(call).toHaveBeenCalledTimes(1);
   expect(view.stories().multimodal).toBe(story);
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
   for (const mismatch of [{ transcriptId: 'other', dialogueId: 'new' }, { dialogueId: 'wrong' }]) {
     call.mockResolvedValueOnce({ runId: 'r' }).mockResolvedValueOnce({ dialogue: { ...story, ...mismatch } });
     await view.generate();
@@ -60,6 +61,7 @@ it('дожидается кэша и не заменяет готовый вид
     expect(view.error()).toContain('Не найден сюжет');
     expect(view.stories().multimodal).toBe(story);
   }
+  vi.mocked(window.confirm).mockRestore();
   for (const frame of [{}, { frameId: ' ', timeMs: 0 }, { frameId: 'f2' },
     { frameId: 'f2', timeMs: -1 }, { frameId: 'f2', timeMs: 0.5 }, { frameId: 'f2', timeMs: '50' }]) {
     const events = [{ ...story.events[0], frames: [frame] }];

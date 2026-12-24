@@ -576,6 +576,11 @@ it('не теряет активную тестовую сборку и обно
   expect(button('← Недавние').disabled).toBe(true);
   emit({ type: 'event', event: 'stopped', runId: 'running', stage: 'edit' });
   await vi.waitFor(() => expect(button('Очистить кэш').disabled).toBe(false));
+  // @verifies REQ-SCN-004
+  vi.stubGlobal('confirm', vi.fn(() => true).mockReturnValueOnce(false));
+  click('Очистить кэш');
+  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('правками'));
+  expect(commands.some(c => c.method === 'clearCache')).toBe(false);
   click('Очистить кэш');
   await vi.waitFor(() => expect(root.textContent).toContain('0 Б'));
   expect(commands.at(-1)).toMatchObject({ method: 'clearCache', params: { inputRevision: 'v1' } });

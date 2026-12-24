@@ -5,6 +5,7 @@ import { Tag } from 'primeng/tag';
 import { BRIDGE, connectNative, Problem, Project, Recent, Sources } from '../bridge';
 import { Materials } from './materials/materials';
 import { CastView } from './cast/cast';
+import { Plot } from './plot/plot';
 import { Recognition, SpeechChoice } from './generation/recognition';
 import { Draft, positive } from './materials/draft';
 import { Phrases } from './phrases/phrases';
@@ -19,7 +20,7 @@ type Picker = keyof Sources | 'directory';
 
 @Component({
   selector: 'app-root',
-  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds, Recognition, CastView],
+  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds, Recognition, CastView, Plot],
   providers: [Draft, AnalysisDraft, BuildRun, Transfer],
   templateUrl: './shell/app.html',
   styleUrls: ['./shell/controls.css', './shell/app.css'],
@@ -40,7 +41,10 @@ export class App {
   private readonly recognition = viewChild(Recognition);
   private readonly cast = viewChild(CastView);
   readonly choice = signal<SpeechChoice>({});
-  readonly recognizing = computed(() => !!this.recognition()?.active() || !!this.cast()?.active());
+  private readonly plot = viewChild(Plot);
+  readonly plotChoice = signal('');
+  readonly recognizing = computed(() => !!this.recognition()?.active() || !!this.cast()?.active() ||
+    !!this.plot()?.active() || !!this.plot()?.dirty());
   readonly projectBusy = computed(() => this.pending() || this.build.active() || this.transfer.pending());
   readonly occupied = computed(() => this.projectBusy() || this.recognizing());
   readonly downloading = computed(() => !!this.models()?.attempt());
@@ -91,7 +95,7 @@ export class App {
   }
 
   // @requirement REQ-UI-002
-  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание', 'Персонажи'] as const;
+  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание', 'Персонажи', 'Сюжет'] as const;
   readonly tab = signal<typeof this.tabs[number]>('Материалы');
 
   constructor() {
@@ -186,7 +190,10 @@ export class App {
   restore(project: Project) {
     const previous = this.project();
     if (previous?.path !== project.path || previous.film !== project.film ||
-      previous.inputRevision !== project.inputRevision) this.choice.set({});
+      previous.inputRevision !== project.inputRevision) {
+      this.choice.set({});
+      this.plotChoice.set('');
+    }
     this.project.set(project);
     this.analysis.restore(project.analysis);
     this.build.reset();
@@ -234,7 +241,9 @@ export class App {
   // @requirement REQ-CACHE-009
   clearCache() {
     const current = this.project();
-    if (!current || this.dirty()) return;
+    if (!current || this.dirty() || this.locked()) return;
+    // @requirement REQ-SCN-004
+    if (!window.confirm('Очистить кэш проекта? Расшифровки, хронологии и все разборы сцен с вашими правками будут удалены.')) return;
     this.run(async () => {
       const cache = await this.bridge.call('clearCache', { inputRevision: current.inputRevision });
       this.project.set({ ...current, cache });
