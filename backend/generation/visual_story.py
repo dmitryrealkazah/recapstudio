@@ -1,4 +1,4 @@
-"""Хронология по кадрам и речи, затем сценарий на том же локальном сервере."""
+"""Хронология по кадрам и речи, затем сценарий по событиям."""
 
 import json
 from base64 import b64encode
@@ -9,15 +9,19 @@ from uuid import uuid4
 from backend.contracts.generation import Dialogue, FrameRef, StoryEvent, Transcript
 from backend.generation import characters
 from backend.generation.dialogue import (
-    _PROFILE,
+    _DEFAULT,
     Json,
+    _Budget,
     _check,
+    _request_body,
     _schema,
+    _Stages,
     _unique,
     write_script,
 )
 from backend.generation.story_frames import StoryBatch, story_batches
 from backend.generation.transcript_csv import _time as _timecode
+from backend.inference.local_api import StructuredOutputError, Target
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
 from backend.project import ProjectFile
 
@@ -72,6 +76,22 @@ def _neutral_user(user: str) -> str:
         for key in labels:
             labels[key] = ""
     return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+
+
+def _source_hint(ids: list[str]) -> str:
+    examples = ['["F1"]']
+    if "S1" in ids:
+        examples.extend(['["S1"]', '["F1","S1"]'])
+    elif "F2" in ids:
+        examples.append('["F1","F2"]')
+    count = "1 ID" if len(ids) == 1 else f"1–{min(_MAX_SOURCES, len(ids))} разных ID"
+    return (
+        f"\nДопустимые ID: {', '.join(ids)}. "
+        f"Примеры sourceIds: {', '.join(examples)}. "
+        f"Выбери {count} на событие. "
+        "Не перечисляй все кадры длинного действия: выбери самые показательные. "
+        "Не используй диапазоны, время и ID персонажей."
+    )
 
 
 def _anchors(refs: set[str]) -> set[str]:
@@ -153,6 +173,7 @@ def _request(
     task: str,
     annotations: characters.Annotations | None,
     name_frames: dict[str, set[str]],
+    limits: _Budget,
 ) -> list[tuple[str, list[str]]] | None:
     """None требует дробления группы, [] означает отсутствие событий."""
     schema = _schema("events", "sourceIds", ids)
@@ -162,6 +183,12 @@ def _request(
     fields = events["items"]["properties"]
     fields["sourceIds"]["maxItems"] = min(_MAX_SOURCES, len(ids))
     fields["text"]["maxLength"] = _MAX_TEXT
+    hint = _source_hint(ids) if limits.target else ""
+    # До 16×16 визуальных токенов на PNG 512 px, плюс подписи, шаблон и уточнение.
+    prompt = task + user + (hint or ", ".join(ids))
+    estimate = len(prompt.encode()) + 512 + 288 * len(batch.frames)
+    if estimate > limits.input_budget("events", schema):
+        return None
     parts: list[Json] = [{"type": "text", "text": user}]
     for index, frame in enumerate(batch.frames, 1):
         label = f"\nF{index} ({frame.time_ms} мс):\n"
@@ -176,18 +203,17 @@ def _request(
     neutral = False
     while True:
         _check(stop)
-        request = {
-            "messages": [
-                {"role": "system", "content": task + correction},
-                {"role": "user", "content": parts},
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "events", "strict": True, "schema": schema},
-            },
-        }
+        request = _request_body(task + hint + correction, parts, "events", schema)
         try:
             reply = server.chat(request)
+        except StructuredOutputError as exc:
+            _check(stop)
+            if neutral or correction:
+                if len(batch.frames) > 1:
+                    return None
+                raise _scene_error(batch, str(exc)) from exc
+            correction = "\nИсправь ответ. Верни только JSON по схеме."
+            continue
         except Cancelled:
             raise
         except ServerError as exc:
@@ -223,6 +249,9 @@ def _request(
         except _Correction as exc:
             if neutral:
                 raise _scene_error(batch, exc.reason) from None
+            if limits.target and correction and len(batch.frames) > 1:
+                # В том числе разные сбои подряд: чужая ссылка, затем имя без опоры.
+                return None
             if (
                 isinstance(exc, _Truncated)
                 and previous_error is _Truncated
@@ -253,8 +282,12 @@ def _request(
                 ) from None
             reason = "Неверная структура ответа."
         if correction:
+            if limits.target and len(batch.frames) > 1:
+                return None
             raise ServerError(f"Сцена с {batch.start_ms} мс: {reason}")
-        correction = f"\nИсправь ответ. {reason} Допустимые ID: {', '.join(ids)}."
+        correction = f"\nИсправь ответ. {reason}"
+        if not hint:
+            correction += f" Допустимые ID: {', '.join(ids)}."
 
 
 # @requirement REQ-GEN-005
@@ -272,6 +305,7 @@ def _analyse(
     events: list[StoryEvent],
     annotations: characters.Annotations | None = None,
     group_names: frozenset[str] = frozenset(),
+    limits: _Budget = _DEFAULT,
 ) -> None:
     _check(stop)
     frames = {f"F{i}": f for i, f in enumerate(batch.frames, 1)}
@@ -303,15 +337,9 @@ def _analyse(
         for name in group_names:
             name_frames.setdefault(name, set())
     user = json.dumps(context, ensure_ascii=False).replace("<", "\\u003c")
-    # Оценка до chat: HTTP-переполнение закрывает Server. До 16×16
-    # визуальных токенов на PNG 512 px, плюс подписи, шаблон и уточнение.
-    budget = _PROFILE.context_tokens - _PROFILE.reply_tokens
     ids = [*frames, *speech]
-    estimate = len((task + user + ", ".join(ids)).encode()) + 512 + 288 * len(frames)
-    rows = (
-        _request(server, stop, batch, user, ids, task, annotations, name_frames)
-        if estimate <= budget
-        else None
+    rows = _request(
+        server, stop, batch, user, ids, task, annotations, name_frames, limits
     )
     if rows is None:
         _check(stop)
@@ -325,8 +353,8 @@ def _analyse(
         left = StoryBatch(batch.frames[:mid], batch.segments[:j], batch.start_ms, cut)
         right = StoryBatch(batch.frames[mid:], batch.segments[j:], cut, batch.end_ms)
         names = frozenset(name_frames)
-        _analyse(server, stop, left, events, annotations, names)
-        _analyse(server, stop, right, events, annotations, names)
+        _analyse(server, stop, left, events, annotations, names, limits)
+        _analyse(server, stop, right, events, annotations, names, limits)
         return
 
     starts = {s["segmentId"]: s["startMs"] for s in batch.segments}
@@ -353,12 +381,15 @@ def _analyse(
 
 
 # @requirement REQ-GEN-016
+# @requirement REQ-LLM-003
 def generate_visual_story(
     project: ProjectFile,
     transcript: Transcript,
     stop: Event,
     progress: Callable[[int, int], None],
     catalog: tuple[str, characters.Annotations] | None = None,
+    *,
+    models: dict[str, Target] | None = None,
 ) -> Dialogue:
     _check(stop)
     starts = {s["segmentId"]: s["startMs"] for s in transcript["segments"]}
@@ -366,17 +397,31 @@ def generate_visual_story(
         raise ValueError("Повтор ID сегмента расшифровки.")
 
     events: list[StoryEvent] = []
-    with Server(_PROFILE, stop) as server:
+    extraction = _Budget((models or {}).get("events"))
+    draft = _Budget((models or {}).get("draft"))
+    with _Stages(stop, Server) as stages:
+        server = stages.use(extraction)
         with story_batches(project, transcript, stop) as (count, batches):
             for index, batch in enumerate(batches, 1):
-                _analyse(server, stop, batch, events, catalog[1] if catalog else None)
+                _analyse(
+                    server,
+                    stop,
+                    batch,
+                    events,
+                    catalog[1] if catalog else None,
+                    limits=extraction,
+                )
                 progress(index, 2 * count)
                 _check(stop)
         # Фраза отнесена к группе по середине, а начаться могла в предыдущей.
         events.sort(key=lambda event: _event_time(event, starts))
         for i, event in enumerate(events, 1):
             event["eventId"] = f"e{i}"
-        lines = write_script(server, stop, events, count, progress)
+        lines = (
+            write_script(stages.use(draft), stop, events, count, progress, draft)
+            if events
+            else []
+        )
         # @requirement REQ-GEN-011
         if catalog and any(characters.has_label(line["text"]) for line in lines):
             raise ServerError(

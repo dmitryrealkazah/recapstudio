@@ -2,12 +2,15 @@
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
 from threading import Event
 from typing import Any
 from uuid import uuid4
 
 from backend.contracts import AnalysisSettings
 from backend.contracts.generation import Dialogue, ScriptLine, StoryEvent, Transcript
+from backend.inference.local_api import StructuredOutputError, Target, connect
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
 from backend.models.catalog import QWEN_8B
 
@@ -38,6 +41,79 @@ _LINES = """Напиши связный нейтральный рассказ д
 Пример: если e1 «Маша пришла на почту», e2 «Маша получила письмо», e3 «В конверте ничего не оказалось», e4 «Маша позвонила брату», нужно {"lines":[{"text":"На почте Маша получила пустой конверт.","eventIds":["e1","e2","e3"]},{"text":"Она позвонила брату.","eventIds":["e4"]}]}."""
 
 type Json = dict[str, Any]
+
+
+# @requirement REQ-LLM-002
+@dataclass(frozen=True)
+class _Budget:
+    target: Target | None = None
+
+    @property
+    def scale(self) -> int:
+        return {32768: 2, 65536: 4}.get(self.target["context"], 1) if self.target else 1
+
+    @property
+    def reply(self) -> int:
+        return _PROFILE.reply_tokens * self.scale
+
+    @property
+    def available(self) -> int:
+        context = self.target["context"] if self.target else _PROFILE.context_tokens
+        return context - self.reply
+
+    def input_budget(self, name: str, schema: Json) -> int:
+        if self.target is None:
+            return self.available
+        return self.available - len(json.dumps(_response_format(name, schema)).encode())
+
+
+_DEFAULT = _Budget()
+
+
+def _response_format(name: str, schema: Json) -> Json:
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": name, "strict": True, "schema": schema},
+    }
+
+
+def _request_body(system: str, user: str | list[Json], name: str, schema: Json) -> Json:
+    return {
+        "response_format": _response_format(name, schema),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    }
+
+
+# @requirement REQ-LLM-002
+class _Stages(ExitStack):
+    """В каждый момент открыт только один сервер, общий для одинаковых назначений."""
+
+    def __init__(self, stop: Event, factory: type[Server]) -> None:
+        super().__init__()
+        self.stop = stop
+        self.factory = factory
+        self.current: Server | None = None
+        self.target: Target | None = None
+
+    def use(self, budget: _Budget) -> Server:
+        _check(self.stop)
+        if self.current is None or self.target != budget.target:
+            self.close()
+            _check(self.stop)
+            self.target = budget.target
+            self.current = self.enter_context(
+                connect(
+                    self.target,
+                    _PROFILE,
+                    self.stop,
+                    self.factory,
+                    reply_tokens=budget.reply,
+                )
+            )
+        return self.current
 
 
 def _schema(name: str, field: str, ids: list[str]) -> Json:
@@ -75,6 +151,7 @@ def _parse(
     ids: list[str],
     *,
     can_shrink: bool = False,
+    external: bool = False,
     previous_text: str | None = None,
     penultimate_text: str | None = None,
 ) -> list[tuple[list[str], str]]:
@@ -90,6 +167,10 @@ def _parse(
             raise local_error(f"{part}: ответ Qwen оборван, исчерпан резерв токенов.")
         if choice["finish_reason"] != "stop":
             raise ServerError(f"{part}: неизвестная причина завершения ответа Qwen.")
+        if not isinstance(choice["message"], dict):
+            raise TypeError
+        if choice["message"].get("refusal"):
+            raise ServerError(f"{part}: модель отказалась от ответа.")
         data = json.loads(choice["message"]["content"], object_pairs_hook=_unique)
         if (
             not isinstance(data, dict)
@@ -183,7 +264,8 @@ def _parse(
             raise local_error(f"{part}: нет ссылки на конец части {ids[-1]}.")
         return result
     except (ValueError, KeyError, TypeError, RecursionError):
-        raise ServerError(f"{part}: неверная структура ответа Qwen.") from None
+        error = StructuredOutputError if external else ServerError
+        raise error(f"{part}: неверная структура ответа Qwen.") from None
 
 
 def _check(stop: Event) -> None:
@@ -191,11 +273,43 @@ def _check(stop: Event) -> None:
         raise Cancelled("Пересказ остановлен.")
 
 
-def _input_json(previous: Json | None, items: dict[str, str]) -> str:
+def _escaped_json(value: object) -> str:
     # Не даём репликам сформировать служебный токен ChatML (<|im_end|> и т.п.).
-    return json.dumps(
-        {"previous": previous, "items": items}, ensure_ascii=False
-    ).replace("<", "\\u003c")
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
+
+def _input_json(previous: Json | None, items: dict[str, str]) -> str:
+    return _escaped_json({"previous": previous, "items": items})
+
+
+_FORMAT = "\nВерни только JSON по схеме, без Markdown. Проверь ссылки."
+_SHORT = (
+    "\nСократи каждое событие до одного короткого предложения, сохрани факты и ссылки."
+)
+
+
+def _suffix(opening: str, key: str) -> str:
+    return (
+        "\n\nПерескажи своими словами от третьего лица, кратко и без прямой речи. "
+        f"{opening}, закончи {key}. Каждый ID используй только один раз. "
+        "Объединяй группы соседних ID. Не добавляй ничего от себя."
+    )
+
+
+def _draft_text_limit(draft: _Budget, count: int) -> int:
+    # Не более двух событий на ID. Оставляем половину места предыдущей строке.
+    key = f"e{2 * count}"
+    schema = _schema("lines", "eventIds", [key])
+    prompt = (
+        _LINES
+        + "\n"
+        + _RULES
+        + key
+        + (_FORMAT if draft.target else "")
+        + _input_json({"text": ""}, {key: ""})
+        + _suffix(f"Начни с {key}", key)
+    )
+    return (draft.input_budget("lines", schema) - 256 - len(prompt.encode())) // 2
 
 
 def _batch(
@@ -207,15 +321,21 @@ def _batch(
     *,
     script: bool,
     penultimate_text: str | None = None,
+    limits: _Budget = _DEFAULT,
+    text_limit: int | None = None,
 ) -> tuple[int, list[tuple[list[str], str]]]:
     name, field, task = (
         ("lines", "eventIds", _LINES) if script else ("events", "segmentIds", _EVENTS)
     )
     # Верхняя оценка для byte-level BPE, 256 токенов на обёртку чата.
     # Ограничиваем и число возможных предложений в ответе.
-    budget = _PROFILE.context_tokens - _PROFILE.reply_tokens - 256
+    reserve = 256
+    if limits.target:
+        reserve += len(_FORMAT.encode())
+        if text_limit is not None:
+            reserve += len(_SHORT.encode())
     items: dict[str, str] = {}
-    prefixes: list[tuple[str, str]] = []
+    prefixes: list[tuple[str, str, list[str], Json]] = []
     first = source[start][0]
     opening = f"Начни с {first}"
     if not script and previous:
@@ -224,15 +344,16 @@ def _batch(
             f"затем укажи {first}. Иначе начни с {first}. "
             f"В обоих случаях отрази смысл {first}"
         )
-    for key, text in source[start : start + 24]:
+    for key, text in source[start : start + 24 * limits.scale]:
         items[key] = text
         system = task + "\n" + _RULES + key
-        suffix = (
-            "\n\nПерескажи своими словами от третьего лица, кратко и без прямой речи. "
-            f"{opening}, закончи {key}. Каждый ID используй только один раз. "
-            "Объединяй группы соседних ID. Не добавляй ничего от себя."
-        )
-        available = budget - len(system.encode()) - len(suffix.encode())
+        suffix = _suffix(opening, key)
+        ids = list(items)
+        if not script and previous:
+            ids.insert(0, previous["segmentId"])
+        schema = _schema(name, field, ids)
+        budget = limits.input_budget(name, schema)
+        available = budget - reserve - len(system.encode()) - len(suffix.encode())
         user = _input_json(previous, items)
         if (
             not prefixes
@@ -244,50 +365,56 @@ def _batch(
             previous = {"segmentId": previous["segmentId"], "text": previous["text"]}
             user = _input_json(previous, items)
         if len(user.encode()) > available:
-            del items[key]
             break
-        prefixes.append((system, user + suffix))
-    if not items:
+        prefixes.append((system, user + suffix, ids, schema))
+    if not prefixes:
         raise ContextOverflow(
             f"Пересказ: {source[start][0]} не помещается в контекст Qwen."
         )
     # При подборе размера уже построены запросы для всех префиксов с тем же
     # previous. Считаем только новые ID, без стыка с предыдущей частью.
     size = len(prefixes)
+    correction = ""
     while True:
         _check(stop)
-        system, user = prefixes[size - 1]
-        ids = list(items)[:size]
-        if not script and previous:
-            ids.insert(0, previous["segmentId"])
-        schema = _schema(name, field, ids)
-        reply = server.chat(
-            {
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": name, "strict": True, "schema": schema},
-                },
-            }
-        )
-        _check(stop)
+        system, user, ids, schema = prefixes[size - 1]
         try:
+            reply = server.chat(_request_body(system + correction, user, name, schema))
+            _check(stop)
             rows = _parse(
                 reply,
                 name,
                 field,
                 ids,
                 can_shrink=size > 1,
+                external=limits.target is not None,
                 previous_text=previous["text"] if not script and previous else None,
                 penultimate_text=penultimate_text,
             )
         except _RetrySmaller:
             size //= 2
             continue
+        except StructuredOutputError:
+            _check(stop)
+            if not limits.target:
+                raise
+            if size > 1:
+                size //= 2
+                continue
+            if _FORMAT in correction:
+                raise
+            correction += _FORMAT
+            continue
         _check(stop)
+        if text_limit is not None and any(
+            len(_escaped_json(text).encode()) - 2 > text_limit for _, text in rows
+        ):
+            if _SHORT in correction:
+                raise ContextOverflow(
+                    f"Пересказ: событие в части {ids[0]}–{ids[-1]} слишком длинное для черновика."
+                )
+            correction += _SHORT
+            continue
         return start + size, rows
 
 
@@ -297,13 +424,16 @@ def write_script(
     events: list[StoryEvent],
     count: int,
     progress: Callable[[int, int], None],
+    limits: _Budget = _DEFAULT,
 ) -> list[ScriptLine]:
     lines: list[ScriptLine] = []
     story = [(e["eventId"], e["text"]) for e in events]
     start = 0
     while start < len(story):
         previous = {"text": lines[-1]["text"]} if lines else None
-        start, rows = _batch(server, stop, story, start, previous, script=True)
+        start, rows = _batch(
+            server, stop, story, start, previous, script=True, limits=limits
+        )
         lines.extend(ScriptLine(eventIds=refs, text=text) for refs, text in rows)
         progress(count + count * start // len(story), 2 * count)
     return lines
@@ -311,7 +441,11 @@ def write_script(
 
 # @requirement REQ-GEN-005
 def generate_dialogue(
-    transcript: Transcript, stop: Event, progress: Callable[[int, int], None]
+    transcript: Transcript,
+    stop: Event,
+    progress: Callable[[int, int], None],
+    *,
+    models: dict[str, Target] | None = None,
 ) -> Dialogue:
     _check(stop)
     segments = [(s["segmentId"], s["text"]) for s in transcript["segments"]]
@@ -321,7 +455,11 @@ def generate_dialogue(
     if len({key for key, _ in segments}) != count:
         raise ValueError("Повтор ID сегмента расшифровки.")
     events: list[StoryEvent] = []
-    with Server(_PROFILE, stop) as server:
+    extraction = _Budget((models or {}).get("events"))
+    draft = _Budget((models or {}).get("draft"))
+    text_limit = _draft_text_limit(draft, count) if extraction.target else None
+    with _Stages(stop, Server) as stages:
+        server = stages.use(extraction)
         start = 0
         while start < count:
             anchor = segments[start - 1][0] if start else None
@@ -341,6 +479,8 @@ def generate_dialogue(
                 start,
                 previous,
                 script=False,
+                limits=extraction,
+                text_limit=text_limit,
                 penultimate_text=(
                     events[-2]["text"]
                     if len(events) >= 2 and events[-2]["segmentIds"][-1] == anchor
@@ -363,7 +503,7 @@ def generate_dialogue(
                 )
             progress(start, 2 * count)
 
-        lines = write_script(server, stop, events, count, progress)
+        lines = write_script(stages.use(draft), stop, events, count, progress, draft)
     _check(stop)
     return Dialogue(
         dialogueId=uuid4().hex,

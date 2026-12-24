@@ -8,7 +8,8 @@ from threading import Event
 from typing import Literal, TypedDict, cast
 
 from backend.contracts.generation import Dialogue, StoryEvent, Transcript
-from backend.generation.dialogue import _PROFILE, Json, _unique
+from backend.generation.dialogue import Json, _Budget, _request_body, _Stages, _unique
+from backend.inference.local_api import StructuredOutputError, Target
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
 
 
@@ -225,16 +226,19 @@ def _group(
     items: list[Json],
     cards: bool,
     progress: Callable[[int], None],
+    limits: _Budget,
+    downstream: _Budget,
 ) -> list[_Group]:
     stage = "сцены" if cards else "блоки"
     schema = _schema(cards)
     task = _RULES + (_SCENES if cards else _BLOCKS)
     # Верхняя оценка byte-level BPE с запасом на обёртку чата, как в T35.
-    budget = _PROFILE.context_tokens - _PROFILE.reply_tokens - 256
+    name = "scenes" if cards else "blocks"
+    budget = limits.input_budget(name, schema) - 256
     # Блок пойдёт и в previous, и на вход разбора сцен. Оставляем
     # половину свободного контекста соседям и полям JSON.
     block_budget = (
-        budget
+        min(budget, downstream.input_budget("scenes", _schema(True)) - 256)
         - max(
             len((_RULES + _BLOCKS + _BLOCK_JOIN).encode()),
             len((_RULES + _SCENES).encode()),
@@ -245,7 +249,7 @@ def _group(
     while start < len(items):
         previous = result[-1].fields if result else None
         tail = items[start - 1] if start else None
-        size = min(24 if cards else 20, len(items) - start)
+        size = min((24 if cards else 20) * limits.scale, len(items) - start)
         retry = False
         # Длинное событие T35 может включать речь из нескольких запросов.
         # Учитываем его в покрытии и прогрессе только после последней части.
@@ -306,34 +310,31 @@ def _group(
                 raise ContextOverflow(
                     f"Разбор: {stage}, запись {start + 1} не помещается в контекст Qwen."
                 )
-            reply = server.chat(
-                {
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "scenes" if cards else "blocks",
-                            "strict": True,
-                            "schema": schema,
-                        },
-                    },
-                }
-            )
-            _check(stop)
+            body = _request_body(system, user, name, schema)
             try:
+                reply = server.chat(body)
+                _check(stop)
                 join, groups = _parse(reply, start, size, cards)
                 if (join and previous is None) or (continuation and not join):
                     raise ValueError
                 if not cards:
                     left = start
                     for group in groups:
-                        if _too_broad(items, left, group.end):
+                        if _too_broad(items, left, group.end) or (
+                            limits.target
+                            and len(_input_json(group.fields["text"]).encode())
+                            > block_budget
+                        ):
                             raise ValueError
                         left = group.end
-            except (ValueError, KeyError, TypeError, RecursionError):
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                RecursionError,
+                StructuredOutputError,
+            ):
+                _check(stop)
                 if size > 1:
                     size //= 2
                     continue
@@ -435,6 +436,8 @@ def generate_scenes(
     transcript: Transcript,
     stop: Event,
     progress: Callable[[int, int], None],
+    *,
+    models: dict[str, Target] | None = None,
 ) -> list[Scene]:
     _check(stop)
     items, ends = _sources(dialogue, transcript, stop)
@@ -444,9 +447,18 @@ def generate_scenes(
     ids = [e["eventId"] for e in dialogue["events"]]
     blocks: list[Block] = []
     scenes: list[Scene] = []
-    with Server(_PROFILE, stop) as server:
+    # @requirement REQ-LLM-003
+    grouping = _Budget((models or {}).get("blocks"))
+    scene_limits = _Budget((models or {}).get("scenes"))
+    with _Stages(stop, Server) as stages:
         groups = _group(
-            server, stop, items, False, lambda n: progress(ends[n], 2 * count)
+            stages.use(grouping),
+            stop,
+            items,
+            False,
+            lambda n: progress(ends[n], 2 * count),
+            grouping,
+            scene_limits,
         )
         start = 0
         summaries = []
@@ -456,11 +468,13 @@ def generate_scenes(
             summaries.append({"text": text, "timeMs": items[start].get("timeMs")})
             start = group.end
         cards = _group(
-            server,
+            stages.use(scene_limits),
             stop,
             summaries,
             True,
             lambda n: progress(count + ends[groups[n - 1].end], 2 * count),
+            scene_limits,
+            scene_limits,
         )
         start = 0
         for card in cards:
