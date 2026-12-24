@@ -480,6 +480,51 @@ T12 проверяет полный сценарий Windows 11 с реальн�
 - **Worker:** реализовать выбор готовой хронологии, запуск, остановку, карточки с раскрытием источников и редактирование. При разделении внутри блока после предупреждения составить тексты двух частей по исходным событиям каждой части. Предупреждать о потере правок перед заменой разбора, очисткой кэша и повторным `generateDialogue` для той же хронологии в «Распознавании».
 - **Reviewer:** проверить разделение внутри отредактированного блока, отказ от замены хронологии без потери правок, доступность на ширине 800 пикселей, длинные списки, смену источника, поздние ответы, конфликт версий и изоляцию операций.
 
+## Внешний локальный сервер, сюжетные линии и пересказ
+
+После T56. Установка и управление Strata остаются у автора. Проверка на Windows: сравнить встроенную модель и Strata Qwen4 Balanced на одной сохранённой хронологии из 703 событий, проверить покрытие событий, записать время и число блоков и сцен. Отдельно повторить анализ кадров с персонажами и получить общий пересказ. Длительность, стили, CSV и монтаж в эту группу не входят.
+
+`backend/inference/local_api.py`: `Target` (TypedDict) = `{baseUrl: str, model: str, context: int, reasoning: Literal["default","off","low","high"]}`. HTTP только `127.0.0.1:порт/v1` или `localhost` с тем же портом и путём. Контекст 12288, 32768 или 65536. `targets(value: object, allowed: set[str]) -> dict[str, Target]` строго проверяет словарь назначений, ошибка ValueError, для встроенных этапов ключ отсутствует. `connect(target: Target | None, profile: AnalysisSettings, stop: Event, factory: type[Server], *, reply_tokens: int = 2048) -> AbstractContextManager[Server]` использует переданную фабрику для встроенной модели, для внешней — совместимый клиент. `list_models(base_url: str) -> list[str]`, `probe(target: Target, vision: bool) -> None`. В `backend/generation/` функции `generate_dialogue`, `generate_visual_story`, `generate_scenes` получают дополнительный необязательный именованный параметр `models: dict[str, Target] | None = None`. Этапы `events, draft` для хронологии, `blocks, scenes` для разбора. `backend/generation/narrative.py`: `generate_narrative(scenes: list[Scene], models: dict[str, Target], stop: Event, progress: Callable[[int,int],None]) -> Narrative` по этапам `threads, plan, recap`. `Narrative` = `{threads: [{title, text, sceneIds: number[]}], links: [{fromScene: number, toScene: number, text}], plan: [{text, sceneIds: number[]}], recap: [{text, sceneIds: number[]}]}`. Номера сцен начинаются с 1, тексты непустые, только links может быть пустым.
+
+IPC: `localModels({baseUrl}) -> {models: string[]}`, `probeModel({target, vision: boolean}) -> {ok: true}` без проекта. Далее параметры дополняют T54–T56. `generateDialogue`, `dialogue` принимают `models?` только для events/draft, `sceneSources` возвращает для каждой записи эти `models?` и `variants?: [{sceneModels, analysisId, edited, elapsedMs, sceneCount, blockCount}]`. `scenes`, `generateScenes`, `saveScenes` принимают `models?` хронологии и `sceneModels?` (blocks/scenes). Пустые словари равнозначны отсутствующим и старым результатам. Для `narrative`, `generateNarrative` нужны те же поля источника, `analysisId` разбора и `storyModels?` (threads/plan/recap). `narrative` возвращает `{result: null | (Narrative & {analysisId, narrativeId, elapsedMs})}`, запуск — `{runId}`, события `progress`, `narrativeReady` с `stage: "narrative"` и `narrativeId`, `failed`, `stopped`. Профили сравниваются по значениям. Для одинаковых настроек хранится последний успешный результат. Не менять ответы старых команд без необходимости.
+
+Каждый элемент `variants` в `sceneSources` дополнительно возвращает `narratives: [{storyModels, narrativeId, elapsedMs, threadCount, recapCount}]` для актуального `analysisId`. Проверить выбор двух сохранённых пересказов при недоступном сервере.
+
+### T57 — Клиент локального сервера
+
+После: T56. Область: `backend/inference/local_api.py`, `tests/unit/test_local_api.py`, `tests/integration/test_local_api_flow.py`. Связи: REQ-LLM-001–002, REQ-GEN-002.
+
+- **Worker:** реализовать контракт клиента, ограничить доступ локальным компьютером, проверить формат и отмену на локальном тестовом сервере.
+- **Reviewer:** проверить адреса, прокси, перенаправления, остановку запроса, формат сообщений и отсутствие утечек данных при ошибках.
+
+### T58 — Модели хронологии и сцен
+
+После: контракт T57. Область: `backend/generation/dialogue.py`, `backend/generation/visual_story.py`, `backend/generation/scenes.py`, `tests/integration/test_stage_models.py`, `tests/unit/test_stage_budgets.py`. Связи: REQ-LLM-002–003, REQ-CAST-006, REQ-SCN-002.
+
+- **Worker:** применить назначения этапов, сохранять прежнее поведение по умолчанию, использовать расширенный контекст. Сохранить проверки ссылок, имён и отмены.
+- **Reviewer:** проверить смешанные назначения, лимиты, повторный анализ с кадрами и совместимость со старой хронологией.
+
+### T59 — Связи, план и общий текст
+
+После: T54, контракт T57. Область: `backend/generation/narrative.py`, `tests/unit/test_narrative.py`, `tests/integration/test_narrative_flow.py`. Связи: REQ-PLT-001–002, REQ-LLM-002.
+
+- **Worker:** передать контекст всей серии с учётом бюджета, связать линии, план и итоговый текст с номерами сцен, валидировать результат.
+- **Reviewer:** проверить длинную серию, открытый финал, подмену ссылок, полноту плана, отсутствие обязательной выдуманной связи и отмену.
+
+### T60 — Команды и хранение вариантов
+
+После: контракты T57–T59. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/integration/test_variants_ipc.py`, `tests/unit/test_variants.py`. Связи: REQ-LLM-001–003, REQ-PLT-001–002, REQ-SCN-004.
+
+- **Worker:** подключить проверки сервера, назначения моделей, раздельную запись и чтение по полной версии входов, генерацию пересказа, прогресс и остановку.
+- **Reviewer:** проверить совместимость ключей, одновременные операции, замену источника и правки во время работы, ошибки и очистку.
+
+### T61 — Выбор моделей и сравнение в приложении
+
+После: контракты T57–T60. Область: `frontend/src/app/`, `frontend/src/bridge/`. Связи: REQ-LLM-001–003, REQ-PLT-001–002.
+
+- **Worker:** настройки сервера и этапов, выбор сохранённых вариантов, сравнение разборов, запуск и просмотр линий, связей, плана и текста с доступом к сценам. Сохранять выбор локально.
+- **Reviewer:** проверить восстановление без сервера, смену моделей, блокировку конфликтных действий, поздние ответы, ширину 800 пикселей и раскрытие источников.
+
 ## Проверки распознавания речи
 
 ### S08 — Проверка первого опыта на Windows без сети
