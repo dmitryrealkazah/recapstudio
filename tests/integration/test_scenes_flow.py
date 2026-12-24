@@ -115,6 +115,122 @@ def test_grounding_and_smaller_retry(mode: DialogueMode) -> None:
     ]
 
 
+# @verifies REQ-SCN-002
+@pytest.mark.parametrize("extra", [1, 2])
+def test_retry_overcompressed_block_and_preserve_previous(extra: int) -> None:
+    dialogue, transcript = _sources("dialogue", 6)
+    phrases = [
+        "Подпись моя.",
+        "Я подписал.",
+        "Да, это я подписал.",
+        "Подписал вчера.",
+        "А сегодня я уволился.",
+        "Позже завод закрыли.",
+    ]
+    for segment, phrase in zip(transcript["segments"], phrases, strict=True):
+        segment["text"] = phrase
+    for event in dialogue["events"]:
+        event["text"] = "Человек поправляет очки."
+    old = "Человек признал свою подпись."
+    detail = "Подписание состоялось вчера."
+    departure = "Сегодня он уволился."
+    outcome = "Позднее завод закрыли."
+    rows = [{"end": extra, "text": detail if extra == 1 else "Это произошло вчера."}]
+    if extra == 1:
+        rows.append({"end": 2, "text": departure})
+    rows.append({"end": 3, "text": outcome})
+    replies = [
+        _reply(False, {"end": 6, "text": "Человек поправляет очки."}),
+        _reply(False, {"end": 3, "text": old}),
+        _reply(True, *rows),
+        _reply(
+            False,
+            {
+                "title": "Подпись",
+                "summary": f"{old} {detail} {departure}",
+                "importance": "high",
+                "end": 2,
+            },
+            {"title": "Закрытие", "summary": outcome, "importance": "medium", "end": 3},
+        ),
+    ]
+    if extra == 2:
+        replies.insert(
+            3,
+            _reply(
+                False,
+                {"end": 2, "text": f"{detail} {departure}"},
+                {"end": 3, "text": outcome},
+            ),
+        )
+    with patch.object(Server, "chat", side_effect=replies) as chat:
+        result = generate_scenes(dialogue, transcript, Event(), Mock())
+    prompts = [call.args[0]["messages"] for call in chat.call_args_list]
+    assert [len(json.loads(p[1]["content"])["items"]) for p in prompts[:3]] == [6, 3, 3]
+    assert "приоритет у фраз speech" in prompts[0][0]["content"]
+    assert "эпилог" in prompts[-1][0]["content"]
+    assert json.loads(prompts[2][1]["content"])["previous"] == {"text": old}
+    if extra == 2:
+        retry = json.loads(prompts[3][1]["content"])
+        assert retry["previous"] is None and retry["tail"] is None
+        assert retry["items"] == json.loads(prompts[2][1]["content"])["items"]
+        assert "join=false" in prompts[3][0]["content"]
+        assert "самостоятельное описание" in prompts[3][0]["content"]
+    sent = json.loads(prompts[-1][1]["content"])["items"]
+    assert " ".join(i["text"] for i in sent) == f"{old} {detail} {departure} {outcome}"
+    assert result[0]["blocks"][0]["eventIds"] == (
+        ["e0", "e1", "e2", "e3"] if extra == 1 else ["e0", "e1", "e2"]
+    )
+    assert result[1]["blocks"] == [{"text": outcome, "eventIds": ["e5"]}]
+
+
+# @verifies REQ-SCN-002
+def test_repeated_action_with_growing_additions_has_bounded_context() -> None:
+    dialogue, transcript = _sources("dialogue", 300)
+    last_batch: list[object] = []
+    rejected: list[str] = []
+    calls = 0
+
+    def request(path: str, payload: bytes) -> dict[str, object]:
+        nonlocal last_batch, calls
+        calls += 1
+        body = json.loads(payload)
+        system, user = body["messages"]
+        assert (
+            len(system["content"].encode()) + len(user["content"].encode())
+            <= 12288 - 2048 - 256
+        )
+        data = json.loads(user["content"])
+        batch = data["items"]
+        if body["response_format"]["json_schema"]["name"] == "scenes":
+            return _reply(False, {**_CARD, "end": len(batch)})
+        if data["previous"] is None:
+            if last_batch:
+                assert batch == last_batch and data["tail"] is None
+                assert "самостоятельное описание" in system["content"]
+                rejected.append(f"Уточнение {calls - 1}:")
+            text = "Звучит просьба закрыть дверь."
+        else:
+            text = f"Уточнение {calls}: " + "Ручка поворачивается. " * 24
+        last_batch = batch
+        return _reply(data["previous"] is not None, {"end": len(batch), "text": text})
+
+    with (
+        patch.object(Server, "_start"),
+        patch.object(Server, "_request", side_effect=request),
+    ):
+        scenes = generate_scenes(dialogue, transcript, Event(), Mock())
+    blocks = [block for scene in scenes for block in scene["blocks"]]
+    assert rejected and len(blocks) == len(rejected) + 1
+    assert all(block["text"].startswith("Звучит просьба") for block in blocks)
+    assert not any(
+        fragment in block["text"] for fragment in rejected for block in blocks
+    )
+    assert [ref for block in blocks for ref in block["eventIds"]] == [
+        e["eventId"] for e in dialogue["events"]
+    ]
+
+
 # @verifies REQ-SCN-001
 @pytest.mark.parametrize("single", [False, True])
 def test_long_speech_keeps_one_event_and_carries_context(single: bool) -> None:
