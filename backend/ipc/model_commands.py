@@ -4,8 +4,6 @@ from threading import Event
 
 from backend import models
 from backend.contracts import ModelVersion, Weights, ipc
-from backend.models.catalog import CANDIDATES
-from backend.models.speech_catalog import SPEECH_BUNDLES
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +11,7 @@ logger = logging.getLogger(__name__)
 # @requirement REQ-ASR-002
 def selection(params: dict[str, object]) -> ModelVersion | None:
     if params.keys() == {"bundleId", "revision"}:
-        for bundle in (*CANDIDATES, *SPEECH_BUNDLES):
+        for bundle in models.install_bundles():
             model = bundle.model
             if (
                 params["bundleId"] == model.bundle_id
@@ -25,6 +23,16 @@ def selection(params: dict[str, object]) -> ModelVersion | None:
 
 def _file(weights: Weights) -> ipc.ModelFile:
     return ipc.ModelFile(filename=weights.filename, sizeBytes=weights.size_bytes)
+
+
+def _recognition(entry: models.SpeechEntry | models.FaceEntry) -> ipc.SpeechModelEntry:
+    return ipc.SpeechModelEntry(
+        bundleId=entry.bundle.model.bundle_id,
+        revision=entry.bundle.model.revision,
+        title=entry.bundle.title,
+        files=[_file(file) for file in entry.bundle.files],
+        state=entry.status,
+    )
 
 
 # @requirement REQ-MDL-003
@@ -43,16 +51,9 @@ def catalog() -> ipc.Models:
         ],
         # @requirement REQ-ASR-001
         # @requirement REQ-ASR-004
-        speechModels=[
-            ipc.SpeechModelEntry(
-                bundleId=entry.bundle.model.bundle_id,
-                revision=entry.bundle.model.revision,
-                title=entry.bundle.title,
-                files=[_file(file) for file in entry.bundle.files],
-                state=entry.status,
-            )
-            for entry in models.list_speech_models()
-        ],
+        speechModels=[_recognition(entry) for entry in models.list_speech_models()],
+        # @requirement REQ-CAST-001
+        faceModels=[_recognition(models.face_model())],
     )
 
 

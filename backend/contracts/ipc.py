@@ -77,6 +77,7 @@ class ActiveDownload(Model):
 class Models(TypedDict):
     models: list[ModelEntry]
     speechModels: list[SpeechModelEntry]
+    faceModels: list[SpeechModelEntry]
     activeDownload: NotRequired[ActiveDownload]
 
 

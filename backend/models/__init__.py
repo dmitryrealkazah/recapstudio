@@ -1,4 +1,4 @@
-"""Общее хранилище пар GGUF и комплектов распознавания речи."""
+"""Общее хранилище пар GGUF и комплектов распознавания речи и лиц."""
 
 import errno
 import hashlib
@@ -22,6 +22,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from backend.contracts import ModelVersion, Weights
 from backend.models import _staging
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
+from backend.models.face_catalog import FACE, FaceBundle
 from backend.models.speech_catalog import SPEECH_BUNDLES, SpeechBundle
 
 Stage = Literal["download", "verify"]
@@ -41,6 +42,12 @@ class Entry:
 @dataclass(frozen=True)
 class SpeechEntry:
     bundle: SpeechBundle
+    status: Status
+
+
+@dataclass(frozen=True)
+class FaceEntry:
+    bundle: FaceBundle
     status: Status
 
 
@@ -115,6 +122,14 @@ def list_models() -> tuple[Entry, ...]:
 # @requirement REQ-ASR-002
 def list_speech_models() -> tuple[SpeechEntry, ...]:
     return tuple(SpeechEntry(bundle, _status(bundle)) for bundle in SPEECH_BUNDLES)
+
+
+def face_model() -> FaceEntry:
+    return FaceEntry(FACE, _status(FACE))
+
+
+def install_bundles() -> tuple[InstallBundle, ...]:
+    return (*CANDIDATES, *SPEECH_BUNDLES, FACE)
 
 
 class _Redirect(HTTPRedirectHandler):
@@ -320,6 +335,21 @@ def verified_speech_paths(
     return tuple(directory / file.filename for file in bundle.files)
 
 
+# @requirement REQ-CAST-001
+# @requirement REQ-GEN-002
+def verified_face_paths(stop: Event) -> tuple[Path, Path]:
+    """Проверить оба SHA-256 без сети и вернуть сначала YuNet, затем SFace."""
+    _check(stop)
+    try:
+        directory = _verified_directory(FACE, stop)
+    except Cancelled:
+        raise
+    except ModelError as error:
+        raise type(error)(f"Распознавание лиц недоступно. {error}") from error
+    yunet, sface = FACE.files
+    return directory / yunet.filename, directory / sface.filename
+
+
 def _publish(staging: Path, directory: Path, bundle: InstallBundle) -> Path | None:
     backup = staging.parent / "damaged"
     if not os.path.lexists(directory):
@@ -341,21 +371,33 @@ def _publish(staging: Path, directory: Path, bundle: InstallBundle) -> Path | No
 # @requirement REQ-ASR-002
 def download(
     model: ModelVersion, cancel: Event, progress: Progress | None = None
-) -> Entry | SpeechEntry:
-    candidates: tuple[InstallBundle, ...] = (*CANDIDATES, *SPEECH_BUNDLES)
+) -> Entry | SpeechEntry | FaceEntry:
+    candidates = install_bundles()
     bundle = _find(model, candidates)
-    result = (
-        Entry(bundle, "downloaded")
-        if isinstance(bundle, Bundle)
-        else SpeechEntry(bundle, "downloaded")
-    )
+    result: Entry | SpeechEntry | FaceEntry
+    if isinstance(bundle, Bundle):
+        result = Entry(bundle, "downloaded")
+    elif isinstance(bundle, SpeechBundle):
+        result = SpeechEntry(bundle, "downloaded")
+    else:
+        result = FaceEntry(bundle, "downloaded")
     directory = _directory(bundle)
     _check(cancel)
     installed = False
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(_staging.exclusive(directory.parent))
-            _staging.recover(directory.parent, candidates)
+            # @requirement REQ-CAST-001
+            for candidate in candidates:
+                try:
+                    _staging.recover(directory.parent, (candidate,))
+                except OSError:
+                    if candidate is bundle:
+                        raise
+                    logger.warning(
+                        "Отложено восстановление комплекта %s.",
+                        candidate.model.bundle_id,
+                    )
             _check(cancel)
             _install(directory, bundle, cancel, progress, cleanup)
             # С этого момента остаётся только очистка, в том числе при позднем stop.

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from backend.contracts import ModelVersion, Weights
+from backend.models.face_catalog import FaceBundle
 from backend.models.speech_catalog import SpeechBundle
 
 
@@ -25,7 +26,7 @@ class Bundle:
         return self.language.size_bytes + self.mmproj.size_bytes
 
 
-type InstallBundle = Bundle | SpeechBundle
+type InstallBundle = Bundle | SpeechBundle | FaceBundle
 
 
 # Обе пары проверены в S06 с b13604.
