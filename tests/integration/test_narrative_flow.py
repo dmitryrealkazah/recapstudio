@@ -164,7 +164,9 @@ def test_open_ending_mixed_targets_and_retry() -> None:
             side_effect=[
                 {"data": [{"id": "qwen4"}]},
                 StructuredOutputError(),
-                _reply(plan=plan),
+                _reply(
+                    plan=[{"end": 1, "text": "Находка"}, {"end": 2, "text": "Стук"}]
+                ),
             ],
         ) as exchange,
     ):
@@ -184,6 +186,116 @@ def test_open_ending_mixed_targets_and_retry() -> None:
     )
     assert "<|im_end|>" not in user["content"]
     assert json.loads(user["content"])["plan"] == [[[1], "Находка"], [[2], "Стук"]]
+
+
+# @verifies REQ-PLT-002
+# @verifies REQ-LLM-002
+@pytest.mark.parametrize("context", [12288, 65536])
+def test_external_retry_rebuilds_chronology_and_recap(context: int) -> None:
+    scenes = [
+        _scene("А" * 240 + "Финал" + ("Я" * 20 if i == 46 else "")) for i in range(47)
+    ]
+    ids = list(range(1, 48))
+    wrong = [ids[:6], [7, 8, 9, 10], [11, 15, 16, 17], [12, 13], [14, 18], ids[18:]]
+    groups = [ids[:10], ids[10:14], ids[14:18], ids[18:]]
+    replies = [
+        {"data": [{"id": "qwen4"}]},
+        _reply(
+            threads=[
+                {"title": "Встреча", "text": "Сестры встретились.", "sceneIds": ids}
+            ],
+            links=[],
+        ),
+        _reply(plan=[{"sceneIds": g, "text": "Старый текст"} for g in wrong]),
+        _reply(
+            plan=[
+                {"end": g[-1], "text": f"Поворот {i}"} for i, g in enumerate(groups, 1)
+            ]
+        ),
+        _reply(
+            recap=[{"sceneIds": g, "text": "Чужие ссылки"} for g in reversed(groups)]
+        ),
+        _reply(recap=[{"point": i, "text": f"Абзац {i}"} for i in range(1, 5)]),
+    ]
+    target: Target = {**_TARGET, "context": context}
+    progress = Mock()
+    with patch.object(local_api, "_exchange", side_effect=replies) as exchange:
+        result = generate_narrative(
+            scenes,
+            dict.fromkeys(("threads", "plan", "recap"), target),
+            Event(),
+            progress,
+        )
+    assert progress.call_args_list == [call(i, 3) for i in range(4)]
+    assert [row["sceneIds"] for row in result["plan"]] == groups
+    assert [row["sceneIds"] for row in result["recap"]] == groups
+    assert [row["text"] for row in result["plan"]] == [
+        f"Поворот {i}" for i in range(1, 5)
+    ]
+    assert [row["text"] for row in result["recap"]] == [
+        f"Абзац {i}" for i in range(1, 5)
+    ]
+    bodies = [c.args[3] for c in exchange.call_args_list[1:]]
+    for body, stage, field in zip(
+        bodies[1:],
+        ("plan", "plan", "recap", "recap"),
+        ("sceneIds", "end", "sceneIds", "point"),
+        strict=True,
+    ):
+        fmt = body["response_format"]
+        schema = fmt["json_schema"]["schema"]["properties"][stage]["items"]
+        assert set(schema["required"]) == {field, "text"}
+        system, user = [m["content"] for m in body["messages"]]
+        assert (
+            len((system + user + json.dumps(fmt)).encode()) + body["max_tokens"] + 512
+            <= context
+        )
+        data = json.loads(user)
+        assert [row[0] for row in data["scenes"]] == ids
+        assert "Старый текст" not in user
+        if field == "end":
+            assert (
+                "Последний end обязательно равен 47" in system
+                and "sceneIds" not in system
+            )
+        if field == "point":
+            assert data["plan"] == [
+                [i, g, f"Поворот {i}"] for i, g in enumerate(groups, 1)
+            ]
+
+
+# @verifies REQ-PLT-002
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"end": 1, "text": "Пропуск"},
+        {"end": 2, "text": " "},
+        {"end": 2, "text": "Подмена", "sceneIds": [1]},
+    ],
+)
+def test_failed_external_plan_retry_is_final(row: object) -> None:
+    replies = [
+        {"data": [{"id": "qwen4"}]},
+        _reply(
+            threads=[{"title": "Поиск", "text": "Искали ключ.", "sceneIds": [1, 2]}],
+            links=[],
+        ),
+        _reply(plan=[{"text": "Поиск", "sceneIds": [2]}]),
+        _reply(plan=[row]),
+    ]
+    progress = Mock()
+    with (
+        patch.object(local_api, "_exchange", side_effect=replies) as exchange,
+        pytest.raises(ServerError, match="plan"),
+    ):
+        generate_narrative(
+            [_scene("Поиск"), _scene("Находка")],
+            {"threads": _TARGET, "plan": _TARGET},
+            Event(),
+            progress,
+        )
+    assert exchange.call_count == 4
+    assert progress.call_args_list == [call(0, 3), call(1, 3)]
 
 
 # @verifies REQ-PLT-002

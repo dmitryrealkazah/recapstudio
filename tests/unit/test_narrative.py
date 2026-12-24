@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from backend.generation.narrative import _validate, generate_narrative
+from backend.generation.narrative import _expand_retry, _validate, generate_narrative
 from backend.generation.scenes import Scene
 from backend.inference.local_api import StructuredOutputError
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
@@ -64,6 +64,39 @@ def test_link_requires_ordered_existing_scenes(a: object, b: object) -> None:
 def test_plan_rejects_non_partition(ids: list[object]) -> None:
     with pytest.raises(ValueError):
         _validate("plan", {"plan": [{"text": "Поворот", "sceneIds": ids}]}, 2, {})
+
+
+# @verifies REQ-PLT-002
+@pytest.mark.parametrize(
+    "ends",
+    [
+        [],
+        [0, 3],
+        [-1, 3],
+        [True, 3],
+        [1.0, 3],
+        [2, 2, 3],
+        [2, 1, 3],
+        [1, 2],
+        [4],
+        [10**30, 3],
+    ],
+)
+def test_retry_rejects_invalid_end_before_expansion(ends: list[object]) -> None:
+    data = {"plan": [{"end": end, "text": "Встреча"} for end in ends]}
+    with pytest.raises(ValueError):
+        _expand_retry("plan", data, 3, {})
+
+
+# @verifies REQ-PLT-002
+@pytest.mark.parametrize(
+    "points", [[], [1], [1, 1], [2, 1], [True, 2], [1, 2.0], [1, 3], [1, 2, 3]]
+)
+def test_retry_requires_each_plan_point_in_order(points: list[object]) -> None:
+    prior = {"plan": [{"sceneIds": [1, 2]}, {"sceneIds": [3]}]}
+    data = {"recap": [{"point": point, "text": "Встреча"} for point in points]}
+    with pytest.raises(ValueError):
+        _expand_retry("recap", data, 3, prior)
 
 
 # @verifies REQ-PLT-002
