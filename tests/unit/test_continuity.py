@@ -4,8 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend.contracts.generation import Transcript
-from backend.generation.continuity import _phase, _Review, _rows
+from backend.contracts.generation import Dialogue, Transcript
+from backend.generation.continuity import _phase, _Review, _rows, _speech_scenes
 from backend.generation.dialogue import Json, _Budget
 from backend.generation.narrative import Thread
 from backend.generation.scenes import Scene
@@ -29,6 +29,35 @@ def _reply(*items: Json) -> Json:
             }
         ]
     }
+
+
+# @verifies REQ-PLT-004
+def test_direct_links_follow_blocks_once_per_scene() -> None:
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {"eventId": "e1", "text": "Звонок.", "segmentIds": ["s7"]},
+            {"eventId": "e2", "text": "Ответ.", "segmentIds": ["s7", "s8"]},
+            {"eventId": "e3", "text": "Разговор продолжается.", "segmentIds": ["s8"]},
+        ],
+    )
+    scenes = [
+        Scene(
+            title="Звонок",
+            summary="Сняли трубку.",
+            importance="high",
+            blocks=[{"eventIds": ["e1", "e2"], "text": "Звонок и ответ."}],
+        ),
+        Scene(
+            title="Разговор",
+            summary="Продолжение разговора.",
+            importance="medium",
+            blocks=[{"eventIds": ["e3"], "text": "Разговор продолжается."}],
+        ),
+    ]
+    assert _speech_scenes(scenes, story) == {"s7": [1], "s8": [1, 2]}
 
 
 # @verifies REQ-PLT-004
@@ -93,6 +122,7 @@ def _review(server: Mock) -> _Review:
         Event(),
         [Thread(title="Линия", text="План", sceneIds=[1])] * 2,
         speech,
+        {},
     )
 
 
@@ -175,14 +205,14 @@ def test_single_arc_reselects_excess_evidence_without_losing_epilogue() -> None:
             <= 12288 - 2048
         )
         data = json.loads(body["messages"][1]["content"])
-        ids = [i for i, _ in data["speech"]]
+        ids = [row[0] for row in data["speech"]]
         if "scenes" not in data:
             seen.extend(ids)
             selected.append(ids[0])
             return _reply({"thread": 1, "segmentIds": [ids[0]]})
         assert len(selected) > 1
         assert ids == [*selected, 100]
-        assert data["speech"][-1] == [100, "Письмо вернулось."]
+        assert data["speech"][-1] == [100, "Письмо вернулось.", []]
         attempts += 1
         # На первом ответе ссылка на отброшенную при отборе фразу.
         outcome = _UNKNOWN | {
@@ -226,7 +256,7 @@ def test_keep_last_when_selection_cannot_shrink_pair(length: int, calls: int) ->
             # Во втором даже отбор делит пару на одиночные порции.
             assert [i for i, _ in data["speech"]] == [1, 2]
             return _reply({"thread": 1, "segmentIds": [1]})
-        assert data["speech"] == [[2, review.speech["segments"][-1]["text"]]]
+        assert data["speech"] == [[2, review.speech["segments"][-1]["text"], []]]
         assert data["evidence"] == [[1, [2]]]
         outcome = _UNKNOWN | {
             "status": "gap",

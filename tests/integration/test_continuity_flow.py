@@ -72,6 +72,19 @@ def _reply(data: Json) -> Json:
 @pytest.mark.parametrize("external_arcs", [False, True])
 def test_unlinked_epilogue_across_servers(external_arcs: bool) -> None:
     sources = _sources()
+    scenes, story, speech, _ = sources
+    story["mode"] = "multimodal"
+    # Даже совпадение ID и времени кадра с эпилогом не связывает фразу со сценой.
+    last = speech["segments"][-1]
+    story["events"].append(
+        {
+            "eventId": "e2",
+            "text": "На столе лежит конверт.",
+            "segmentIds": [],
+            "frames": [{"frameId": last["segmentId"], "timeMs": last["startMs"]}],
+        }
+    )
+    scenes[0]["blocks"].append({"eventIds": ["e2"], "text": "На столе лежит конверт."})
     original = deepcopy(sources)
     seen: list[int] = []
     progress = Mock()
@@ -87,12 +100,14 @@ def test_unlinked_epilogue_across_servers(external_arcs: bool) -> None:
         data = json.loads(body["messages"][1]["content"])
         if body["response_format"]["json_schema"]["name"] == "evidence":
             seen.extend(i for i, _ in data["speech"])
-            ids = [i for i, text in data["speech"] if text == _END]
+            ids = [
+                i for i, text in data["speech"] if text in ("Отправлю письмо.", _END)
+            ]
             return _reply({"items": [{"thread": 1, "segmentIds": ids}]})
         assert data["histories"] == [["Лена", [[1, "plan", _PLAN]], []]]
         assert data["scenes"] == [[1, "На почте", _PLAN]]
-        assert data["speech"] == [[578, _END]]
-        assert data["evidence"] == [[1, [578]]]
+        assert data["speech"] == [[1, "Отправлю письмо.", [1]], [578, _END, []]]
+        assert data["evidence"] == [[1, [1, 578]]]
         return _reply(
             {
                 "items": [
@@ -102,7 +117,7 @@ def test_unlinked_epilogue_across_servers(external_arcs: bool) -> None:
                             "status": "present",
                             "text": _PLAN,
                             "sceneIds": [1],
-                            "segmentIds": [],
+                            "segmentIds": [1],
                         },
                         "development": {
                             "status": "uncertain",
@@ -205,7 +220,7 @@ def test_all_threads_keep_scene_and_phrase_numbers_separate() -> None:
             )
         assert [s[0] for s in data["scenes"]] == list(range(1, 29))
         assert data["scenes"][-1][-1].endswith("Конец 28.")
-        assert data["speech"] == [[1, "Отправлю письмо."]]
+        assert data["speech"] == [[1, "Отправлю письмо.", [1]]]
         unknown = {
             "status": "uncertain",
             "text": "Нет данных.",
