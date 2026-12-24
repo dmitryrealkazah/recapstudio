@@ -21,7 +21,10 @@ def test_history_through_external_stage(context: int) -> None:
     scenes: list[Scene] = []
     story = Dialogue(dialogueId="d", transcriptId="t", events=[], lines=[])
     endings = {
-        1: "Ира подозревает Бориса в краже. Она ищет его ради награды и хочет найти.",
+        1: "По следам Ира подозревает Бориса в краже. Она ищет его только потому, что обещана награда.",
+        7: "Даша потеряла пропуск.",
+        8: "Ира и Вера обсуждают Дашу. В разговоре звучит: «Она потеряла пропуск».",
+        9: "Вера возвращает Даше её пропуск.",
         14: "Ира продолжает поиск Бориса уже ради спасения друга.",
         27: "Ира называет настоящего вора до получения письма.",
         28: "Эпилог: из письма Ира узнаёт, что Борис невиновен, и мирится с ним.",
@@ -36,7 +39,7 @@ def test_history_through_external_stage(context: int) -> None:
         story["events"].append(event)
         scenes.append(
             Scene(
-                title=f"Поиск {i}",
+                title="Вера признаётся в потере пропуска" if i == 8 else f"Поиск {i}",
                 summary="Снег. " * 90 + endings.get(i, ""),
                 importance="medium",
                 blocks=[{"text": event["text"], "eventIds": [event["eventId"]]}],
@@ -56,6 +59,16 @@ def test_history_through_external_stage(context: int) -> None:
             {"sceneIds": [27, 28], "text": "Откуда Ира знала имя вора до письма?"}
         ],
     )
+    ambiguous = History(
+        name="Вера",
+        changes=[{"scene": 9, "kind": "fact", "text": "Возвращает Даше пропуск."}],
+        warnings=[
+            {
+                "sceneIds": [7, 8, 9],
+                "text": "Заголовок приписывает Вере потерю пропуска Даши.",
+            }
+        ],
+    )
     budget = _Budget(
         Target(
             baseUrl="http://localhost:9000/v1",
@@ -69,7 +82,9 @@ def test_history_through_external_stage(context: int) -> None:
         "choices": [
             {
                 "finish_reason": "stop",
-                "message": {"content": json.dumps({"histories": [expected]})},
+                "message": {
+                    "content": json.dumps({"histories": [expected, ambiguous]})
+                },
             }
         ]
     }
@@ -80,7 +95,7 @@ def test_history_through_external_stage(context: int) -> None:
         _Stages(stop, Server) as stages,
     ):
         result = trace_states(scenes, story, stages.use(budget), budget, stop)
-    assert result == [expected]
+    assert result == [expected, ambiguous]
     assert exchange.call_count == 3
     for call in exchange.call_args_list[1:]:
         body = call.args[3]
@@ -90,6 +105,23 @@ def test_history_through_external_stage(context: int) -> None:
         assert schema["name"] == "states"
         system, user = [m["content"] for m in body["messages"]]
         assert "смену мотива" in system and "не определяют говорящего" in system
+        instructions = " ".join(system.split())
+        assert "motive — только подтверждённая причина поступка" in instructions
+        assert (
+            "почему герой принял решение или поступил так, выдели причину отдельно как motive"
+            in instructions
+        )
+        assert (
+            "по косвенной улике до подтверждения — belief, не fact и не knowledge"
+            in instructions
+        )
+        assert "Проверяй заголовок по описанию" in instructions
+        assert "сверяй роли разных героев в соседних сценах" in instructions
+        assert "При неясном местоимении не приписывай реплику" in instructions
+        assert (
+            "Противоречия заголовка, описания и соседних сцен вынеси в warnings"
+            in instructions
+        )
         assert "motive" in json.dumps(schema)
         assert (
             len((system + user + json.dumps(body["response_format"])).encode()) + 512
