@@ -403,6 +403,56 @@ T12 проверяет полный сценарий Windows 11 с реальн�
 - **Worker:** дополнить `generateDialogue` и `dialogue` способом анализа. Сохранить совместимость старых команд и кэша. Использовать общую остановку и проверку источника перед публикацией. Сохранять время расчёта.
 - **Reviewer:** сверить контракты с T46, отмену, очистку кэша, подмену MKV и доступность предыдущих результатов без повторного запуска. Ошибка видеоряда не должна приводить к скрытому переходу на обработку только диалогов.
 
+## Персонажи одной серии
+
+Порядок: по согласованному контракту параллельно T48–T51, затем T52 и T53. Для первой проверки используются YuNet и SFace из OpenCV Zoo на CPU. Отдельные модели голосов, автоматическое назначение имён и перенос групп между сериями в эту группу не входят.
+
+Команды проекта с `inputRevision`: `recognizeCast` возвращает `runId`, события `progress`, `stopped`, `failed` или `castReady` с `stage: "cast"`. `cast` и `editCast` возвращают `{cast: Cast | null}`. `Cast` содержит `castId`, `groups: [{id,name,excluded,firstMs,count,samples: [{faceId,timeMs,jpeg}]}]`, где `name` — строка (пустая без имени), `jpeg` — base64 без префикса. `castFaces` с `castId, id, offset` возвращает `{faces: [{faceId,timeMs,jpeg}], total}` порциями до 48. Для `editCast` нужны `castId, id` исходной группы и `action`: `rename` с `name`, `exclude` с `excluded`, `merge` с `targetId`, `move` с `faceIds,targetId`, `split` с `faceIds`. `models` дополнен `faceModels` формата `speechModels`. Третий `mode` — `characters`, результат содержит `castId`, в событиях `characters: [{id,name}]`. Актуальный каталог определяется в Python по снимку проекта.
+
+### T48 — Комплект YuNet и SFace
+
+После: T37, T38. Область: `backend/models/`, `backend/contracts/ipc.py` (только каталог), `backend/ipc/model_commands.py`, `pyproject.toml`, `uv.lock`, тесты моделей. Связи: REQ-CAST-001, REQ-GEN-002.
+
+- **Worker:** закрепить проверяемый комплект, подключить к установке и проверке через действующий механизм. Добавить OpenCV без GUI.
+- **Reviewer:** проверить состав, ревизии, отказ при порче, отмену и отсутствие подмены речевых и монтажных моделей.
+
+### T49 — Поиск и группировка лиц
+
+После: T44. Область: `backend/cast/detect.py`, `backend/cast/__init__.py`, `tests/unit/test_cast_detect.py`, `tests/integration/test_cast_detect_flow.py`. Связи: REQ-CAST-002, REQ-GEN-002.
+
+- **Worker:** взять до пяти позиций в секунду и все опоры T44, найти лица с YuNet, сравнить признаки SFace, сгруппировать и подготовить миниатюры. Учитывать склейки и отмену.
+- **Reviewer:** проверить разные лица на одном кадре, повторные появления, устойчивые ID, отсутствие лиц и очистку временных файлов.
+
+### T50 — Каталог и решения автора
+
+После: T44. Область: `backend/cast/store.py`, `backend/cache/files.py`, `tests/unit/test_cast_store.py`, `tests/integration/test_cast_store_flow.py`. Связи: REQ-CAST-003–005.
+
+- **Worker:** сохранять обнаружения в кэше, отдельно хранить подтверждённые правки. Реализовать просмотр, все пять операций с контролем версии и получение разметки по номеру кадра для T53.
+- **Reviewer:** проверить устаревшие правки, подмену MKV, сохранность правок после очистки и повторного анализа, отсутствие изменений в материалах и чужих файлах.
+
+### T51 — Вкладка «Персонажи» и сравнение трёх способов
+
+После: T46. Область: `frontend/src/bridge/index.ts`, `frontend/src/bridge/integration/bridge.spec.ts`, `frontend/src/app/` (оболочка, модели, персонажи, распознавание и их тесты). Связи: REQ-CAST-001–004, REQ-CAST-006, REQ-GEN-016.
+
+- **Worker:** добавить установку, просмотр, правки, запуск, остановку и третий способ анализа, сохранить сравнение и раскрытие источников.
+- **Reviewer:** проверить окно 800 пикселей, выбор нескольких лиц, запрет конфликтующих действий, запоздалый ответ, сохранность прежних способов и пустые состояния.
+
+### T52 — Команды работы с каталогом
+
+После: T48–T51. Область: `backend/ipc/__init__.py`, `backend/ipc/cast_commands.py`, `backend/contracts/ipc.py`, `tests/integration/test_cast_ipc.py`, `tests/unit/test_cast_commands.py`. Связи: REQ-CAST-001–005.
+
+- **Worker:** подключить распознавание к общему запуску и отмене, чтение и правки к снимку проекта. Проверить работу на реальном IPC.
+- **Reviewer:** проверить отмену, конфликт с очисткой, изменение источника, ошибки весов и устаревшие версии.
+
+### T53 — Привязка персонажей к событиям
+
+После: T45, T47, T50, T51. Область: `backend/generation/visual_story.py`, `backend/generation/characters.py`, `backend/ipc/dialogue_commands.py`, `backend/contracts/generation.py`, `tests/unit/test_character_story.py`, `tests/integration/test_character_story_flow.py`. Связи: REQ-CAST-006, REQ-GEN-005, REQ-GEN-011, REQ-GEN-016.
+
+- **Worker:** на копиях кадров отметить персонажей, передать имена и ID в Qwen, проверить ссылки и актуальность каталога, хранить результат отдельно от T35 и T45.
+- **Reviewer:** проверить чужой ID, исключённого героя, отсутствие лица в кадре, изменение имени и сохранность первых двух способов.
+
+## Проверки распознавания речи
+
 ### S08 — Проверка первого опыта на Windows без сети
 
 После: T36. Область: `tests/integration/generation/` — сценарий воспроизведения и обезличенный протокол. Связи: REQ-GEN-001, REQ-GEN-002, REQ-GEN-003, REQ-GEN-005, REQ-GEN-007, REQ-GEN-011, REQ-GEN-015, D8, D10.
