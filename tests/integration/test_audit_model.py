@@ -43,6 +43,41 @@ def _facts(*texts: str) -> dict[str, object]:
 
 
 # @verifies REQ-AUDIT-002
+@pytest.mark.parametrize(
+    ("linked", "proposal", "expected"),
+    [
+        (["s1", "s2"], " Иван уже уехал. ", "uncertain"),
+        (["s1"], "Иван уже уехал.", "conflict"),
+        (["s1", "s2"], "Иван уже уехал!", "conflict"),
+    ],
+)
+def test_conflict_requires_changed_text_or_new_sources(
+    linked: list[str], proposal: str, expected: str
+) -> None:
+    story = _STORY.copy()
+    story["events"] = [
+        {"eventId": "trip", "segmentIds": linked, "text": "\nИван уже уехал."}
+    ]
+    fact = "Иван покинул город."
+    with patch.object(dialogue, "connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(rows=[{"end": 2, "fact": fact}]),
+            answer(rows=[_row(1, "conflict", 1, text=proposal)]),
+        ]
+        rows = generate_audit(story, speech("Иван уже", "уехал."), {}, Event(), Mock())
+    assert rows == [
+        {
+            "segmentIds": ["s1", "s2"],
+            "eventIds": ["trip"],
+            "fact": fact,
+            "status": expected,
+            "text": "" if expected == "uncertain" else proposal.strip(),
+        }
+    ]
+
+
+# @verifies REQ-AUDIT-002
 def test_prompts_separate_intentions_and_require_full_evidence() -> None:
     source = speech("Пилот решил", "вернуться.", "Он ответил, что топлива мало.")
     story = Dialogue(

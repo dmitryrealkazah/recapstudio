@@ -247,8 +247,15 @@ def _match(
         or bool(text) != (status in ("missing", "conflict"))
     ):
         raise ValueError
+    segment_ids = [s["segmentId"] for s in fact.segments]
+    if status == "conflict":
+        event = events[refs[0] - 1]
+        if text == event["text"].strip() and set(segment_ids).issubset(
+            event["segmentIds"]
+        ):
+            status, text = "uncertain", ""
     return Finding(
-        segmentIds=[s["segmentId"] for s in fact.segments],
+        segmentIds=segment_ids,
         status=status,
         fact=fact.text,
         eventIds=[events[i - 1]["eventId"] for i in refs],
