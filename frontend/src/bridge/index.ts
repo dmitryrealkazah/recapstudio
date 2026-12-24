@@ -68,6 +68,16 @@ export type Target = {
   reasoning: 'default' | 'off' | 'low' | 'high';
 };
 export type DialogueModels = Partial<Record<'events' | 'draft', Target>>;
+export type AuditModels = { audit?: Target };
+export type Finding = {
+  segmentIds: string[]; fact: string; eventIds: string[]; text: string;
+  status: 'covered' | 'merged' | 'repeat' | 'minor' | 'uncertain' | 'missing' | 'conflict';
+};
+export type Decision = { index: number; action: 'accept' | 'reject'; text?: string };
+export type AuditReport = {
+  auditId: string; dialogueId: string; elapsedMs: number; rows: Finding[];
+  decisions: Decision[]; correctedId: string | null;
+};
 export type SceneModels = Partial<Record<'blocks' | 'scenes', Target>>;
 export type StoryModels = Partial<Record<'threads' | 'plan' | 'recap', Target>>;
 export type StoryVariant = {
@@ -85,12 +95,15 @@ export type Narrative = {
   plan: Fragment[]; recap: Fragment[];
 };
 export type SceneSource = Model & {
+  audits?: { auditModels: AuditModels; auditId: string }[];
+  originalId?: string; auditModels?: AuditModels;
   models?: DialogueModels; variants?: SceneVariant[];
   transcriptId: string; dialogueId: string; mode: DialogueMode;
   streamIndex: number; title: string; eventCount: number;
 };
 type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mode' | 'models'> &
   { sceneModels?: SceneModels };
+type AuditKey = Omit<SceneKey, 'sceneModels'> & { auditModels?: AuditModels };
 type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
 export type Scene = {
   title: string; summary: string; importance: 'high' | 'medium' | 'low';
@@ -150,6 +163,9 @@ export type Operations = {
   generateDialogue: [DialogueSource, Attempt];
   dialogue: [DialogueSource & { dialogueId?: string }, { dialogue: Dialogue | null }];
   sceneSources: [Revision, { sources: SceneSource[] }];
+  audit: [AuditKey, { gaps: string[][]; report: AuditReport | null }];
+  generateAudit: [AuditKey, Attempt];
+  saveAudit: [AuditKey & Pick<AuditReport, 'auditId' | 'decisions'>, { report: AuditReport }];
   localModels: [{ baseUrl: string }, { models: string[] }];
   probeModel: [{ target: Target; vision: boolean }, { ok: true }];
   narrative: [StoryKey, { result: Narrative | null }];
@@ -187,6 +203,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'transcribed'; stage: 'transcribe'; transcriptId: string }
   | { event: 'dialogueGenerated'; stage: 'dialogue'; dialogueId: string }
   | { event: 'scenesReady'; stage: 'scenes'; analysisId: string }
+  | { event: 'auditReady'; stage: 'audit'; auditId: string }
   | { event: 'narrativeReady'; stage: 'narrative'; narrativeId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }

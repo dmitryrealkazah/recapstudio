@@ -243,7 +243,7 @@ export class App {
     const current = this.project();
     if (!current || this.dirty() || this.locked()) return;
     // @requirement REQ-SCN-004
-    if (!window.confirm('Очистить кэш проекта? Расшифровки, хронологии и все разборы сцен с вашими правками будут удалены.')) return;
+    if (!window.confirm('Очистить кэш проекта? Расшифровки, хронологии и все разборы сцен с вашими правками будут удалены. Также будут удалены решения проверки и исправленные варианты хронологии.')) return;
     this.run(async () => {
       const cache = await this.bridge.call('clearCache', { inputRevision: current.inputRevision });
       this.project.set({ ...current, cache });

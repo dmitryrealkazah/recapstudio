@@ -1,0 +1,11 @@
+:host { display: block; margin: 1rem 0; border-block: 1px solid #35404b; padding: .8rem 0; overflow-wrap: anywhere; }
+.row { flex-wrap: wrap; gap: .5rem; }
+.variants { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .5rem; margin-top: .8rem; }
+button { max-width: 100%; text-align: left; }
+.toggle, summary { cursor: pointer; color: #8ce2d1; font-weight: 600; }
+[aria-pressed=true] { border-color: #65e5c4; background: #203632; color: #74ebce; }
+.toolbar { position: sticky; top: 0; z-index: 1; background: #1a2028; padding: .6rem 0; }
+article { margin: .6rem 0; padding: .85rem; background: #11161c; border-radius: .5rem; content-visibility: auto; contain-intrinsic-size: auto 13rem; }
+p { margin: .7rem 0; }
+textarea { display: block; width: 100%; resize: vertical; font: inherit; margin: .5rem 0; padding: .5rem;
+  background: #1a2028; color: #eef3fa; border: 1px solid #414b59; border-radius: .45rem; }

@@ -1,8 +1,9 @@
-import { Component, computed, Directive, HostListener, inject, input, model, output, signal, SimpleChanges } from '@angular/core';
+import { Component, computed, Directive, HostListener, inject, input, model, output, signal, SimpleChanges, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { BRIDGE, Dialogue, Narrative, Problem, RunEvent, Scene, SceneAnalysis, SceneModels, SceneSource,
   SceneVariant, StoryModels, StoryVariant, Transcript } from '../../bridge';
-import { Profiles, profile, same } from '../models/profiles';
+import { Profiles, describe, profile, same } from '../models/profiles';
+import { Audit } from './audit';
 import { timecode } from '../generation/dialogue';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
@@ -34,7 +35,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails],
+  imports: [LazyDetails, Audit],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })
@@ -61,6 +62,7 @@ export class Plot {
   readonly story = signal<Narrative | null>(null);
   readonly readingStory = signal(false);
   readonly profile = profile;
+  readonly describe = describe;
   readonly same = same;
   private stage: 'scenes' | 'narrative' = 'scenes';
   private storyRequest = 0;
@@ -73,10 +75,15 @@ export class Plot {
   readonly events = signal<ReturnType<typeof evidence>>(new Map());
   readonly analysis = signal<SceneAnalysis | null>(null);
   readonly scenes = signal<Scene[]>([]);
-  readonly dirty = computed(() => !!this.analysis() && this.scenes() !== this.analysis()?.scenes);
+  readonly transcript = signal<Transcript | null>(null);
+  readonly audit = viewChild(Audit);
+  readonly sceneDirty = computed(() => !!this.analysis() && this.scenes() !== this.analysis()?.scenes);
+  readonly dirty = computed(() => this.sceneDirty() || !!this.audit()?.dirty());
   readonly invalid = computed(() => this.scenes().some(s =>
     !s.title.trim() || !s.summary.trim() || s.blocks.some(b => !b.text.trim())));
-  readonly active = signal(false);
+  readonly sceneActive = signal(false);
+  readonly active = computed(() => this.sceneActive() || !!this.audit()?.active());
+  readonly editingBlocked = computed(() => this.active() || !!this.audit()?.dirty());
   readonly loading = signal(false);
   readonly runId = signal('');
   readonly stopping = signal(false);
@@ -111,7 +118,8 @@ export class Plot {
       const { sources } = await this.bridge.call('sceneSources', { inputRevision: this.revision() });
       if (request !== this.request) return;
       this.sources.set(sources);
-      const source = this.selected() ?? sources.find(s => s.mode === 'characters') ?? sources[0];
+      const source = this.selected() ?? sources.find(s => !s.originalId && s.mode === 'characters') ??
+        sources.find(s => !s.originalId) ?? sources[0];
       if (source) this.select(source, source === this.selected() ? this.sceneModels() : this.configuredScenes);
       else this.loading.set(false);
     } catch (problem) {
@@ -125,6 +133,7 @@ export class Plot {
     this.status.set('');
     this.error.set('');
     this.events.set(new Map());
+    this.transcript.set(null);
     this.dialogueElapsed.set(undefined);
     this.analysis.set(null);
     this.scenes.set([]);
@@ -147,12 +156,22 @@ export class Plot {
       ...(Object.keys(storyModels).length ? { storyModels } : {}) };
   }
 
-  async select(source: SourceCard, models: SceneModels = this.configuredScenes) {
+  // Пока автор принимал решения, другой экземпляр мог заменить разбор или пересказ.
+  afterAudit(sources: SceneSource[]) {
+    this.sources.set(sources);
+    if (this.analysis()?.analysisId !== this.variant()?.analysisId) {
+      this.select(this.selected()!, this.sceneModels(), this.storyModels());
+    } else if (this.story()?.narrativeId !== this.storyVariant()?.narrativeId) {
+      this.selectStory(this.storyModels());
+    }
+  }
+
+  async select(source: SourceCard, models: SceneModels = this.configuredScenes, storyModels: StoryModels = this.configuredStory) {
     if (this.active() || this.dirty()) return;
     const request = ++this.request;
     this.choice.set(source.dialogueId);
     this.sceneModels.set(models);
-    this.storyModels.set(this.configuredStory);
+    this.storyModels.set(storyModels);
     this.reset();
     const { streamIndex, bundleId, revision, transcriptId, dialogueId, mode } = source;
     const key = this.key();
@@ -175,6 +194,7 @@ export class Plot {
       }
       if (analysis) this.accept(analysis, events);
       this.events.set(events);
+      this.transcript.set(transcript);
       this.dialogueElapsed.set(dialogue.elapsedMs);
       this.loading.set(false);
       if (this.storyVariant()) this.selectStory(this.storyModels());
@@ -280,7 +300,7 @@ export class Plot {
 
   // @requirement REQ-SCN-004
   edit(i: number, patch: Partial<Scene>) {
-    if (this.active()) return;
+    if (this.editingBlocked()) return;
     this.scenes.update(list => list.map((scene, index) => index === i ? { ...scene, ...patch } : scene));
     this.status.set('');
   }
@@ -292,7 +312,7 @@ export class Plot {
   merge(i: number) {
     const list = [...this.scenes()];
     const a = list[i], b = list[i + 1];
-    if (!b || this.active()) return;
+    if (!b || this.editingBlocked()) return;
     const levels = ['low', 'medium', 'high'];
     list.splice(i, 2, {
       title: `${a.title} / ${b.title}`, summary: `${a.summary}\n${b.summary}`,
@@ -304,7 +324,7 @@ export class Plot {
   }
 
   split(i: number, j: number, offset: number) {
-    if (this.active() || (!j && !offset)) return;
+    if (this.editingBlocked() || (!j && !offset)) return;
     const list = [...this.scenes()];
     const scene = list[i];
     const left = scene.blocks.slice(0, j);
@@ -332,11 +352,11 @@ export class Plot {
   }
 
   async save() {
-    if (!this.dirty() || this.active() || this.invalid()) return;
+    if (!this.sceneDirty() || this.active() || this.invalid()) return;
     const request = ++this.request;
     ++this.storyRequest;
     this.readingStory.set(false);
-    this.active.set(true);
+    this.sceneActive.set(true);
     this.error.set('');
     this.status.set('Сохранение…');
     try {
@@ -360,7 +380,7 @@ export class Plot {
     } else if (this.analysis() && !window.confirm('Заменить разбор сцен? Будут потеряны правки и пересказы этого варианта.')) return;
     this.stage = stage;
     const request = ++this.request;
-    this.active.set(true);
+    this.sceneActive.set(true);
     this.status.set(stage === 'scenes' ? 'Разбор сцен…' : 'Создание пересказа…');
     this.error.set('');
     try {
@@ -393,7 +413,7 @@ export class Plot {
     this.status.set(status);
     this.error.set(error);
     this.loading.set(false);
-    this.active.set(false);
+    this.sceneActive.set(false);
     this.runId.set('');
     this.stopping.set(false);
   }

@@ -2,7 +2,7 @@
 section { padding: 1rem 1.25rem; margin-bottom: 1rem; }
 .row { flex-wrap: wrap; justify-content: space-between; }
 button { max-width: 100%; }
-.sources { display: grid; gap: .4rem; max-height: 14rem; overflow: auto; padding: .3rem; }
+.sources { display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; max-height: 14rem; overflow: auto; padding: .3rem; }
 .sources button {
   display: grid; grid-template-columns: 2fr 3fr auto; gap: .6rem; align-items: center; text-align: left;
 }
@@ -32,6 +32,6 @@ article { background: #141a21; border-radius: .5rem; padding: .5rem 1rem; margin
 .event { padding: .8rem 0; border-top: 1px dashed #414b59; }
 .event small, .event span { display: inline-block; margin-right: .8rem; }
 blockquote { border-left: 2px solid #47656c; padding-left: .9rem; margin: .7rem 0; }
-@media (max-width: 620px) {
+@media (max-width: 850px) {
   .sources button { grid-template-columns: 1fr; }
 }

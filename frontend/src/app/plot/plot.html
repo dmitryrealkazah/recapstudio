@@ -14,17 +14,27 @@
           <span>№{{ source.streamIndex }} · {{ source.title }} <small>{{ source.revision.slice(0, 8) }}</small></span>
           <span>{{ modes[source.mode] }}</span>
           <small>Событий: {{ source.eventCount }}</small>
+          @if (source.originalId) {
+            <strong class="wide">Исправленная · {{ source.dialogueId.slice(0, 10) }} · {{ describe(source.auditModels?.audit) }}</strong>
+          }
           <small class="wide">{{ profile('dialogue', source.models) }}</small>
         </button>
       }
     </div>
     @if (selected(); as source) {
       <p class="accent">Дорожка №{{ source.streamIndex }} · {{ source.title }} · {{ modes[source.mode] }} · Событий: {{ source.eventCount }}
+        @if (source.originalId) { · Исправленная · {{ source.dialogueId.slice(0, 10) }} }
         @if (events().size) {
           @let elapsed = dialogueElapsed();
           · {{ elapsed == null ? 'Время неизвестно' : 'Хронология: ' + elapsed / 1000 + ' с' }}
         }
       </p>
+      @if (!source.originalId && transcript(); as speech) {
+        @for (original of [source]; track original.dialogueId) {
+          <app-audit [source]="original" [revision]="revision()" [speech]="speech" [events]="events()"
+            [blocked]="sceneActive() || sceneDirty() || readingStory()" (updated)="afterAudit($event)" (saved)="saved.emit()" />
+        }
+      }
       <h2>Варианты разбора</h2>
       <div class="variants" role="group" aria-label="Варианты разбора">
         @for (v of variants(); track v.analysisId) {
@@ -88,16 +98,16 @@
     </button>
   </section>
 }
-@if (active() || dirty() || error() || status()) {
+@if (sceneActive() || sceneDirty() || error() || status()) {
   <section class="notice">
     @if (error()) { <div role="alert">{{ error() }}</div> }
     <div class="row" role="status">
-      @if (active()) { <progress aria-label="Операция со сценами"></progress> }
+      @if (sceneActive()) { <progress aria-label="Операция со сценами"></progress> }
       {{ status() }}
       @if (runId()) {
         <button [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
       }
-      @if (dirty() && !active()) {
+      @if (sceneDirty() && !active()) {
         <span>{{ invalid() ? 'Заполните названия, описания и тексты блоков' : 'Несохранённые правки сцен' }}</span>
         <button (click)="discard()">Отменить правки</button>
         <button class="primary" [disabled]="invalid()" (click)="save()">Сохранить сцены</button>
@@ -149,21 +159,21 @@
       <summary>Изменить сцену</summary>
       @if (editor.open()) {
         <label>Название
-          <input #title [disabled]="active()" [value]="scene.title" (input)="edit(i, { title: title.value })">
+          <input #title [disabled]="editingBlocked()" [value]="scene.title" (input)="edit(i, { title: title.value })">
         </label>
         <label>Описание
-          <textarea #description rows="4" [disabled]="active()" [value]="scene.summary"
+          <textarea #description rows="4" [disabled]="editingBlocked()" [value]="scene.summary"
             (input)="edit(i, { summary: description.value })"></textarea>
         </label>
         <label>Значимость
-          <select #level [disabled]="active()" [value]="scene.importance" (change)="edit(i, { importance: $any(level.value) })">
+          <select #level [disabled]="editingBlocked()" [value]="scene.importance" (change)="edit(i, { importance: $any(level.value) })">
             <option value="high">Высокая</option>
             <option value="medium">Средняя</option>
             <option value="low">Низкая</option>
           </select>
         </label>
         @if (!$last) {
-          <button [disabled]="active()" (click)="merge(i)">Объединить со следующей</button>
+          <button [disabled]="editingBlocked()" (click)="merge(i)">Объединить со следующей</button>
         }
       }
     </details>
@@ -173,7 +183,7 @@
         @for (block of scene.blocks; track block.eventIds[0]; let j = $index) {
           <article>
             <label>Блок {{ j + 1 }}
-              <textarea #text rows="3" [disabled]="active()" [value]="block.text"
+              <textarea #text rows="3" [disabled]="editingBlocked()" [value]="block.text"
                 (input)="editBlock(i, j, text.value)"></textarea>
             </label>
             <details lazy #sourcesList="lazy">
@@ -185,7 +195,7 @@
                     <div class="row">
                       <small>{{ id }} · {{ time(event.start) }} — {{ time(event.end) }}</small>
                       @if (j || k) {
-                        <button [disabled]="active()" (click)="split(i, j, k)">Разделить перед событием</button>
+                        <button [disabled]="editingBlocked()" (click)="split(i, j, k)">Разделить перед событием</button>
                       }
                     </div>
                     <p>{{ event.text }}</p>

@@ -1,0 +1,95 @@
+<div class="row">
+  <button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="!expanded() && blocked()" (click)="toggle()">
+    {{ expanded() ? '▾' : '▸' }} Проверка хронологии по речи
+  </button>
+  @if (dirty()) { <strong>Несохранённые решения</strong> }
+  @if (status()) { <span role="status">{{ status() }}</span> }
+  @if (runId()) {
+    <button [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+  }
+</div>
+@if (error()) { <p role="alert">{{ error() }}</p> }
+@if (expanded()) {
+  <div class="variants" role="group" aria-label="Варианты проверки">
+    @for (v of variants(); track v.auditId) {
+      <button [disabled]="blocked() || dirty() || active()" [attr.aria-pressed]="same(v.auditModels, models())"
+        (click)="select(v.auditModels)">
+        Сохранено · {{ describe(v.auditModels.audit) }}{{ same(v.auditModels, configured) ? ' · Из настроек' : '' }}
+      </button>
+    }
+    @if (!hasConfigured()) {
+      <button [disabled]="blocked() || dirty() || active()" [attr.aria-pressed]="same(configured, models())"
+        (click)="select(configured)">Из настроек · {{ describe(configured.audit) }}</button>
+    }
+  </div>
+  @if (reading()) { <p role="status">Чтение проверки…</p> }
+  @if (gaps(); as groups) {
+    <p>Всего фраз: {{ segments().size }} · С прямой ссылкой: {{ segments().size - uncovered() }} · Без ссылки: {{ uncovered() }}</p>
+    @if (groups.length) {
+      <details #list (toggle)="showGaps.set(list.open)">
+        <summary>Участки без ссылок · {{ groups.length }}</summary>
+        <p>Отсутствие ссылки не означает потерю факта: событие может быть описано по кадрам.</p>
+        @if (showGaps()) {
+          @for (group of groups; track $index) {
+            <article>
+              @for (id of group; track id) {
+                @let s = segments().get(id)!;
+                <p><small>{{ time(s.startMs) }} — {{ time(s.endMs) }}</small> {{ s.text }}</p>
+              }
+            </article>
+          }
+        }
+      </details>
+    }
+    @if (report(); as result) {
+      <p>Проверка: {{ result.elapsedMs / 1000 }} с · Решений: {{ decisions().size }} из {{ proposals().length }}</p>
+      @if (result.correctedId) {
+        <p class="accent">Сохранённая хронология: Исправленная · {{ result.correctedId.slice(0, 10) }}. Выберите её в списке выше для нового разбора.</p>
+      }
+      <div class="row toolbar">
+        <button [attr.aria-pressed]="proposalsOnly()" (click)="proposalsOnly.set(true)">Предложения · {{ proposals().length }}</button>
+        <button [attr.aria-pressed]="!proposalsOnly()" (click)="proposalsOnly.set(false)">Все факты · {{ facts().length }}</button>
+        @if (dirty()) {
+          <button [disabled]="active()" (click)="restore()">Отменить правки</button>
+          <button class="primary" [disabled]="active() || blocked() || !!invalid()" (click)="save()">Сохранить решения</button>
+          @if (invalid()) { <span role="alert">{{ invalid() }}</span> }
+        }
+      </div>
+      @for (item of proposalsOnly() ? proposals() : facts(); track item.index) {
+        @let row = item.row;
+        @let index = item.index;
+        <article [attr.data-index]="index">
+          <strong class="accent">{{ labels[row.status] }}</strong> · {{ row.fact }}
+          @for (id of row.segmentIds; track id) {
+            @let s = segments().get(id)!;
+            <p><small>Фраза {{ id }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small> {{ s.text }}</p>
+          }
+          @for (id of row.eventIds; track id) {
+            @let event = events().get(id)!;
+            <p><small>Событие {{ id }} · {{ time(event.start) }} — {{ time(event.end) }}</small> {{ event.text }}</p>
+            @for (person of event.characters; track person.id) { <small>{{ person.name }} {{ person.id }} </small> }
+            @for (frame of event.frames; track frame.frameId) { <small>Кадр {{ frame.frameId }} · {{ time(frame.timeMs) }} </small> }
+          }
+          @if (item.actionable) {
+            @let decision = decisions().get(index);
+            <p>{{ row.status === 'missing' ? 'Добавить' : 'Заменить' }}: {{ row.text }}</p>
+            <label>Изменить и принять
+              <textarea #edit rows="2" [disabled]="blocked() || active()" [value]="decision?.text ?? row.text"
+                (input)="decide(index, 'accept', edit.value)"></textarea>
+            </label>
+            <div class="row">
+              <button [disabled]="blocked() || active()" [attr.aria-pressed]="decision?.action === 'accept'"
+                (click)="decide(index, 'accept', decision?.text)">Принять</button>
+              <button [disabled]="blocked() || active()" [attr.aria-pressed]="decision?.action === 'reject'"
+                (click)="decide(index, 'reject')">Отклонить</button>
+              <button [disabled]="blocked() || active()" [attr.aria-pressed]="!decision" (click)="decide(index)">Отложить</button>
+            </div>
+          }
+        </article>
+      } @empty { <p>Предложений нет. Посмотрите все факты, включая требующие проверки.</p> }
+    } @else {
+      <p>Модель извлечёт факты из всей расшифровки, затем сверит их с событиями. Назначение — в «Моделях».</p>
+      <button class="primary" [disabled]="active() || blocked()" (click)="generate()">Проверить хронологию</button>
+    }
+  }
+}

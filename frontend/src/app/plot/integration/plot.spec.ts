@@ -86,6 +86,50 @@ const target = { baseUrl: 'http://localhost:9000/v1', model: 'alpha', context: 3
 const models = { events: target };
 const sceneModels = { blocks: target };
 const storyModels = { recap: target };
+
+// @verifies REQ-AUDIT-004
+it('не смешивает поздние проверки и исправленные источники, защищает решения от ухода', async () => {
+  const corrected = { ...plain, dialogueId: 'fixed', originalId: 'plain', auditModels: { audit: target } };
+  const { root, calls, click, button, reply, settle, change } = await setup([corrected, plain, source]);
+  const sources = root.querySelectorAll<HTMLButtonElement>('.sources button');
+  const open = () => click(root.querySelector<HTMLButtonElement>('app-audit .toggle')!);
+  const result = (dialogueId: string) => ({ gaps: [], report: {
+    dialogueId, auditId: 'a', decisions: [], correctedId: null, elapsedMs: 200,
+    rows: [{ segmentIds: ['s'], eventIds: [], status: 'missing', fact: `Факт ${dialogueId}`, text: 'Привет.' }],
+  } });
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  expect(calls('audit')).toHaveLength(0);
+  await open();
+  await click(sources[1]);
+  reply(calls('scenes')[1], { analysis: null });
+  await settle();
+  await open();
+  reply(calls('audit')[1], result('plain'));
+  reply(calls('audit')[0], result('cast'));
+  await settle();
+  expect(root.textContent).toContain('Факт plain');
+  expect(root.textContent).not.toContain('Факт cast');
+  change('app-audit textarea', 'Свой текст');
+  await open();
+  expect(root.textContent).toContain('Несохранённые решения');
+  expect(sources[0].disabled).toBe(true);
+  for (const label of ['Модели', 'Материалы', 'Обновить список', 'Разобрать на сцены']) expect(button(label).disabled).toBe(true);
+  const leaving = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leaving.defaultPrevented).toBe(true);
+  await open();
+  expect(root.querySelector<HTMLTextAreaElement>('app-audit textarea')!.value).toBe('Свой текст');
+  await click('Отменить правки');
+  expect(sources[0].textContent).toContain('Исправленная · fixed · alpha');
+  await click(sources[0]);
+  reply(calls('scenes')[2], { analysis: null });
+  await settle();
+  expect(root.querySelector('app-audit')).toBeNull();
+  expect(calls('audit')).toHaveLength(2);
+  await click('Разобрать на сцены');
+  expect(calls('generateScenes')[0].params).toEqual({ ...key, dialogueId: 'fixed', mode: 'dialogue', analysisId: null });
+});
 const story = {
   analysisId: 'v1', narrativeId: 'n1', elapsedMs: 1200,
   threads: [{ title: 'Друзья', text: 'Встречаются.', sceneIds: [1] }],
@@ -100,6 +144,51 @@ const comparison: SceneSource = {
     ] },
   ],
 };
+
+// @verifies REQ-AUDIT-004
+it.each(['v2', 'v1'])('после сохранения решений перечитывает изменённые данные другого экземпляра: разбор %s', async analysisId => {
+  const snapshot = (version: string, narrativeId: string, auditId: string): SceneSource => ({
+    ...source, audits: [{ auditModels: {}, auditId }],
+    variants: [{
+      sceneModels: {}, analysisId: version, elapsedMs: 200, edited: false, blockCount: 2, sceneCount: 1,
+      narratives: [{ narrativeId, storyModels: {}, elapsedMs: 100, threadCount: 1, recapCount: 1 }],
+    }],
+  });
+  const sources = [snapshot('v1', 'n1', 'a1')];
+  const { root, calls, click, reply, settle } = await setup(sources);
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  reply(calls('narrative')[0], { result: story });
+  await settle();
+  expect(root.querySelector('.story')?.textContent).toContain('Они встретились.');
+  await click(root.querySelector<HTMLButtonElement>('app-audit .toggle')!);
+  const report = {
+    dialogueId: 'cast', auditId: 'a1', decisions: [], correctedId: null, elapsedMs: 200,
+    rows: [{ segmentIds: ['s'], eventIds: [], status: 'missing', fact: 'Приветствие', text: 'Привет.' }],
+  };
+  reply(calls('audit')[0], { gaps: [], report });
+  await settle();
+  await click('Отклонить');
+  await click('Сохранить решения');
+  sources[0] = snapshot(analysisId, 'n2', 'a2');
+  reply(calls('saveAudit')[0], { report: { ...report, auditId: 'a2', decisions: [{ index: 0, action: 'reject' }] } });
+  await settle();
+  expect(root.querySelector('.story')).toBeNull();
+  if (analysisId !== 'v1') {
+    expect(root.querySelector('.card')).toBeNull();
+    reply(calls('scenes')[1], { analysis: { ...analysis, analysisId, scenes: [{ ...analysis.scenes[0], title: 'Новая сцена' }] } });
+    await settle();
+    expect(root.querySelector('.card h2')?.textContent).toBe('Новая сцена');
+  } else {
+    expect(calls('scenes')).toHaveLength(1);
+    expect(root.querySelector('.card h2')?.textContent).toBe('Встреча');
+  }
+  expect(calls('narrative')[1].params).toEqual({ ...key, analysisId });
+  reply(calls('narrative')[1], { result: { ...story, analysisId, narrativeId: 'n2', recap: [{ text: 'Обновлено.', sceneIds: [1] }] } });
+  await settle();
+  expect(root.querySelector('.story')?.textContent).toContain('Обновлено.');
+  expect(calls('audit')).toHaveLength(1);
+});
 
 // @verifies REQ-LLM-003
 it('после возврата из моделей предлагает новый профиль и запускает именно его на старой хронологии', async () => {

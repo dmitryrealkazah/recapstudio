@@ -1,10 +1,10 @@
 import { Injectable, signal } from '@angular/core';
-import { DialogueModels, SceneModels, StoryModels, Target } from '../../bridge';
+import { AuditModels, DialogueModels, SceneModels, StoryModels, Target } from '../../bridge';
 
-type Assignments = DialogueModels & SceneModels & StoryModels;
+type Assignments = DialogueModels & AuditModels & SceneModels & StoryModels;
 export type Stage = keyof Assignments;
 export const labels = {
-  events: 'События', draft: 'Черновик', blocks: 'Блоки', scenes: 'Сцены',
+  events: 'События', draft: 'Черновик', audit: 'Проверка хронологии', blocks: 'Блоки', scenes: 'Сцены',
   threads: 'Сюжетные линии', plan: 'План', recap: 'Итоговый текст',
 };
 export const stages = Object.keys(labels) as Stage[];

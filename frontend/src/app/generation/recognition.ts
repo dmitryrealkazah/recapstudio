@@ -210,7 +210,7 @@ export class Recognition {
     if (!transcript?.segments.length || this.readingStory() || this.active() || this.exporting()) return;
     // @requirement REQ-SCN-004
     if (this.stories()[this.mode()] !== null &&
-      !window.confirm('Восстановить сюжет заново? При замене этой хронологии будет потерян её разбор сцен со всеми правками.')) return;
+      !window.confirm('Восстановить сюжет заново? При замене этой хронологии будет потерян её разбор сцен со всеми правками. Также будут потеряны решения проверки и исправленные варианты с их разборами.')) return;
     const request = ++this.request;
     this.active.set(true);
     this.status.set(this.mode() !== 'dialogue' ? 'Подготовка кадров и анализ…' : 'Восстановление сюжета…');
