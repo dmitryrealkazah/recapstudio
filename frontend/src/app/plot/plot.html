@@ -6,18 +6,44 @@
   <p>Сохранённые правки сцен хранятся в кэше проекта. После повторного распознавания речи они станут недоступны.
     Для хронологии с персонажами правки также станут недоступны после изменения каталога персонажей.</p>
   @if (sources().length) {
-    <p>Выберите готовую хронологию. Локальная Qwen объединит события в блоки и сцены без повторного анализа фильма.</p>
+    <p>Выберите готовую хронологию для разбора без повторного анализа фильма. Настройки новых вариантов — на странице «Модели».</p>
+    @if (profiles.warning()) { <p role="alert">{{ profiles.warning() }}</p> }
     <div class="sources" role="group" aria-label="Готовые хронологии">
       @for (source of sources(); track source.dialogueId) {
         <button [attr.aria-pressed]="source === selected()" [disabled]="active() || dirty()" (click)="select(source)">
           <span>№{{ source.streamIndex }} · {{ source.title }} <small>{{ source.revision.slice(0, 8) }}</small></span>
           <span>{{ modes[source.mode] }}</span>
           <small>Событий: {{ source.eventCount }}</small>
+          <small class="wide">{{ profile('dialogue', source.models) }}</small>
         </button>
       }
     </div>
     @if (selected(); as source) {
-      <p class="accent">Дорожка №{{ source.streamIndex }} · {{ source.title }} · {{ modes[source.mode] }} · Событий: {{ source.eventCount }}</p>
+      <p class="accent">Дорожка №{{ source.streamIndex }} · {{ source.title }} · {{ modes[source.mode] }} · Событий: {{ source.eventCount }}
+        @if (events().size) {
+          @let elapsed = dialogueElapsed();
+          · {{ elapsed == null ? 'Время неизвестно' : 'Хронология: ' + elapsed / 1000 + ' с' }}
+        }
+      </p>
+      <h2>Варианты разбора</h2>
+      <div class="variants" role="group" aria-label="Варианты разбора">
+        @for (v of variants(); track v.analysisId) {
+          <button [disabled]="active() || dirty()" [attr.aria-pressed]="v === variant()" (click)="select(source, v.sceneModels)">
+            {{ profile('scenes', v.sceneModels) }}
+            @if ('elapsedMs' in v) {
+              <small>{{ v.elapsedMs / 1000 }} с · Блоков: {{ v.blockCount }} · Сцен: {{ v.sceneCount }}
+                {{ v.edited ? ' · С правками' : '' }}{{ same(v.sceneModels, configuredScenes) ? ' · Из настроек' : '' }}</small>
+            } @else { <small>Новый разбор ещё не прочитан</small> }
+          </button>
+        }
+        @if (!hasConfiguredScenes()) {
+          <button [disabled]="active() || dirty()" [attr.aria-pressed]="same(configuredScenes, sceneModels())"
+            (click)="select(source, configuredScenes)">
+            Новый разбор · {{ profile('scenes', configuredScenes) }}
+          </button>
+        }
+      </div>
+      <p>Для разбора: {{ profile('scenes', sceneModels()) }}</p>
     }
   } @else if (!loading() && !error()) {
     <p>Нет готовых хронологий. Откройте расшифровку и нажмите «Восстановить сюжет».</p>
@@ -26,7 +52,7 @@
   @if (loading()) { <p role="status">Чтение хронологии…</p> }
   @if (events().size && !active()) {
     <div class="row">
-      <button [class.primary]="!analysis()" [disabled]="dirty()" (click)="generate()">
+      <button [class.primary]="!analysis()" [disabled]="dirty() || readingStory()" (click)="generate()">
         {{ analysis() ? 'Разобрать заново' : 'Разобрать на сцены' }}
       </button>
       @if (analysis(); as result) {
@@ -36,6 +62,32 @@
     </div>
   }
 </section>
+@if (analysis() && !dirty()) {
+  <section>
+    <h2>Сюжетные линии и пересказ</h2>
+    <div class="variants" role="group" aria-label="Варианты пересказа">
+      @for (n of narratives(); track n.narrativeId) {
+        <button [disabled]="active()" [attr.aria-pressed]="n === storyVariant()" (click)="selectStory(n.storyModels)">
+          {{ profile('story', n.storyModels) }}
+          @if ('elapsedMs' in n) {
+            <small>{{ n.elapsedMs / 1000 }} с · Линий: {{ n.threadCount }} · Фрагментов: {{ n.recapCount }}
+              {{ same(n.storyModels, configuredStory) ? ' · Из настроек' : '' }}</small>
+          } @else { <small>Новый пересказ ещё не прочитан</small> }
+        </button>
+      }
+      @if (!hasConfiguredStory()) {
+        <button [disabled]="active()" [attr.aria-pressed]="same(configuredStory, storyModels())" (click)="selectStory(configuredStory)">
+          Новый пересказ · {{ profile('story', configuredStory) }}
+        </button>
+      }
+    </div>
+    <p>Для пересказа: {{ profile('story', storyModels()) }}</p>
+    @if (readingStory()) { <p role="status">Чтение пересказа…</p> }
+    <button class="primary" [disabled]="active() || readingStory()" (click)="generate('narrative')">
+      {{ storyVariant() ? 'Пересказать заново' : 'Создать пересказ' }}
+    </button>
+  </section>
+}
 @if (active() || dirty() || error() || status()) {
   <section class="notice">
     @if (error()) { <div role="alert">{{ error() }}</div> }
@@ -53,9 +105,39 @@
     </div>
   </section>
 }
+@if (!dirty() && story(); as result) {
+  <section class="story">
+    <h2>Сюжетные линии</h2>
+    @for (thread of result.threads; track $index) {
+      <h3>{{ thread.title }}</h3>
+      <p>{{ thread.text }}
+        @for (id of thread.sceneIds; track $index) { <button (click)="focusScene(id)">Сцена {{ id }}</button> }
+      </p>
+    }
+    <h2>Связи между сценами</h2>
+    @for (link of result.links; track $index) {
+      <p><button (click)="focusScene(link.fromScene)">Сцена {{ link.fromScene }}</button> →
+        <button (click)="focusScene(link.toScene)">Сцена {{ link.toScene }}</button> {{ link.text }}</p>
+    } @empty { <p>Нет подтверждённых связей.</p> }
+    <h2>План</h2>
+    <ol>
+      @for (item of result.plan; track $index) {
+        <li>{{ item.text }}
+          @for (id of item.sceneIds; track $index) { <button (click)="focusScene(id)">Сцена {{ id }}</button> }
+        </li>
+      }
+    </ol>
+    <h2>Итоговый пересказ</h2>
+    @for (item of result.recap; track $index) {
+      <p>{{ item.text }}
+        @for (id of item.sceneIds; track $index) { <button (click)="focusScene(id)">Сцена {{ id }}</button> }
+      </p>
+    }
+  </section>
+}
 @for (card of cards(); track card.scene.blocks[0].eventIds[0]; let i = $index) {
   @let scene = card.scene;
-  <section class="card">
+  <section class="card" [id]="'scene-' + (i + 1)" tabindex="-1">
     <div class="row">
       <small class="accent">Сцена {{ i + 1 }} · {{ time(card.start) }} — {{ time(card.end) }}</small>
       <small>Значимость: {{ importance[scene.importance] }}</small>

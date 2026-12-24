@@ -3,6 +3,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { AudioTrack, BRIDGE, Dialogue, DialogueMode, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
 import { Draft } from '../materials/draft';
 import { DialogueView } from './dialogue';
+import { Profiles, profile } from '../models/profiles';
 
 export type SpeechChoice = { streamIndex?: number; modelKey?: string };
 
@@ -49,7 +50,15 @@ export class Recognition {
   readonly mode = signal<DialogueMode>('dialogue');
   readonly stories = signal<Partial<Record<DialogueMode, Dialogue | null>>>({});
   readonly readingStory = signal(false);
-  private readonly modeParams = computed(() => this.mode() === 'dialogue' ? {} : { mode: this.mode() });
+  // @requirement REQ-LLM-002
+  readonly profiles = inject(Profiles);
+  private readonly targets = this.profiles.pick('events', 'draft');
+  readonly modelLabel = Object.keys(this.targets).length
+    ? profile('dialogue', this.targets) : 'Локальная Qwen3-VL-8B-Instruct · Q4_K_M';
+  private readonly modeParams = computed(() => ({
+    ...(this.mode() === 'dialogue' ? {} : { mode: this.mode() }),
+    ...(Object.keys(this.targets).length ? { models: this.targets } : {}),
+  }));
   readonly exporting = signal(false);
   private request = 0;
 

@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { BRIDGE, Command, Message, Problem, Project, SpeechModelEntry } from '../../../bridge';
 import { testBridge } from '../../../bridge/testing';
 import { App } from '../../app';
+import { Profiles, stages } from '../profiles';
 
 declare const process: {
   getBuiltinModule(name: 'fs'): { readFileSync(path: string, encoding: string): string };
@@ -61,6 +62,75 @@ async function open(project?: Project) {
     tab,
   };
 }
+
+// @verifies REQ-LLM-001
+// @verifies REQ-LLM-002
+it('проверяет адрес и обе пробы, сохраняет раздельные назначения без подключения при чтении', async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key),
+    setItem: (key: string, value: string) => storage.set(key, value),
+  });
+  const ui = await open();
+  ui.reply(catalog.result);
+  await ui.settle();
+  const root = ui.el.querySelector('app-local-server')!;
+  root.querySelector('summary')!.click();
+  const button = (text: string, parent: Element = root) => Array.from(parent.querySelectorAll('button'))
+    .find(b => b.textContent.trim() === text)!;
+  const change = async (label: string, value: string) => {
+    const field = Array.from(root.querySelectorAll('label')).find(el => el.textContent.trim().startsWith(label))!
+      .querySelector<HTMLInputElement>('input, select')!;
+    field.value = value;
+    field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input'));
+    await ui.settle();
+  };
+  const list = button('Получить список моделей');
+  for (const host of ['https://localhost:80/v1', 'http://localhost:0/v1', 'http://127.0.0.1:65536/v1',
+    'http://localhost:80@site/v1', 'http://127.0.0.2:1/v1', 'http://localhost:1/v1?x', 'http://localhost/v1']) {
+    await change('Адрес API', host);
+    expect(list.disabled).toBe(true);
+  }
+  await change('Адрес API', 'http://127.0.0.1:8080/v1');
+  list.click();
+  await ui.settle();
+  const stale = ui.commands.at(-1)!;
+  const baseUrl = 'http://localhost:8081/v1';
+  await change('Адрес API', baseUrl);
+  list.click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'localModels', params: { baseUrl } });
+  ui.reply({ models: ['alpha', 'beta'] });
+  ui.reply({ models: ['obsolete'] }, stale);
+  await ui.settle();
+  expect(root.textContent).not.toContain('obsolete');
+  await change('Модели сервера', 'beta');
+  await change('Контекст', '32768');
+  await change('Рассуждение', 'low');
+  const target = { baseUrl, model: 'beta', context: 32768, reasoning: 'low' };
+  for (const vision of [false, true]) {
+    button(vision ? 'Проверить изображение' : 'Проверить текст').click();
+    await ui.settle();
+    expect(ui.commands.at(-1)).toMatchObject({ method: 'probeModel', params: { target, vision } });
+    if (vision) ui.reject({ code: 'failed', stage: 'probeModel', message: 'Не принимает изображения' });
+    else ui.reply({ ok: true });
+    await ui.settle();
+    expect(root.textContent).toContain(vision ? 'Не принимает изображения' : 'Структурированный ответ получен');
+  }
+  expect(new Profiles().assignments()).toEqual({});
+  button('Применить ко всем').click();
+  await ui.settle();
+  expect(new Profiles().assignments()).toEqual(Object.fromEntries(stages.map(key => [key, target])));
+  await change('Модели сервера', 'alpha');
+  await change('Контекст', '65536');
+  button('Назначить', root.querySelector('[aria-label="Сцены"]')!).click();
+  button('Встроенная', root.querySelector('[aria-label="План"]')!).click();
+  await ui.settle();
+  const restored = new Profiles();
+  expect(restored.pick('blocks', 'scenes')).toEqual({ blocks: target, scenes: { ...target, model: 'alpha', context: 65536 } });
+  expect(restored.pick('plan', 'recap')).toEqual({ recap: target });
+  expect(ui.commands.slice(3).map(c => c.method)).toEqual(['localModels', 'localModels', 'probeModel', 'probeModel']);
+});
 
 const whisper: SpeechModelEntry = {
   bundleId: 'Systran/faster-whisper-large-v3', title: 'Whisper large-v3 (faster-whisper)',

@@ -8,6 +8,7 @@
     <p role="status">Читаем локальный каталог…</p>
   }
 
+  <app-local-server />
   @for (group of catalog(); track group.title) {
     <h2>{{ group.title }}</h2>
     <p>{{ group.hint }}</p>

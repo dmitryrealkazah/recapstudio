@@ -44,6 +44,7 @@ async function setup(sources = [plain, source], chronology = events) {
     if (cmd.method === 'transcript') reply(cmd, { transcript: { ...model, title: 'Речь',
       segments: [{ segmentId: 's', text: 'Добрый день!', startMs: 25, endMs: 330 }] } });
     if (cmd.method === 'dialogue') reply(cmd, { dialogue: { ...cmd.params, lines: [], castId: 'c',
+      ...(cmd.params.models ? { elapsedMs: 13500 } : {}),
       events: cmd.params.mode === 'characters' ? chronology : events.slice(0, 1) } });
     if (cmd.method === 'generateScenes') reply(cmd, { runId: `r${calls('generateScenes').length}` });
   });
@@ -80,6 +81,219 @@ async function setup(sources = [plain, source], chronology = events) {
   await click('Сюжет');
   return { root, calls, click, expand, change, button, reply, confirm, settle, emit: (m: Message) => send(m) };
 }
+
+const target = { baseUrl: 'http://localhost:9000/v1', model: 'alpha', context: 32768, reasoning: 'low' } as const;
+const models = { events: target };
+const sceneModels = { blocks: target };
+const storyModels = { recap: target };
+const story = {
+  analysisId: 'v1', narrativeId: 'n1', elapsedMs: 1200,
+  threads: [{ title: 'Друзья', text: 'Встречаются.', sceneIds: [1] }],
+  links: [], plan: [{ text: 'Вход', sceneIds: [1] }], recap: [{ text: 'Они встретились.', sceneIds: [1] }],
+};
+const comparison: SceneSource = {
+  ...source, models, variants: [
+    { analysisId: 'local', sceneModels: {}, edited: false, elapsedMs: 100, sceneCount: 1, blockCount: 1, narratives: [] },
+    { analysisId: 'v1', sceneModels, edited: true, elapsedMs: 500, sceneCount: 1, blockCount: 2, narratives: [
+      { narrativeId: 'n1', storyModels: {}, elapsedMs: 1200, threadCount: 1, recapCount: 1 },
+      { narrativeId: 'n2', storyModels, elapsedMs: 2000, threadCount: 1, recapCount: 1 },
+    ] },
+  ],
+};
+
+// @verifies REQ-LLM-003
+it('после возврата из моделей предлагает новый профиль и запускает именно его на старой хронологии', async () => {
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+  const { root, calls, click, reply, settle, change, expand, emit } = await setup([comparison]);
+  await click('Модели');
+  await expand('Локальный сервер');
+  change('app-local-server .row:nth-of-type(2) input', 'new-model');
+  change('app-local-server select', '65536');
+  await click('Применить ко всем');
+  await click('Проект');
+  const next = { baseUrl: 'http://127.0.0.1:8080/v1', model: 'new-model', context: 65536, reasoning: 'default' };
+  const params = { ...key, models, sceneModels: { blocks: next, scenes: next } };
+  expect(calls('scenes')[1].params).toEqual(params);
+  expect(root.querySelector('app-plot')?.textContent).toContain('Новый разбор · Блоки: new-model');
+  reply(calls('scenes')[1], { analysis: null });
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  await click('Разобрать на сцены');
+  expect(calls('generateScenes')[0].params).toEqual({ ...params, analysisId: null });
+  emit({ type: 'event', stage: 'scenes', event: 'scenesReady', analysisId: 'v3', runId: 'r1' });
+  await settle();
+  reply(calls('scenes')[2], { analysis: { ...analysis, analysisId: 'v3' } });
+  await settle();
+  await click('Создать пересказ');
+  expect(calls('generateNarrative')[0].params).toEqual({
+    ...params, analysisId: 'v3', storyModels: { threads: next, plan: next, recap: next },
+  });
+});
+
+// @verifies REQ-LLM-003
+// @verifies REQ-PLT-001
+it('сравнивает разборы и два пересказа без сервера, сохраняет правки только выбранного варианта', async () => {
+  const { root, calls, click, reply, settle, expand, change } = await setup([comparison]);
+  const variants = () => root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты разбора"] button');
+  const narratives = () => root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты пересказа"] button');
+  expect(root.querySelector('.sources')?.textContent).toContain('События: alpha');
+  expect(variants()[1].textContent).toContain('0.5 с · Блоков: 2 · Сцен: 1');
+  expect(calls('scenes')[0].params).toEqual({ ...key, models });
+  await click(variants()[1]);
+  expect(calls('dialogue')[1].params).toEqual({ ...key, models });
+  expect(calls('scenes')[1].params).toEqual({ ...key, models, sceneModels });
+  reply(calls('scenes')[1], { analysis });
+  await settle();
+  const params = { ...key, models, sceneModels, analysisId: 'v1' };
+  expect(calls('narrative')[0].params).toEqual(params);
+  await click(narratives()[1]);
+  expect(calls('narrative')[1].params).toEqual({ ...params, storyModels });
+  reply(calls('narrative')[1], { result: { ...story, narrativeId: 'n2', recap: [{ text: 'Второй текст.', sceneIds: [1] }] } });
+  reply(calls('narrative')[0], { result: story });
+  await settle();
+  expect(root.textContent).toContain('Второй текст.');
+  expect(root.textContent).not.toContain('Они встретились.');
+  expect(root.textContent).toContain('Для пересказа: Сюжетные линии: Встроенная / План: Встроенная / Итоговый текст: alpha');
+  await click(narratives()[0]);
+  reply(calls('narrative')[2], { result: story });
+  await settle();
+  for (const text of ['Друзья', 'Встречаются.', 'Нет подтверждённых связей.', 'Вход', 'Они встретились.']) {
+    expect(root.querySelector('.story')?.textContent).toContain(text);
+  }
+  await click('Сцена 1');
+  expect(document.activeElement?.id).toBe('scene-1');
+  await expand('Изменить сцену');
+  change('.card input', 'Другая встреча');
+  expect(variants()[0].disabled).toBe(true);
+  expect(root.querySelector('.story')).toBeNull();
+  await click('Сохранить сцены');
+  expect(calls('saveScenes')[0].params).toMatchObject(params);
+  reply(calls('saveScenes')[0], { analysis: { ...analysis, analysisId: 'v2' } });
+  await settle();
+  expect(narratives()).toHaveLength(1);
+  expect(root.textContent).not.toContain('Они встретились.');
+  await click('Разобрать заново');
+  expect(calls('generateScenes')[0].params).toEqual({ ...params, analysisId: 'v2' });
+  for (const method of ['localModels', 'probeModel', 'generateNarrative'] as const) expect(calls(method)).toHaveLength(0);
+});
+
+// @verifies REQ-PLT-001
+// @verifies REQ-PLT-002
+it('генерирует по выбранному профилю, изолирует остановку и проверяет версию перед показом связей и текста', async () => {
+  const { root, calls, click, reply, settle, emit, button } = await setup([comparison]);
+  const variant = root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты разбора"] button')[1];
+  await click(variant);
+  const scenes = [
+    { ...analysis.scenes[0], blocks: [analysis.scenes[0].blocks[0]] },
+    { ...analysis.scenes[0], title: 'Конец', blocks: [analysis.scenes[0].blocks[1]] },
+  ];
+  reply(calls('scenes')[1], { analysis: { ...analysis, scenes } });
+  await settle();
+  await click(root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты пересказа"] button')[1]);
+  reply(calls('narrative')[1], { result: { ...story, narrativeId: 'n2', analysisId: 'other' } });
+  await settle();
+  expect(root.textContent).toContain('не соответствует выбранному разбору');
+  expect(root.querySelector('.story')).toBeNull();
+  await click('Пересказать заново');
+  const params = { ...key, models, sceneModels, analysisId: 'v1', storyModels };
+  expect(calls('generateNarrative')[0].params).toEqual(params);
+  reply(calls('generateNarrative')[0], { runId: 'a' });
+  await settle();
+  expect(button('Модели').disabled).toBe(true);
+  const run = { type: 'event', runId: 'a', stage: 'narrative' } as const;
+  emit({ ...run, event: 'progress', current: 2, total: 3 });
+  await settle();
+  expect(root.textContent).toContain('Создание пересказа · 2 из 3');
+  await click('Остановить');
+  expect(calls('stop')[0].params).toEqual({ runId: 'a' });
+  emit({ ...run, event: 'stopped' });
+  await settle();
+  await click('Пересказать заново');
+  reply(calls('generateNarrative')[1], { runId: 'b' });
+  emit({ ...run, event: 'narrativeReady', narrativeId: 'late' });
+  emit({ ...run, runId: 'b', event: 'narrativeReady', narrativeId: 'new' });
+  await settle();
+  expect(calls('narrative')).toHaveLength(3);
+  expect(calls('narrative')[2].params).toEqual(params);
+  reply(calls('narrative')[2], { result: { ...story, narrativeId: 'new',
+    links: [{ fromScene: 1, toScene: 2, text: 'После встречи друзья разошлись.' }] } });
+  await settle();
+  expect(root.textContent).toContain('После встречи друзья разошлись.');
+  expect(root.querySelector('.story ol')?.textContent).toContain('Вход');
+  expect(root.querySelector('.story p:last-child')?.textContent).toContain('Они встретились.');
+  await click('Сцена 2');
+  expect(document.activeElement?.id).toBe('scene-2');
+});
+
+// @verifies REQ-LLM-003
+it('показывает время выбранной хронологии и сбрасывает его для старой записи без обращения к серверу', async () => {
+  const { root, calls, click, reply, settle } = await setup([plain, { ...source, models }]);
+  const sources = root.querySelectorAll<HTMLButtonElement>('.sources button');
+  reply(calls('scenes')[0], { analysis: null });
+  await settle();
+  expect(root.textContent).toContain('Хронология: 13.5 с');
+  await click(sources[0]);
+  expect(root.textContent).not.toContain('Хронология: 13.5 с');
+  reply(calls('scenes')[1], { analysis: null });
+  await settle();
+  expect(root.textContent).toContain('Время неизвестно');
+  await click(sources[1]);
+  reply(calls('scenes')[2], { analysis: null });
+  await settle();
+  expect(root.textContent).toContain('Хронология: 13.5 с');
+  expect(root.textContent).not.toContain('Время неизвестно');
+  expect(calls('localModels')).toHaveLength(0);
+  expect(calls('probeModel')).toHaveLength(0);
+});
+
+// @verifies REQ-LLM-003
+// @verifies REQ-PLT-002
+it.each([
+  ['scenes', 'io'], ['scenes', 'version'], ['narrative', 'io'], ['narrative', 'version'],
+] as const)('после публикации %s сразу снимает старый результат даже при сбое чтения (%s)', async (stage, failure) => {
+  const { root, calls, click, reply, settle, emit, button } = await setup([comparison]);
+  await click(root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты разбора"] button')[1]);
+  reply(calls('scenes')[1], { analysis });
+  await settle();
+  reply(calls('narrative')[0], { result: story });
+  await settle();
+  const scenes = stage === 'scenes';
+  const start = async (runId: string) => {
+    await click(scenes ? 'Разобрать заново' : 'Пересказать заново');
+    if (!scenes) reply(calls('generateNarrative').at(-1)!, { runId });
+    await settle();
+  };
+  await start('r1');
+  emit({ type: 'event', stage, runId: 'r1', event: 'stopped' });
+  await settle();
+  expect(root.textContent).toContain('Они встретились.');
+  await start('r2');
+  emit({ type: 'event', stage, runId: 'r2', event: 'failed', error: { code: 'failed', stage, message: 'Сбой' } });
+  await settle();
+  expect(root.textContent).toContain('Они встретились.');
+  await start('r3');
+  if (scenes) emit({ type: 'event', stage, runId: 'r3', event: 'scenesReady', analysisId: 'new' });
+  else emit({ type: 'event', stage, runId: 'r3', event: 'narrativeReady', narrativeId: 'new' });
+  await settle();
+  expect(root.querySelector('.story')).toBeNull();
+  expect(!!root.querySelector('.card')).toBe(!scenes);
+  expect(root.textContent).not.toContain('1.2 с · Линий: 1');
+  expect(button('Обновить список').disabled).toBe(true);
+  if (scenes) expect(root.textContent).not.toContain('0.5 с · Блоков: 2');
+  const read = calls(stage).at(-1)!;
+  if (failure === 'version') reply(read, scenes ? { analysis } : { result: story });
+  else {
+    emit({ type: 'response', requestId: read.requestId,
+      error: { code: 'io', stage, message: 'Ошибка чтения' } });
+  }
+  await settle();
+  expect(root.querySelector('[role=alert]')?.textContent).toContain('Обновите список');
+  expect(button('Обновить список').disabled).toBe(false);
+  expect(root.querySelector('.story')).toBeNull();
+  expect(!!root.querySelector('.card')).toBe(!scenes);
+  if (scenes) expect(button('Разобрать на сцены')).toBeUndefined();
+  if (failure === 'io') expect(root.textContent).toContain('Ошибка чтения');
+});
 
 // @verifies REQ-UI-002
 // @verifies REQ-SCN-001

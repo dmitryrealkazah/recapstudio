@@ -1,4 +1,5 @@
 import { Component, inject, signal } from '@angular/core';
+import { LocalServer } from './local-server';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { BRIDGE, ModelEntry, Operations, Problem, RunEvent, SpeechModelEntry } from '../../bridge';
 
@@ -58,6 +59,7 @@ const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 
 @Component({
   selector: 'app-models',
+  imports: [LocalServer],
   templateUrl: './models.html',
   styleUrl: './models.css',
 })

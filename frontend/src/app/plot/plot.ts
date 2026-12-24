@@ -1,7 +1,15 @@
 import { Component, computed, Directive, HostListener, inject, input, model, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, Problem, RunEvent, Scene, SceneAnalysis, SceneSource, Transcript } from '../../bridge';
+import { BRIDGE, Dialogue, Narrative, Problem, RunEvent, Scene, SceneAnalysis, SceneModels, SceneSource,
+  SceneVariant, StoryModels, StoryVariant, Transcript } from '../../bridge';
+import { Profiles, profile, same } from '../models/profiles';
 import { timecode } from '../generation/dialogue';
+
+// После публикации ID уже известен, но метрики появятся только после чтения.
+type StoryCard = StoryVariant | Pick<StoryVariant, 'storyModels' | 'narrativeId'>;
+type AnalysisCard = (Omit<SceneVariant, 'narratives'> | Pick<SceneVariant, 'sceneModels' | 'analysisId'>) &
+  { narratives: StoryCard[] };
+type SourceCard = Omit<SceneSource, 'variants'> & { variants?: AnalysisCard[] };
 
 // @requirement REQ-SCN-003
 function evidence(dialogue: Dialogue, transcript: Transcript) {
@@ -36,13 +44,32 @@ export class Plot {
   readonly choice = model('');
   readonly saved = output();
   readonly recognition = output();
-  readonly sources = signal<SceneSource[]>([]);
+  readonly sources = signal<SourceCard[]>([]);
   readonly selected = computed(() => this.sources().find(s => s.dialogueId === this.choice()));
+  // @requirement REQ-LLM-003
+  readonly profiles = inject(Profiles);
+  readonly configuredScenes = this.profiles.pick('blocks', 'scenes');
+  readonly configuredStory = this.profiles.pick('threads', 'plan', 'recap');
+  readonly sceneModels = signal<SceneModels>(this.configuredScenes);
+  readonly storyModels = signal<StoryModels>(this.configuredStory);
+  readonly variants = computed(() => this.selected()?.variants ?? []);
+  readonly variant = computed(() => this.variants().find(v => same(v.sceneModels, this.sceneModels())));
+  readonly narratives = computed(() => this.variant()?.narratives ?? []);
+  readonly storyVariant = computed(() => this.narratives().find(v => same(v.storyModels, this.storyModels())));
+  readonly hasConfiguredScenes = computed(() => this.variants().some(v => same(v.sceneModels, this.configuredScenes)));
+  readonly hasConfiguredStory = computed(() => this.narratives().some(v => same(v.storyModels, this.configuredStory)));
+  readonly story = signal<Narrative | null>(null);
+  readonly readingStory = signal(false);
+  readonly profile = profile;
+  readonly same = same;
+  private stage: 'scenes' | 'narrative' = 'scenes';
+  private storyRequest = 0;
   readonly modes = {
     characters: 'Диалоги, видеоряд и персонажи', multimodal: 'Диалоги и видеоряд', dialogue: 'Только диалоги',
   };
   readonly importance = { high: 'Высокая', medium: 'Средняя', low: 'Низкая' };
   readonly time = timecode;
+  readonly dialogueElapsed = signal<number | undefined>(undefined);
   readonly events = signal<ReturnType<typeof evidence>>(new Map());
   readonly analysis = signal<SceneAnalysis | null>(null);
   readonly scenes = signal<Scene[]>([]);
@@ -67,7 +94,7 @@ export class Plot {
   ngOnChanges(changes: SimpleChanges) {
     if (changes['revision']) this.refresh();
   }
-  ngOnDestroy() { ++this.request; }
+  ngOnDestroy() { ++this.request; ++this.storyRequest; }
 
   @HostListener('window:beforeunload', ['$event'])
   leaving(event: BeforeUnloadEvent) {
@@ -85,7 +112,7 @@ export class Plot {
       if (request !== this.request) return;
       this.sources.set(sources);
       const source = this.selected() ?? sources.find(s => s.mode === 'characters') ?? sources[0];
-      if (source) this.select(source);
+      if (source) this.select(source, source === this.selected() ? this.sceneModels() : this.configuredScenes);
       else this.loading.set(false);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
@@ -93,30 +120,46 @@ export class Plot {
   }
 
   private reset() {
+    this.clearStory();
     this.loading.set(true);
     this.status.set('');
     this.error.set('');
     this.events.set(new Map());
+    this.dialogueElapsed.set(undefined);
     this.analysis.set(null);
     this.scenes.set([]);
   }
 
-  private key() {
-    const { transcriptId, dialogueId, mode } = this.selected()!;
-    return { inputRevision: this.revision(), transcriptId, dialogueId, mode };
+  private sourceKey() {
+    const { transcriptId, dialogueId, mode, models } = this.selected()!;
+    return { inputRevision: this.revision(), transcriptId, dialogueId, mode,
+      ...(models && Object.keys(models).length ? { models } : {}) };
   }
 
-  async select(source: SceneSource) {
+  private key() {
+    const sceneModels = this.sceneModels();
+    return { ...this.sourceKey(), ...(Object.keys(sceneModels).length ? { sceneModels } : {}) };
+  }
+
+  private storyKey() {
+    const storyModels = this.storyModels();
+    return { ...this.key(), analysisId: this.analysis()!.analysisId,
+      ...(Object.keys(storyModels).length ? { storyModels } : {}) };
+  }
+
+  async select(source: SourceCard, models: SceneModels = this.configuredScenes) {
     if (this.active() || this.dirty()) return;
     const request = ++this.request;
     this.choice.set(source.dialogueId);
+    this.sceneModels.set(models);
+    this.storyModels.set(this.configuredStory);
     this.reset();
     const { streamIndex, bundleId, revision, transcriptId, dialogueId, mode } = source;
     const key = this.key();
     try {
       const [{ transcript }, { dialogue }, { analysis }] = await Promise.all([
         this.bridge.call('transcript', { inputRevision: this.revision(), streamIndex, bundleId, revision, transcriptId }),
-        this.bridge.call('dialogue', key),
+        this.bridge.call('dialogue', this.sourceKey()),
         this.bridge.call('scenes', key),
       ]);
       if (request !== this.request) return;
@@ -127,9 +170,14 @@ export class Plot {
         throw new Error('Хронология изменилась. Обновите список.');
       }
       const events = evidence(dialogue, transcript);
+      if (this.variant() && analysis?.analysisId !== this.variant()?.analysisId) {
+        throw new Error('Версия разбора изменилась. Обновите список.');
+      }
       if (analysis) this.accept(analysis, events);
       this.events.set(events);
+      this.dialogueElapsed.set(dialogue.elapsedMs);
       this.loading.set(false);
+      if (this.storyVariant()) this.selectStory(this.storyModels());
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
     }
@@ -145,6 +193,75 @@ export class Plot {
     }
     this.analysis.set(analysis);
     this.scenes.set(analysis.scenes);
+    this.clearStory();
+    const current = this.variant();
+    if (current?.analysisId !== analysis.analysisId || !('elapsedMs' in current)) {
+      this.updateVariant({
+        sceneModels: this.sceneModels(), analysisId: analysis.analysisId, edited: analysis.edited,
+        elapsedMs: analysis.elapsedMs, sceneCount: analysis.scenes.length, narratives: [],
+        blockCount: analysis.scenes.reduce((n, s) => n + s.blocks.length, 0),
+      });
+      this.storyModels.set(this.configuredStory);
+    }
+  }
+
+  private updateVariant(next: AnalysisCard) {
+    const current = this.variant();
+    const variants = current ? this.variants().map(v => v === current ? next : v) : [...this.variants(), next];
+    const source = this.selected();
+    this.sources.update(list => list.map(s => s === source ? { ...s, variants } : s));
+  }
+
+  private clearStory() {
+    ++this.storyRequest;
+    this.story.set(null);
+    this.readingStory.set(false);
+  }
+
+  // @requirement REQ-PLT-001
+  // @requirement REQ-PLT-002
+  async selectStory(models: StoryModels) {
+    if (!this.analysis() || this.active() || this.dirty()) return;
+    this.clearStory();
+    this.storyModels.set(models);
+    this.finish('');
+    const variant = this.storyVariant();
+    if (!variant) return;
+    const request = this.storyRequest;
+    this.readingStory.set(true);
+    try {
+      const { result } = await this.bridge.call('narrative', this.storyKey());
+      if (request === this.storyRequest) this.acceptStory(result, variant.narrativeId);
+    } catch (problem) {
+      if (request === this.storyRequest) this.error.set((problem as Problem).message);
+    } finally {
+      if (request === this.storyRequest) this.readingStory.set(false);
+    }
+  }
+
+  private acceptStory(result: Narrative | null, expected: string) {
+    const invalid = (id: number) => !Number.isInteger(id) || id < 1 || id > this.scenes().length;
+    if (!result || !expected || result.analysisId !== this.analysis()?.analysisId ||
+      result.narrativeId !== expected || !result.threads.length || !result.plan.length || !result.recap.length ||
+      [...result.threads, ...result.plan, ...result.recap].some(p => !p.sceneIds.length || p.sceneIds.some(invalid)) ||
+      result.links.some(link => invalid(link.fromScene) || invalid(link.toScene))) {
+      throw new Error('Пересказ не соответствует выбранному разбору. Обновите список.');
+    }
+    this.story.set(result);
+    this.updateStory({
+      narrativeId: expected, storyModels: this.storyModels(), elapsedMs: result.elapsedMs,
+      threadCount: result.threads.length, recapCount: result.recap.length,
+    });
+  }
+
+  private updateStory(next: StoryCard) {
+    const previous = this.storyVariant();
+    const narratives = previous ? this.narratives().map(n => n === previous ? next : n) : [...this.narratives(), next];
+    this.updateVariant({ ...this.variant()!, narratives });
+  }
+
+  focusScene(id: number) {
+    document.getElementById(`scene-${id}`)?.focus();
   }
 
   readonly cards = computed(() => this.scenes().map(scene => {
@@ -217,6 +334,8 @@ export class Plot {
   async save() {
     if (!this.dirty() || this.active() || this.invalid()) return;
     const request = ++this.request;
+    ++this.storyRequest;
+    this.readingStory.set(false);
     this.active.set(true);
     this.error.set('');
     this.status.set('Сохранение…');
@@ -234,17 +353,22 @@ export class Plot {
   }
 
   // @requirement REQ-SCN-001
-  async generate() {
-    if (this.active() || this.dirty() || !this.events().size) return;
-    if (this.analysis() && !window.confirm('Заменить разбор сцен? При успешной замене ваши правки будут потеряны.')) return;
+  async generate(stage: 'scenes' | 'narrative' = 'scenes') {
+    if (this.active() || this.dirty() || this.readingStory() || !this.events().size) return;
+    if (stage === 'narrative') {
+      if (!this.analysis() || (this.storyVariant() && !window.confirm('Заменить пересказ с этими настройками?'))) return;
+    } else if (this.analysis() && !window.confirm('Заменить разбор сцен? Будут потеряны правки и пересказы этого варианта.')) return;
+    this.stage = stage;
     const request = ++this.request;
     this.active.set(true);
-    this.status.set('Разбор сцен…');
+    this.status.set(stage === 'scenes' ? 'Разбор сцен…' : 'Создание пересказа…');
     this.error.set('');
     try {
-      const { runId } = await this.bridge.call('generateScenes', {
-        ...this.key(), analysisId: this.analysis()?.analysisId ?? null,
-      });
+      const { runId } = stage === 'narrative'
+        ? await this.bridge.call('generateNarrative', this.storyKey())
+        : await this.bridge.call('generateScenes', {
+          ...this.key(), analysisId: this.analysis()?.analysisId ?? null,
+        });
       if (request === this.request) this.runId.set(runId);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
@@ -257,7 +381,7 @@ export class Plot {
     this.stopping.set(true);
     try {
       const { accepted } = await this.bridge.call('stop', { runId });
-      if (!accepted) throw new Error('Остановка отклонена. Ожидается результат разбора.');
+      if (!accepted) throw new Error('Остановка отклонена. Ожидается результат.');
     } catch (problem) {
       if (runId !== this.runId()) return;
       this.error.set((problem as Problem).message);
@@ -275,27 +399,44 @@ export class Plot {
   }
 
   private async receive(event: RunEvent) {
-    if (!this.runId() || event.runId !== this.runId() || event.stage !== 'scenes') return;
+    if (!this.runId() || event.runId !== this.runId() || event.stage !== this.stage) return;
+    const label = this.stage === 'scenes' ? 'Разбор сцен' : 'Создание пересказа';
     switch (event.event) {
       case 'progress':
         this.status.set(event.current != null && event.total != null
-          ? `Разбор сцен · ${event.current} из ${event.total}` : 'Разбор сцен…');
+          ? `${label} · ${event.current} из ${event.total}` : `${label}…`);
         break;
-      case 'stopped': return this.finish('Разбор остановлен');
+      case 'stopped': return this.finish(this.stage === 'scenes' ? 'Разбор остановлен' : 'Создание пересказа остановлено');
       case 'failed': return this.finish('', event.error.message);
+      case 'narrativeReady':
       case 'scenesReady': {
         this.runId.set('');
-        this.status.set('Чтение разбора…');
+        this.status.set('Чтение результата…');
+        this.clearStory();
         const request = this.request;
         try {
-          const { analysis } = await this.bridge.call('scenes', this.key());
-          if (request !== this.request) return;
-          if (!analysis || analysis.analysisId !== event.analysisId) throw new Error('Версия разбора изменилась. Обновите список.');
-          this.accept(analysis);
-          this.finish('Разбор готов');
+          if (event.event === 'narrativeReady') {
+            this.updateStory({ narrativeId: event.narrativeId, storyModels: this.storyModels() });
+            const { result } = await this.bridge.call('narrative', this.storyKey());
+            if (request !== this.request) return;
+            this.acceptStory(result, event.narrativeId);
+            this.finish('Пересказ готов');
+          } else {
+            this.analysis.set(null);
+            this.scenes.set([]);
+            this.updateVariant({ analysisId: event.analysisId, sceneModels: this.sceneModels(), narratives: [] });
+            const { analysis } = await this.bridge.call('scenes', this.key());
+            if (request !== this.request) return;
+            if (!analysis || analysis.analysisId !== event.analysisId) throw new Error('Версия разбора изменилась. Обновите список.');
+            this.accept(analysis);
+            this.finish('Разбор готов');
+          }
           this.saved.emit();
         } catch (problem) {
-          if (request === this.request) this.finish('', (problem as Problem).message);
+          if (request !== this.request) return;
+          if (event.event === 'scenesReady') this.events.set(new Map());
+          const message = (problem as Problem).message;
+          this.finish('', message.includes('Обновите список') ? message : `${message} Обновите список.`);
         }
       }
     }

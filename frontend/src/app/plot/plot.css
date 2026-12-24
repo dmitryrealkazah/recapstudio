@@ -6,7 +6,13 @@ button { max-width: 100%; }
 .sources button {
   display: grid; grid-template-columns: 2fr 3fr auto; gap: .6rem; align-items: center; text-align: left;
 }
-.sources [aria-pressed=true] { border-color: #65e5c4; background: #203632; color: #74ebce; }
+.wide { grid-column: 1 / -1; }
+.variants { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .6rem; margin-top: .8rem; }
+.variants button { text-align: left; line-height: 1.45; }
+.variants small { display: block; margin-top: .4rem; }
+[aria-pressed=true] { border-color: #65e5c4; background: #203632; color: #74ebce; }
+.story button { margin: .15rem; padding: .2rem .4rem; font-size: .85rem; color: #8ce2d1; }
+.card { scroll-margin-top: 6rem; }
 .notice { position: sticky; top: .4rem; z-index: 1; background: #203039; border-color: #47656c; }
 .notice span { color: #f8d59b; }
 progress { accent-color: #65e5c4; }

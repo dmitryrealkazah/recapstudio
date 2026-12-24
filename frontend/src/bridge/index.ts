@@ -63,11 +63,35 @@ export type CastEdit =
   | { action: 'move'; faceIds: string[]; targetId: string }
   | { action: 'split'; faceIds: string[] };
 export type DialogueMode = 'dialogue' | 'multimodal' | 'characters';
+export type Target = {
+  baseUrl: string; model: string; context: 12288 | 32768 | 65536;
+  reasoning: 'default' | 'off' | 'low' | 'high';
+};
+export type DialogueModels = Partial<Record<'events' | 'draft', Target>>;
+export type SceneModels = Partial<Record<'blocks' | 'scenes', Target>>;
+export type StoryModels = Partial<Record<'threads' | 'plan' | 'recap', Target>>;
+export type StoryVariant = {
+  storyModels: StoryModels; narrativeId: string; elapsedMs: number; threadCount: number; recapCount: number;
+};
+export type SceneVariant = {
+  sceneModels: SceneModels; analysisId: string; edited: boolean; elapsedMs: number;
+  sceneCount: number; blockCount: number; narratives: StoryVariant[];
+};
+type Fragment = { text: string; sceneIds: number[] };
+export type Narrative = {
+  analysisId: string; narrativeId: string; elapsedMs: number;
+  threads: (Fragment & { title: string })[];
+  links: { fromScene: number; toScene: number; text: string }[];
+  plan: Fragment[]; recap: Fragment[];
+};
 export type SceneSource = Model & {
+  models?: DialogueModels; variants?: SceneVariant[];
   transcriptId: string; dialogueId: string; mode: DialogueMode;
   streamIndex: number; title: string; eventCount: number;
 };
-type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mode'>;
+type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mode' | 'models'> &
+  { sceneModels?: SceneModels };
+type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
 export type Scene = {
   title: string; summary: string; importance: 'high' | 'medium' | 'low';
   blocks: { text: string; eventIds: string[] }[];
@@ -75,7 +99,7 @@ export type Scene = {
 export type SceneAnalysis = {
   analysisId: string; dialogueId: string; scenes: Scene[]; elapsedMs: number; edited: boolean;
 };
-type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode };
+type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode; models?: DialogueModels };
 export type Dialogue = {
   dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number; castId?: string;
   events: {
@@ -126,6 +150,10 @@ export type Operations = {
   generateDialogue: [DialogueSource, Attempt];
   dialogue: [DialogueSource & { dialogueId?: string }, { dialogue: Dialogue | null }];
   sceneSources: [Revision, { sources: SceneSource[] }];
+  localModels: [{ baseUrl: string }, { models: string[] }];
+  probeModel: [{ target: Target; vision: boolean }, { ok: true }];
+  narrative: [StoryKey, { result: Narrative | null }];
+  generateNarrative: [StoryKey, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
@@ -159,6 +187,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'transcribed'; stage: 'transcribe'; transcriptId: string }
   | { event: 'dialogueGenerated'; stage: 'dialogue'; dialogueId: string }
   | { event: 'scenesReady'; stage: 'scenes'; analysisId: string }
+  | { event: 'narrativeReady'; stage: 'narrative'; narrativeId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

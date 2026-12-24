@@ -51,6 +51,7 @@
   <section>
     @if (transcript.segments.length) {
       <h2>Способ восстановления сюжета</h2>
+      @if (profiles.warning()) { <p role="alert">{{ profiles.warning() }}</p> }
       <div class="modes" role="group" aria-label="Способ восстановления сюжета">
         @for (option of modes; track option.id) {
           <div>
@@ -80,7 +81,7 @@
       <div class="row actions">
         <button [disabled]="active() || exporting()" (click)="exportCsv()">Выгрузить CSV</button>
         <button class="primary" [disabled]="readingStory() || active() || exporting()" (click)="generate()">Восстановить сюжет</button>
-        <small>Локальная Qwen3-VL-8B-Instruct · Q4_K_M</small>
+        <small>{{ modelLabel }}</small>
       </div>
       @if (readingStory()) {
         @if (!active()) { <p role="status">Чтение сюжета…</p> }

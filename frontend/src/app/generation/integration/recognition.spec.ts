@@ -96,6 +96,34 @@ const visual = {
 };
 const visualParams = { inputRevision: 'input', transcriptId: 'result', mode: 'multimodal' };
 
+// @verifies REQ-LLM-002
+it('передаёт только события и черновик при чтении и новом анализе кадров на той же расшифровке', async () => {
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+  const { root, choose, click, calls, reply } = await setup([second]);
+  const target = { baseUrl: 'http://127.0.0.1:8080/v1', model: 'vision', context: 12288, reasoning: 'default' };
+  click('Модели');
+  root.querySelector<HTMLElement>('app-local-server summary')!.click();
+  const id = root.querySelectorAll('app-local-server input')[1] as HTMLInputElement;
+  id.value = target.model;
+  id.dispatchEvent(new Event('input'));
+  await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>('app-local-server .primary')?.disabled).toBe(false));
+  click('Применить ко всем');
+  click('Проект');
+  await vi.waitFor(() => expect(root.querySelector('app-recognition select option[value="7"]')).not.toBeNull());
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(params));
+  reply(calls('transcript').at(-1)!, { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  expect(root.querySelector('app-recognition')?.textContent).toContain('События: vision');
+  expect(root.querySelector('app-recognition')?.textContent).not.toContain('Локальная Qwen');
+  click('Диалоги, видеоряд и персонажи');
+  const expected = { ...visualParams, mode: 'characters', models: { events: target, draft: target } };
+  await vi.waitFor(() => expect(calls('dialogue')[1]?.params).toEqual(expected));
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(calls('generateDialogue')[0]?.params).toEqual(expected));
+  expect(calls('transcribe')).toHaveLength(0);
+});
+
 // @verifies REQ-CAST-006
 // @verifies REQ-GEN-016
 it('читает третий сюжет отдельно, показывает персонажей рядом с кадрами и запускает тот же способ', async () => {

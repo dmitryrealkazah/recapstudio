@@ -1,0 +1,59 @@
+<details class="panel">
+  <summary>Локальный сервер и модели этапов</summary>
+  <p>Запустите сервер самостоятельно. Для встроенной модели подключение не нужно.</p>
+  <div class="row">
+    <label>Адрес API
+      <input #url [value]="editor().baseUrl" [attr.aria-invalid]="!validUrl()" (input)="edit({ baseUrl: url.value })">
+    </label>
+    <button [disabled]="pending() || !validUrl()" (click)="check()">Получить список моделей</button>
+  </div>
+  @if (!validUrl()) {
+    <small role="alert">Только http://127.0.0.1:порт/v1 или http://localhost:порт/v1, порт от 1 до 65535.</small>
+  }
+  @if (models().length) {
+    <label>Модели сервера
+      <select #list (change)="edit({ model: list.value })">
+        <option value="" disabled [selected]="!models().includes(editor().model)">Выберите модель</option>
+        @for (name of models(); track name) {
+          <option [value]="name" [selected]="editor().model === name">{{ name }}</option>
+        }
+      </select>
+    </label>
+  }
+  <div class="row">
+    <label>ID модели<input #id [value]="editor().model" (input)="edit({ model: id.value })"></label>
+    <label>Контекст
+      <select #context [value]="editor().context" (change)="edit({ context: $any(+context.value) })">
+        <option>12288</option><option>32768</option><option>65536</option>
+      </select>
+    </label>
+    <label>Рассуждение
+      <select #reason [value]="editor().reasoning" (change)="edit({ reasoning: $any(reason.value) })">
+        <option value="default">По умолчанию</option><option value="off">Выключено</option>
+        <option value="low">Низкое</option><option value="high">Высокое</option>
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    <button [disabled]="pending() || !ready()" (click)="check(false)">Проверить текст</button>
+    <button [disabled]="pending() || !ready()" (click)="check(true)">Проверить изображение</button>
+    <span role="status">{{ status() }}</span>
+  </div>
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  <h3>Модели этапов</h3>
+  <p>Поля выше меняют только настройки для назначения. Примените их к нужным этапам. Назначения сохраняются на этом компьютере.</p>
+  @if (profiles.warning()) { <p role="alert">{{ profiles.warning() }}</p> }
+  <div class="row">
+    <button class="primary" [disabled]="!ready()" (click)="profiles.update(editor(), stages)">Применить ко всем</button>
+    <button (click)="profiles.update(editor(), stages, true)">Встроенная для всех</button>
+  </div>
+  @for (stage of stages; track stage) {
+    @let target = profiles.assignments()[stage];
+    <div class="stage row" role="group" [attr.aria-label]="labels[stage]">
+      <div>{{ labels[stage] }}<small>{{ describe(target) }}</small></div>
+      @if (target) { <button (click)="edit(target)">Взять настройки</button> }
+      <button [disabled]="!ready()" (click)="profiles.update(editor(), [stage])">Назначить</button>
+      <button [disabled]="!target" (click)="profiles.update(editor(), [stage], true)">Встроенная</button>
+    </div>
+  }
+</details>
