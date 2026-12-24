@@ -5,6 +5,30 @@ import { BRIDGE, Dialogue, RunEvent } from '../../bridge';
 import { Draft } from '../materials/draft';
 import { Recognition } from './recognition';
 
+// @verifies REQ-CAST-006
+it('не выводит персонажей без версии каталога или без подтверждающего кадра', async () => {
+  const call = vi.fn();
+  const events$ = new Subject<RunEvent>();
+  TestBed.configureTestingModule({ providers: [Draft, { provide: BRIDGE, useValue: { events$, call } }] });
+  const fixture = TestBed.createComponent(Recognition);
+  fixture.componentRef.setInput('project', { inputRevision: 'input' });
+  const view = fixture.componentInstance;
+  view.result.set({
+    transcriptId: 't', title: 'Речь', streamIndex: 1, bundleId: 'asr', revision: 'r',
+    segments: [{ segmentId: 's', startMs: 100, endMs: 500, text: 'Привет!' }],
+  });
+  for (const [castId, frames] of [['', [{ frameId: 'f', timeMs: 10 }]], ['v1', []]]) {
+    call.mockResolvedValueOnce({ dialogue: {
+      transcriptId: 't', dialogueId: 'd', mode: 'characters', castId, lines: [],
+      events: [{ eventId: 'e', segmentIds: ['s'], frames, characters: [{ id: 'p1', name: '' }] }],
+    } });
+    view.selectMode('characters');
+    await Promise.resolve();
+    expect(view.error()).toContain('Некорректные ссылки');
+    expect(view.stories().characters).toBeUndefined();
+  }
+});
+
 // @verifies REQ-GEN-016
 it('дожидается кэша и не заменяет готовый видеоряд ответом с чужими ID или повреждёнными кадрами', async () => {
   const events$ = new Subject<RunEvent>();

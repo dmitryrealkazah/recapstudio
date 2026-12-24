@@ -34,12 +34,18 @@ function describe(entry: ModelEntry | SpeechModelEntry) {
   };
 }
 
-function groups(models: ModelEntry[], speech: SpeechModelEntry[]) {
+// @requirement REQ-CAST-001
+function groups(models: ModelEntry[], speech: SpeechModelEntry[], faces: SpeechModelEntry[] = []) {
   const result = [{
     title: 'Комплекты GGUF',
     hint: 'Оба комплекта проверены с llama.cpp b13604. Выберите модель в параметрах проекта.',
     cards: models.map(describe),
   }];
+  if (faces.length) result.unshift({
+    title: 'Персонажи',
+    hint: 'YuNet находит лица в кадре, SFace сравнивает их. Распознавание работает локально на процессоре.',
+    cards: faces.map(describe),
+  });
   if (speech.length) result.unshift({
     title: 'Распознавание речи',
     hint: 'Каждый комплект можно скачать отдельно. Скачивание не запускает распознавание.',
@@ -99,15 +105,15 @@ export class Models {
     const request = ++this.request;
     this.loading.set(true);
     try {
-      const { models, speechModels = [], activeDownload } = await this.bridge.call('models', {});
+      const { models, speechModels = [], faceModels = [], activeDownload } = await this.bridge.call('models', {});
       if (request !== this.request || this.disconnected()) return;
       const outcomes = { ...this.outcomes() };
-      for (const model of [...models, ...speechModels]) {
+      for (const model of [...models, ...speechModels, ...faceModels]) {
         if (model.state === 'downloaded') delete outcomes[key(model)];
       }
       if (activeDownload) delete outcomes[key(activeDownload)];
       this.outcomes.set(outcomes);
-      this.catalog.set(groups(models, speechModels));
+      this.catalog.set(groups(models, speechModels, faceModels));
       this.catalogError.set('');
       if (activeDownload?.runId !== this.attempt()?.runId) {
         this.attempt.set(activeDownload);
@@ -161,7 +167,8 @@ export class Models {
   private receive(event: RunEvent) {
     const active = this.attempt();
     if (!active || active.runId !== event.runId ||
-      event.event === 'completed' || event.event === 'transcribed' || event.event === 'dialogueGenerated') return;
+      event.event === 'completed' || event.event === 'transcribed' || event.event === 'dialogueGenerated' ||
+      event.event === 'castReady') return;
     if (event.event === 'progress') {
       this.attempt.set({ ...active, progress: event });
       return;

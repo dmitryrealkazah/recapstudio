@@ -51,13 +51,25 @@ type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
 type Recognition = Model & Revision & { streamIndex: number };
-export type DialogueMode = 'dialogue' | 'multimodal';
+export type Face = { faceId: string; timeMs: number; jpeg: string };
+type Character = { id: string; name: string };
+export type CastGroup = Character & { excluded: boolean; firstMs: number; count: number; samples: Face[] };
+export type Cast = { castId: string; groups: CastGroup[] };
+type GroupSource = Revision & { castId: string; id: string };
+export type CastEdit =
+  | { action: 'rename'; name: string }
+  | { action: 'exclude'; excluded: boolean }
+  | { action: 'merge'; targetId: string }
+  | { action: 'move'; faceIds: string[]; targetId: string }
+  | { action: 'split'; faceIds: string[] };
+export type DialogueMode = 'dialogue' | 'multimodal' | 'characters';
 type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode };
 export type Dialogue = {
-  dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number;
+  dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number; castId?: string;
   events: {
     eventId: string; segmentIds: string[]; text: string;
     frames?: { frameId: string; timeMs: number }[];
+    characters?: Character[];
   }[];
   lines: { eventIds: string[]; text: string }[];
 };
@@ -92,6 +104,10 @@ export type Operations = {
   validate: [Revision, Revision & { phraseIds: string[] }];
   preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];
   build: [Revision, Attempt];
+  recognizeCast: [Revision, Attempt];
+  cast: [Revision, { cast: Cast | null }];
+  castFaces: [GroupSource & { offset: number }, { faces: Face[]; total: number }];
+  editCast: [GroupSource & CastEdit, { cast: Cast | null }];
   transcribe: [Recognition, Attempt];
   transcript: [Recognition & { transcriptId?: string }, { transcript: Transcript | null }];
   exportTranscript: [Revision & { transcriptId: string }, { path: string; count: number }];
@@ -106,6 +122,7 @@ export type Operations = {
   models: [Empty, {
     models: ModelEntry[];
     speechModels?: SpeechModelEntry[];
+    faceModels?: SpeechModelEntry[];
     activeDownload?: Attempt & Model;
   }];
   download: [Model, Attempt];
@@ -122,6 +139,7 @@ export type Command = {
 export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'progress'; current?: number; total?: number; phraseId?: string; filename?: string }
   | { event: 'downloaded' }
+  | { event: 'castReady'; stage: 'cast' }
   | { event: 'transcribed'; stage: 'transcribe'; transcriptId: string }
   | { event: 'dialogueGenerated'; stage: 'dialogue'; dialogueId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }

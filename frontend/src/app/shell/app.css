@@ -46,6 +46,9 @@ input[type=checkbox] { width: auto; accent-color: #65e5c4; }
 .tabs { flex-wrap: wrap; border-bottom: 1px solid #333c49; margin: 1rem 0 1.2rem; }
 .tabs button { border-radius: 0; border-bottom: 2px solid transparent; }
 .tabs button[aria-pressed=true] { border-color: currentColor; background: none; }
+@media (max-width: 930px) {
+  .tabs button { padding-inline: .5rem; }
+}
 .edits { justify-content: flex-end; margin-bottom: 1rem; flex-wrap: wrap; color: #f8d59b; }
 /* @requirement REQ-UI-003 */
 .workspace { display: grid; grid-template-columns: 3fr 2fr; gap: 1.2rem; }

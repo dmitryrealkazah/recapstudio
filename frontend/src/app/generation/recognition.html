@@ -70,6 +70,13 @@
           </div>
         }
       </div>
+      @if (mode() === 'characters') {
+        <div class="row hint">
+          <span>Сначала распознайте лица на вкладке «Персонажи». Имена можно задать вручную или оставить ID.
+            После правок восстановите сюжет заново.</span>
+          <button [disabled]="active() || exporting()" (click)="characters.emit()">Открыть персонажей</button>
+        </div>
+      }
       <div class="row actions">
         <button [disabled]="active() || exporting()" (click)="exportCsv()">Выгрузить CSV</button>
         <button class="primary" [disabled]="readingStory() || active() || exporting()" (click)="generate()">Восстановить сюжет</button>

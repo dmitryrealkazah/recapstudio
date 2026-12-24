@@ -4,6 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Tag } from 'primeng/tag';
 import { BRIDGE, connectNative, Problem, Project, Recent, Sources } from '../bridge';
 import { Materials } from './materials/materials';
+import { CastView } from './cast/cast';
 import { Recognition, SpeechChoice } from './generation/recognition';
 import { Draft, positive } from './materials/draft';
 import { Phrases } from './phrases/phrases';
@@ -18,7 +19,7 @@ type Picker = keyof Sources | 'directory';
 
 @Component({
   selector: 'app-root',
-  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds, Recognition],
+  imports: [Tag, Materials, Models, Vertical, Phrases, AnalysisSettings, Builds, Recognition, CastView],
   providers: [Draft, AnalysisDraft, BuildRun, Transfer],
   templateUrl: './shell/app.html',
   styleUrls: ['./shell/controls.css', './shell/app.css'],
@@ -37,8 +38,9 @@ export class App {
   readonly build = inject(BuildRun);
   readonly transfer = inject(Transfer);
   private readonly recognition = viewChild(Recognition);
+  private readonly cast = viewChild(CastView);
   readonly choice = signal<SpeechChoice>({});
-  readonly recognizing = computed(() => !!this.recognition()?.active());
+  readonly recognizing = computed(() => !!this.recognition()?.active() || !!this.cast()?.active());
   readonly projectBusy = computed(() => this.pending() || this.build.active() || this.transfer.pending());
   readonly occupied = computed(() => this.projectBusy() || this.recognizing());
   readonly downloading = computed(() => !!this.models()?.attempt());
@@ -89,7 +91,7 @@ export class App {
   }
 
   // @requirement REQ-UI-002
-  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание'] as const;
+  readonly tabs = ['Материалы', 'Реплики', 'Параметры', 'Сборки', 'Распознавание', 'Персонажи'] as const;
   readonly tab = signal<typeof this.tabs[number]>('Материалы');
 
   constructor() {

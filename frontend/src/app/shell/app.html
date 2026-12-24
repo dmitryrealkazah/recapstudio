@@ -88,6 +88,7 @@
         </div>
       }
       @switch (tab()) {
+        @case ('Персонажи')
         @case ('Распознавание') {
           <!-- @requirement REQ-GEN-015 -->
           @if (dirty()) {
@@ -97,8 +98,12 @@
           } @else if (projectBusy() || downloading() || building()) {
             <p>Распознавание доступно после завершения операции.</p>
           } @else if (ready() && !connectionError()) {
-            <app-recognition [project]="p" [(choice)]="choice" (models)="navigate('models')"
-              (transcribed)="refreshCache()" />
+            @if (tab() === 'Персонажи') {
+              <app-cast [project]="p" (models)="navigate('models')" (recognized)="refreshCache()" />
+            } @else {
+              <app-recognition [project]="p" [(choice)]="choice" (models)="navigate('models')"
+                (transcribed)="refreshCache()" (characters)="tab.set('Персонажи')" />
+            }
           }
         }
         @case ('Материалы') {

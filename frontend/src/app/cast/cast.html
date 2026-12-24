@@ -1,0 +1,140 @@
+@let busy = active() || loading();
+@let count = selected().size;
+@let source = group();
+@let destination = target();
+<section>
+  <div class="row">
+    <h2>Персонажи серии</h2>
+    @if (active()) {
+      <progress aria-label="Обработка каталога"></progress>
+      @if (runId()) {
+        <button [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+      }
+    } @else {
+      <button class="primary" [disabled]="loading() || reading() || !installed()" (click)="start()">Распознать персонажей</button>
+      <button (click)="models.emit()">Перейти к моделям</button>
+      <button [disabled]="loading() || reading()" (click)="refresh()">Обновить список</button>
+    }
+  </div>
+  @if (!loading() && !installed()) {
+    <p>Для поиска лиц скачайте исправный комплект «Персонажи» в разделе «Модели».</p>
+  }
+  @if (status()) { <p class="accent" role="status">{{ status() }}</p> }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  @if (!busy && !catalog() && !error()) {
+    <p>Каталога пока нет. Распознайте лица в сохранённом MKV. Расшифровка речи не нужна.</p>
+  } @else if (catalog()?.groups?.length === 0) {
+    <p>Лица не обнаружены.</p>
+  }
+</section>
+@if (catalog()?.groups?.length) {
+  <div class="workspace" [class.expanded]="source">
+    <section>
+      <div class="row">
+        <input type="search" #search placeholder="Имя или ID" aria-label="Фильтр персонажей"
+          [value]="filter()" (input)="filter.set(search.value); first.set(0)" />
+        <small>Групп: {{ filtered().length }}</small>
+      </div>
+      @if (filtered().length > limit) {
+        <div class="row pager">
+          <button [disabled]="!first()" (click)="first.set(first() - limit)">Назад</button>
+          <small>{{ first() / limit + 1 }}</small>
+          <button [disabled]="first() + limit >= filtered().length" (click)="first.set(first() + limit)">Далее</button>
+        </div>
+      }
+      <div class="cards">
+        @for (item of filtered().slice(first(), first() + limit); track item.id) {
+          <article [class.current]="source === item">
+            <button class="group" [disabled]="busy || !!count" [attr.aria-expanded]="source === item"
+              (click)="open(source === item ? null : item)">
+              {{ label(item) }}
+              <span class="samples">
+                @for (face of item.samples; track face.faceId) {
+                  <img [src]="'data:image/jpeg;base64,' + face.jpeg" alt="" [title]="time(face.timeMs)" />
+                }
+              </span>
+              <small>Лиц: {{ item.count }} · с {{ time(item.firstMs) }}</small>
+              @if (item.excluded) { <small>Без разметки</small> }
+            </button>
+            @if (source && source !== item) {
+              <button class="target" [disabled]="busy" [attr.aria-pressed]="destination === item"
+                (click)="target.set(destination === item ? null : item); confirming.set(false)">
+                {{ destination === item ? 'Цель выбрана' : 'Выбрать целью' }}
+              </button>
+            }
+          </article>
+        } @empty { <p>Нет совпадений</p> }
+      </div>
+    </section>
+    @if (source) {
+      <section>
+        <div class="row">
+          <h2>{{ label(source) }}</h2>
+          <button [disabled]="busy || !!count" (click)="open(null)">Закрыть</button>
+        </div>
+        <div class="row">
+          <input #title aria-label="Имя персонажа" placeholder="Без имени — только ID"
+            [value]="name()" [disabled]="busy" (input)="name.set(title.value)" />
+          <button [disabled]="busy || reading() || name().trim() === source.name"
+            (click)="edit({ action: 'rename', name: name().trim() })">
+            {{ name().trim() ? 'Сохранить имя' : 'Убрать имя' }}
+          </button>
+          <button [disabled]="busy || reading()" (click)="edit({ action: 'exclude', excluded: !source.excluded })">
+            {{ source.excluded ? 'Вернуть в разметку' : 'Исключить из разметки' }}
+          </button>
+        </div>
+        @if (destination) {
+          <p>Цель: <strong>{{ label(destination) }}</strong></p>
+          @if (confirming()) {
+            <p>Объединить всю группу «{{ label(source) }}» с «{{ label(destination) }}»?
+              Сохранится {{ destination.name ? 'имя «' + destination.name + '»' : 'только ID ' + destination.id }}.
+              Отдельной исходной группы больше не будет.</p>
+            <div class="row">
+              <button [disabled]="busy || reading() || !!count"
+                (click)="edit({ action: 'merge', targetId: destination.id })">Подтвердить объединение</button>
+              <button (click)="confirming.set(false)">Отмена</button>
+            </div>
+          } @else {
+            <div class="row">
+              <button [disabled]="busy || reading() || !!count" (click)="confirming.set(true)">Объединить группы…</button>
+              <button [disabled]="busy || reading() || !count || count === source.count"
+                (click)="edit({ action: 'move', targetId: destination.id, faceIds: faceIds() })">Перенести выбранные</button>
+            </div>
+          }
+        } @else {
+          <p>Для объединения или переноса выберите другую группу целью слева.</p>
+        }
+        <div class="row">
+          <strong>Выбрано: {{ count }}</strong>
+          <button [disabled]="busy || !count" (click)="selected.set(emptySelection)">Снять выбор</button>
+          <button [disabled]="busy || reading() || !count || count === source.count"
+            (click)="edit({ action: 'split', faceIds: faceIds() })">В новую группу</button>
+        </div>
+        @if (count === source.count) {
+          <p>Чтобы перенести всю группу, снимите выбор и подтвердите объединение.</p>
+        }
+        @if (reading()) {
+          <p role="status">Чтение лиц…</p>
+        } @else if (!faces().length) {
+          <button [disabled]="busy" (click)="page(0)">Повторить чтение лиц</button>
+        } @else {
+          <div class="row pager">
+            <button [disabled]="busy || offset() === 0" (click)="page(offset() - 48)">Предыдущие</button>
+            <small>{{ offset() + 1 }}–{{ offset() + faces().length }} из {{ source.count }}</small>
+            <button [disabled]="busy || offset() + faces().length >= source.count"
+              (click)="page(offset() + faces().length)">Следующие</button>
+          </div>
+          <div class="faces">
+            @for (face of faces(); track face.faceId) {
+              <button [disabled]="busy" [attr.aria-pressed]="selected().has(face.faceId)"
+                (click)="toggle(face.faceId); confirming.set(false)">
+                <img [src]="'data:image/jpeg;base64,' + face.jpeg" alt="" />
+                {{ time(face.timeMs) }}
+              </button>
+            }
+          </div>
+        }
+      </section>
+    }
+  </div>
+}

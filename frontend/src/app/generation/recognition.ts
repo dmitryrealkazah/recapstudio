@@ -27,6 +27,7 @@ export class Recognition {
   readonly project = input.required<Project>();
   readonly choice = model<SpeechChoice>({});
   readonly models = output();
+  readonly characters = output();
   readonly transcribed = output();
   readonly tracks = signal<AudioTrack[]>([]);
   readonly catalog = signal<SpeechModelEntry[]>([]);
@@ -43,6 +44,7 @@ export class Recognition {
   readonly modes = [
     { id: 'dialogue', label: 'Только диалоги' },
     { id: 'multimodal', label: 'Диалоги и видеоряд' },
+    { id: 'characters', label: 'Диалоги, видеоряд и персонажи' },
   ] as const;
   readonly mode = signal<DialogueMode>('dialogue');
   readonly stories = signal<Partial<Record<DialogueMode, Dialogue | null>>>({});
@@ -170,7 +172,10 @@ export class Recognition {
       if (dialogue) {
         const segments = new Set(transcript.segments.map(s => s.segmentId));
         const events = new Set(dialogue.events.map(e => e.eventId));
-        if (dialogue.events.some(e => (!e.segmentIds.length && !e.frames?.length) ||
+        if ((mode === 'characters' && !dialogue.castId?.trim()) ||
+          dialogue.events.some(e => (!e.segmentIds.length && !e.frames?.length) ||
+          (e.characters?.length && (mode !== 'characters' || !e.frames?.length ||
+            e.characters.some(c => !c.id.trim() || typeof c.name !== 'string'))) ||
           e.segmentIds.some(id => !segments.has(id)) || (mode === 'dialogue' && e.frames?.length) ||
           e.frames?.some(frame => typeof frame?.frameId !== 'string' || !frame.frameId.trim() ||
             !Number.isSafeInteger(frame.timeMs) || frame.timeMs < 0)) ||
@@ -196,7 +201,7 @@ export class Recognition {
     if (!transcript?.segments.length || this.readingStory() || this.active() || this.exporting()) return;
     const request = ++this.request;
     this.active.set(true);
-    this.status.set(this.mode() === 'multimodal' ? 'Подготовка кадров и анализ…' : 'Восстановление сюжета…');
+    this.status.set(this.mode() !== 'dialogue' ? 'Подготовка кадров и анализ…' : 'Восстановление сюжета…');
     this.error.set('');
     try {
       const { runId } = await this.bridge.call('generateDialogue', {
@@ -282,7 +287,7 @@ export class Recognition {
       case 'stopped': return this.finish(event.stage === 'dialogue'
         ? 'Восстановление сюжета остановлено' : 'Распознавание остановлено');
       case 'progress': {
-        const stage = event.stage === 'dialogue' && this.mode() === 'multimodal'
+        const stage = event.stage === 'dialogue' && this.mode() !== 'dialogue'
           ? 'Подготовка кадров и анализ' : stages[event.stage] ?? event.stage;
         const unit = event.stage === 'transcribe' ? ' мс' : '';
         const count = event.current != null && event.total != null ? ` · ${event.current} из ${event.total}${unit}` : '';

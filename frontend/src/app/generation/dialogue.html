@@ -1,9 +1,18 @@
-<h3>{{ story().mode === 'multimodal' ? 'Диалоги и видеоряд' : 'По диалогам' }}</h3>
+<h3>{{ story().mode === 'characters' ? 'Диалоги, видеоряд и персонажи' :
+  story().mode === 'multimodal' ? 'Диалоги и видеоряд' : 'По диалогам' }}</h3>
 <p>Черновик пересказа. Раскройте реплику, чтобы сверить события и источники.</p>
 <ng-template #evidence let-event>
   <article>
     <strong>{{ event.origin }}</strong>
     <p>{{ event.eventId }} · {{ event.timing }} · {{ event.text }}</p>
+    <!-- @requirement REQ-CAST-006 -->
+    @if (event.characters?.length) {
+      <div class="characters">В кадре:
+        @for (person of event.characters; track person.id) {
+          <span>{{ person.name ? person.name + ' · ' + person.id : person.id }}</span>
+        }
+      </div>
+    }
     <div class="references">
       @for (segment of event.source; track segment.segmentId) {
         <div class="phrase">

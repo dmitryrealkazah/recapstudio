@@ -77,6 +77,39 @@ const giga: SpeechModelEntry = {
 };
 const all = { ...catalog.result, speechModels: [whisper, giga] };
 
+// @verifies REQ-CAST-001
+it('показывает состав комплекта лиц, прогресс и отмену отдельно от речи и монтажа', async () => {
+  const ui = await open();
+  const face = {
+    ...whisper, bundleId: 'faces', title: 'YuNet и SFace',
+    files: ['yunet.onnx', 'sface.onnx'].map(filename => ({ filename, sizeBytes: 512 })),
+  };
+  const result = { ...all, faceModels: [face] };
+  ui.reply(result);
+  await ui.settle();
+  expect(ui.text()).toContain('Персонажи');
+  for (const file of face.files) expect(ui.card(face.title).textContent).toContain(file.filename);
+  ui.action('Скачать', face.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ bundleId: 'faces', revision: face.revision });
+  const runId = 'faces-1';
+  ui.reply({ runId });
+  ui.emit({ type: 'event', runId, event: 'progress', stage: 'download', current: 512, total: 1024 });
+  await ui.settle();
+  expect(ui.card(face.title).textContent).toContain('50%');
+  expect(ui.action('Скачать', whisper.title).disabled).toBe(true);
+  ui.action('Отменить', face.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'stop', params: { runId } });
+  ui.reply({ runId, accepted: true });
+  ui.emit({ type: 'event', runId, event: 'stopped', stage: 'download' });
+  await ui.settle();
+  ui.reply(result);
+  await ui.settle();
+  expect(ui.card(face.title).textContent).toContain('Загрузка отменена');
+  expect(ui.action('Скачать', whisper.title).disabled).toBe(false);
+});
+
 // @verifies REQ-ASR-001
 it('показывает речь первой, считает размеры файлов и комплектов отдельно от Qwen', async () => {
   const ui = await open();

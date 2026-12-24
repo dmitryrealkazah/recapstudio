@@ -58,7 +58,8 @@ it('получает каталог, прогресс больше 4 ГиБ и �
   const data = fixture('models');
   try {
     await bridge.call('hello', data[0].params);
-    const { speechModels, ...catalog } = await bridge.call('models', {});
+    const { speechModels, faceModels, ...catalog } = await bridge.call('models', {});
+    expect(faceModels?.map(m => m.state)).toEqual(['available']);
     expect(catalog).toEqual(data[3].result);
     expect(speechModels?.map(m => [m.bundleId, m.title, m.state])).toEqual([
       ['Systran/faster-whisper-large-v3', 'Whisper large-v3 (faster-whisper)', 'available'],
@@ -106,6 +107,7 @@ it.each([0, 1])('устанавливает только выбранный ко
     const after = await bridge.call('models', {});
     expect(after).toEqual({
       models: before.models,
+      faceModels: before.faceModels,
       speechModels: before.speechModels!.map((m, i) => i === index ? { ...m, state: 'downloaded' } : m),
     });
     const expected = ['download', 'verify'].flatMap(stage => {

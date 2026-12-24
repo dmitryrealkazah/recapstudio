@@ -95,6 +95,37 @@ const visual = {
 };
 const visualParams = { inputRevision: 'input', transcriptId: 'result', mode: 'multimodal' };
 
+// @verifies REQ-CAST-006
+// @verifies REQ-GEN-016
+it('читает третий сюжет отдельно, показывает персонажей рядом с кадрами и запускает тот же способ', async () => {
+  const { root, choose, click, calls, reply, emit } = await setup([second], 'narration', false, true);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(params));
+  reply(calls('transcript').at(-1)!, { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  reply(calls('dialogue')[0], { dialogue: legacy });
+  await vi.waitFor(() => expect(root.textContent).toContain('Друг поздоровался.'));
+  click('Диалоги, видеоряд и персонажи');
+  expect(root.textContent).toContain('Сначала распознайте лица');
+  const source = { ...visualParams, mode: 'characters' };
+  await vi.waitFor(() => expect(calls('dialogue')[1]?.params).toEqual(source));
+  expect(calls('generateDialogue')).toHaveLength(0);
+  const characters = [{ id: 'p1', name: 'Лена' }, { id: 'p2', name: '' }];
+  reply(calls('dialogue')[1], { dialogue: {
+    ...visual, mode: 'characters', castId: 'c1', events: [{ ...visual.events[0], characters }],
+  } });
+  await vi.waitFor(() => expect(root.querySelector('.chronology')?.textContent).toContain('Лена · p1'));
+  const line = root.querySelector('.script details')!;
+  expect(line.textContent).toContain('p2');
+  expect(line.textContent).toContain('00:00:00.201');
+  expect(root.querySelector('.modes')?.textContent).toContain('Время неизвестно');
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(calls('generateDialogue')[0]?.params).toEqual(source));
+  emit({ type: 'event', event: 'stopped', runId: 'd1', stage: 'dialogue' });
+  await vi.waitFor(() => expect(root.textContent).toContain('остановлено'));
+  expect(root.querySelector('.script')?.textContent).toContain('Лена · p1');
+});
+
 // @verifies REQ-GEN-016
 // @verifies REQ-GEN-007
 it('без расчёта сравнивает старый сюжет без замера с видеорядом, изолирует способы и модели', async () => {
