@@ -14,6 +14,7 @@ from uuid import uuid4
 from backend import models
 from backend.contracts import ModelVersion, ipc
 from backend.ipc import (
+    cast_commands,
     dialogue_commands,
     model_commands,
     project_commands,
@@ -24,7 +25,11 @@ from backend.project import ProjectFile
 logger = logging.getLogger(__name__)
 
 type Terminal = ipc.Completed | ipc.Stopped | ipc.Failed
-type Experiment = transcription_commands.Selection | dialogue_commands.Selection
+type Experiment = (
+    transcription_commands.Selection
+    | dialogue_commands.Selection
+    | cast_commands.Selection
+)
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
 ]
@@ -54,6 +59,7 @@ def serve(
     reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project-reader")
     reader_stop = Event()
     transcript_epoch = 0
+    cast_epoch = 0
     projects = project_commands.Session()
 
     def write(message: ipc.Response | ipc.Event) -> None:
@@ -112,10 +118,21 @@ def serve(
                 with lock:
                     if active is not attempt or attempt.stop.is_set():
                         raise InterruptedError("Операция отменена")
+                    if isinstance(attempt.experiment, cast_commands.Selection):
+                        projects.snapshot({"inputRevision": params["inputRevision"]})
+                        attempt.experiment.check()
                     pending.replace(final)
                     attempt.published = True
 
-            if isinstance(attempt.experiment, dialogue_commands.Selection):
+            if isinstance(attempt.experiment, cast_commands.Selection):
+                result = cast_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_result,
+                )
+            elif isinstance(attempt.experiment, dialogue_commands.Selection):
                 result = dialogue_commands.run(
                     attempt.experiment,
                     attempt.run_id,
@@ -143,7 +160,7 @@ def serve(
             write(result)
 
     def dispatch(command: ipc.Command) -> None:
-        nonlocal ready, active, worker, transcript_epoch
+        nonlocal ready, active, worker, transcript_epoch, cast_epoch
         method, params = command["method"], command["params"]
 
         def success(**fields: object) -> ipc.Success:
@@ -256,6 +273,7 @@ def serve(
             else:
                 if method == "clearCache":
                     transcript_epoch += 1
+                    cast_epoch += 1
                 reply(**result)
         elif method == "models":
             if params:
@@ -283,6 +301,10 @@ def serve(
             "transcript",
             "generateDialogue",
             "dialogue",
+            "recognizeCast",
+            "cast",
+            "castFaces",
+            "editCast",
         ):
             if active:
                 fail("busy", "Уже выполняется другая операция")
@@ -290,7 +312,7 @@ def serve(
             model = None
             project = None
             experiment: Experiment | None = None
-            if method in ("transcribe", "transcript", "generateDialogue", "dialogue"):
+            if method not in ("download", "build"):
                 fields = params.copy()
                 revision = fields.pop("inputRevision", None)
                 try:
@@ -299,11 +321,18 @@ def serve(
                     fail("projectError", f"Ошибка проекта: {exc}")
                     return
                 try:
-                    if method in ("generateDialogue", "dialogue"):
+                    if method == "editCast":
+                        edited = cast_commands.edit(saved, fields)
+                        cast_epoch += 1
+                        reply(cast=edited)
+                        return
+                    if method == "recognizeCast":
+                        experiment = cast_commands.selection(saved, fields)
+                    elif method in ("generateDialogue", "dialogue"):
                         experiment = dialogue_commands.selection(
                             saved, fields, method == "dialogue"
                         )
-                    else:
+                    elif method in ("transcribe", "transcript"):
                         experiment = transcription_commands.selection(
                             saved, projects.probe, fields, method == "transcript"
                         )
@@ -313,20 +342,38 @@ def serve(
                 except ValueError as exc:
                     fail("invalidParams", str(exc))
                     return
-                if method in ("transcript", "dialogue"):
+                except Exception as exc:
+                    logger.exception("Ошибка команды %s", method)
+                    fail(f"{method}Failed", str(exc) or type(exc).__name__)
+                    return
+                if method in ("transcript", "dialogue", "cast", "castFaces"):
                     epoch = transcript_epoch
+                    catalog_epoch = cast_epoch
+                    reads_cast = method in ("cast", "castFaces")
+                    depends_on_cast = reads_cast or (
+                        method == "dialogue" and params.get("mode") == "characters"
+                    )
 
-                    def read_result(choice: Experiment) -> None:
+                    def read_result() -> None:
                         try:
-                            if isinstance(choice, dialogue_commands.Selection):
+                            source_key = (
+                                cast_commands.source_key(saved) if reads_cast else None
+                            )
+                            if isinstance(experiment, dialogue_commands.Selection):
                                 response = success(
-                                    dialogue=dialogue_commands.read(choice)
+                                    dialogue=dialogue_commands.read(experiment)
+                                )
+                            elif isinstance(
+                                experiment, transcription_commands.Selection
+                            ):
+                                response = success(
+                                    transcript=transcription_commands.read(
+                                        experiment, reader_stop
+                                    )
                                 )
                             else:
                                 response = success(
-                                    transcript=transcription_commands.read(
-                                        choice, reader_stop
-                                    )
+                                    **cast_commands.read(saved, method, fields)
                                 )
                             line = json.dumps(response, ensure_ascii=False)
                         except InterruptedError:
@@ -341,17 +388,30 @@ def serve(
                         with lock:
                             if (
                                 projects.revision != revision
-                                or epoch != transcript_epoch
-                            ):
-                                fail(
-                                    "projectError", "Проект или расшифровка изменились"
+                                or (
+                                    method in ("transcript", "dialogue")
+                                    and epoch != transcript_epoch
                                 )
-                            else:
-                                print(line, file=output, flush=True)
+                                or (depends_on_cast and catalog_epoch != cast_epoch)
+                            ):
+                                fail("projectError", "Проект или результат изменились")
+                                return
+                            if reads_cast:
+                                try:
+                                    projects.snapshot({"inputRevision": revision})
+                                    if source_key != cast_commands.source_key(saved):
+                                        raise ValueError("MKV изменился")
+                                except (OSError, ValueError, RuntimeError) as exc:
+                                    fail("projectError", f"Ошибка проекта: {exc}")
+                                    return
+                            print(line, file=output, flush=True)
 
-                    reader.submit(read_result, experiment)
+                    reader.submit(read_result)
                     return
-                transcript_epoch += 1
+                if method == "recognizeCast":
+                    cast_epoch += 1
+                else:
+                    transcript_epoch += 1
             elif method == "download":
                 model = model_commands.selection(params)
                 if model is None:

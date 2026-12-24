@@ -85,6 +85,10 @@ class Downloaded(RunEvent):
     event: Literal["downloaded"]
 
 
+class CastReady(RunEvent):
+    event: Literal["castReady"]
+
+
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
@@ -105,6 +109,7 @@ type Event = (
     Progress
     | Completed
     | Downloaded
+    | CastReady
     | Transcribed
     | DialogueGenerated
     | Stopped
