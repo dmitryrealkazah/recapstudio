@@ -18,6 +18,7 @@ from backend.ipc import (
     dialogue_commands,
     model_commands,
     project_commands,
+    scene_commands,
     transcription_commands,
 )
 from backend.project import ProjectFile
@@ -29,6 +30,7 @@ type Experiment = (
     transcription_commands.Selection
     | dialogue_commands.Selection
     | cast_commands.Selection
+    | scene_commands.Selection
 )
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
@@ -118,13 +120,28 @@ def serve(
                 with lock:
                     if active is not attempt or attempt.stop.is_set():
                         raise InterruptedError("Операция отменена")
-                    if isinstance(attempt.experiment, cast_commands.Selection):
+                    if isinstance(
+                        attempt.experiment,
+                        (cast_commands.Selection, scene_commands.Selection),
+                    ):
                         projects.snapshot({"inputRevision": params["inputRevision"]})
+                    if isinstance(attempt.experiment, cast_commands.Selection):
                         attempt.experiment.check()
-                    pending.replace(final)
+                    if isinstance(attempt.experiment, scene_commands.Selection):
+                        attempt.experiment.publish(pending, final)
+                    else:
+                        pending.replace(final)
                     attempt.published = True
 
-            if isinstance(attempt.experiment, cast_commands.Selection):
+            if isinstance(attempt.experiment, scene_commands.Selection):
+                result = scene_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_result,
+                )
+            elif isinstance(attempt.experiment, cast_commands.Selection):
                 result = cast_commands.run(
                     attempt.experiment,
                     attempt.run_id,
@@ -301,6 +318,10 @@ def serve(
             "transcript",
             "generateDialogue",
             "dialogue",
+            "sceneSources",
+            "scenes",
+            "generateScenes",
+            "saveScenes",
             "recognizeCast",
             "cast",
             "castFaces",
@@ -326,7 +347,22 @@ def serve(
                         cast_epoch += 1
                         reply(cast=edited)
                         return
-                    if method == "recognizeCast":
+                    if method == "sceneSources":
+                        if fields:
+                            raise ValueError("Лишние параметры списка хронологий")
+                    elif method in ("scenes", "generateScenes", "saveScenes"):
+                        scenes = (
+                            fields.pop("scenes", None)
+                            if method == "saveScenes"
+                            else None
+                        )
+                        experiment = scene_commands.selection(saved, fields, method)
+                        if method == "saveScenes":
+                            analysis = scene_commands.save(experiment, scenes)
+                            transcript_epoch += 1
+                            reply(analysis=analysis)
+                            return
+                    elif method == "recognizeCast":
                         experiment = cast_commands.selection(saved, fields)
                     elif method in ("generateDialogue", "dialogue"):
                         experiment = dialogue_commands.selection(
@@ -346,20 +382,41 @@ def serve(
                     logger.exception("Ошибка команды %s", method)
                     fail(f"{method}Failed", str(exc) or type(exc).__name__)
                     return
-                if method in ("transcript", "dialogue", "cast", "castFaces"):
+                if method in (
+                    "transcript",
+                    "dialogue",
+                    "cast",
+                    "castFaces",
+                    "sceneSources",
+                    "scenes",
+                ):
                     epoch = transcript_epoch
                     catalog_epoch = cast_epoch
                     reads_cast = method in ("cast", "castFaces")
-                    depends_on_cast = reads_cast or (
-                        method == "dialogue" and params.get("mode") == "characters"
+                    check_film = reads_cast or method in ("scenes", "sceneSources")
+                    depends_on_cast = (
+                        reads_cast
+                        or method == "sceneSources"
+                        or (
+                            method in ("dialogue", "scenes")
+                            and params.get("mode") == "characters"
+                        )
                     )
 
                     def read_result() -> None:
                         try:
                             source_key = (
-                                cast_commands.source_key(saved) if reads_cast else None
+                                cast_commands.source_key(saved) if check_film else None
                             )
-                            if isinstance(experiment, dialogue_commands.Selection):
+                            if method == "sceneSources":
+                                response = success(
+                                    sources=scene_commands.sources(saved)
+                                )
+                            elif isinstance(experiment, scene_commands.Selection):
+                                response = success(
+                                    analysis=scene_commands.read(experiment)
+                                )
+                            elif isinstance(experiment, dialogue_commands.Selection):
                                 response = success(
                                     dialogue=dialogue_commands.read(experiment)
                                 )
@@ -388,15 +445,12 @@ def serve(
                         with lock:
                             if (
                                 projects.revision != revision
-                                or (
-                                    method in ("transcript", "dialogue")
-                                    and epoch != transcript_epoch
-                                )
+                                or (not reads_cast and epoch != transcript_epoch)
                                 or (depends_on_cast and catalog_epoch != cast_epoch)
                             ):
                                 fail("projectError", "Проект или результат изменились")
                                 return
-                            if reads_cast:
+                            if check_film:
                                 try:
                                     projects.snapshot({"inputRevision": revision})
                                     if source_key != cast_commands.source_key(saved):

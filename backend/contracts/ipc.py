@@ -89,6 +89,11 @@ class CastReady(RunEvent):
     event: Literal["castReady"]
 
 
+class ScenesReady(RunEvent):
+    event: Literal["scenesReady"]
+    analysisId: str
+
+
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
@@ -110,6 +115,7 @@ type Event = (
     | Completed
     | Downloaded
     | CastReady
+    | ScenesReady
     | Transcribed
     | DialogueGenerated
     | Stopped
