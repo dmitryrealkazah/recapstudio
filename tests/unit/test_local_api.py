@@ -41,7 +41,7 @@ def test_only_loopback(url: object, monkeypatch: pytest.MonkeyPatch) -> None:
     def reject_connection(*args: object) -> None:
         pytest.fail("Проверка адреса не должна открывать соединение")
 
-    monkeypatch.setattr("http.client.HTTPConnection.connect", reject_connection)
+    monkeypatch.setattr("socket.socket.connect", reject_connection)
     with pytest.raises(ValueError):
         targets({"events": {**TARGET, "baseUrl": url}}, {"events"})
     if isinstance(url, str):

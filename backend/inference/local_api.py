@@ -1,9 +1,11 @@
 import json
 import re
 import socket
-from contextlib import AbstractContextManager, suppress
+from collections.abc import Buffer
+from contextlib import AbstractContextManager
 from http.client import HTTPConnection, HTTPException
-from threading import Event, Thread
+from threading import Event
+from time import monotonic
 from typing import Any, Literal, TypedDict
 
 from backend.contracts import AnalysisSettings
@@ -151,12 +153,45 @@ def _check(stop: Event, closed: Event) -> None:
         raise Cancelled("Запрос к локальной модели остановлен.")
 
 
-def _interrupt(sock: socket.socket, stop: Event, closed: Event, done: Event) -> None:
-    while not done.wait(0.05):
-        if stop.is_set() or closed.is_set():
-            with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            return
+class _CancellableSocket(socket.socket):
+    """Проверяем отмену в потоке HTTP: shutdown не всегда будит select на Windows."""
+
+    def __init__(self, stop: Event, closed: Event, timeout: float) -> None:
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self._stop = stop
+        self._closed_event = closed
+        self._idle_timeout = timeout
+
+    def _check_io(self, deadline: float) -> None:
+        _check(self._stop, self._closed_event)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.settimeout(min(0.05, remaining))
+
+    # HTTPResponse читает через makefile(). Промежуточный таймаут нельзя
+    # выпускать в SocketIO: после него буфер уже нельзя дочитать.
+    def recv_into(self, buffer: Buffer, nbytes: int = 0, flags: int = 0) -> int:
+        deadline = monotonic() + self._idle_timeout
+        while True:
+            self._check_io(deadline)
+            try:
+                return super().recv_into(buffer, nbytes, flags)
+            except TimeoutError:
+                continue
+
+    def sendall(self, data: Buffer, flags: int = 0, /) -> None:
+        pending = memoryview(data).cast("B")
+        deadline = monotonic() + self._idle_timeout
+        while pending:
+            self._check_io(deadline)
+            try:
+                sent = self.send(pending, flags)
+            except TimeoutError:
+                continue
+            if not sent:
+                raise ConnectionError
+            pending = pending[sent:]
 
 
 def _decode(status: int, data: bytes) -> Json:
@@ -191,29 +226,21 @@ def _exchange(
     # системные прокси и не следует Location.
     client = HTTPConnection("127.0.0.1", port, timeout=5)
     client.auto_open = 0
-    done = Event()
     try:
-        client.connect()
-        assert client.sock is not None
-        watcher = Thread(target=_interrupt, args=(client.sock, stop, closed, done))
-        watcher.start()
-        try:
-            _check(stop, closed)
-            if request is None:
-                client.request("GET", "/v1/models")
-            else:
-                client.sock.settimeout(180)
-                client.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    json.dumps(request, allow_nan=False, ensure_ascii=False).encode(),
-                    {"Content-Type": "application/json"},
-                )
-            with client.getresponse() as response:
-                return _decode(response.status, response.read())
-        finally:
-            done.set()
-            watcher.join()
+        client.sock = _CancellableSocket(stop, closed, 5 if request is None else 180)
+        client.sock.settimeout(5)
+        client.sock.connect(("127.0.0.1", port))
+        if request is None:
+            client.request("GET", "/v1/models")
+        else:
+            client.request(
+                "POST",
+                "/v1/chat/completions",
+                json.dumps(request, allow_nan=False, ensure_ascii=False).encode(),
+                {"Content-Type": "application/json"},
+            )
+        with client.getresponse() as response:
+            return _decode(response.status, response.read())
     except TimeoutError:
         raise ServerError("Локальный сервер не ответил вовремя.") from None
     except (

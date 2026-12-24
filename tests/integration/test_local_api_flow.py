@@ -39,6 +39,8 @@ class Api:
         self.paths: list[str] = []
         self.posts: list[dict[str, Any]] = []
         self.block = ""
+        self.prefix = b""
+        self.suffix = b""
         self.waiting = Event()
         self.release = Event()
 
@@ -60,8 +62,12 @@ def api() -> Iterator[Api]:
         def respond(self, status: int, reply: object) -> None:
             state.paths.append(self.path)
             if self.path == state.block:
+                if state.prefix:
+                    self.wfile.write(state.prefix)
                 state.waiting.set()
                 state.release.wait(5)
+                if state.suffix:
+                    self.wfile.write(state.suffix)
                 return
             self.send_response(status)
             if status == 307:
@@ -223,8 +229,18 @@ def test_invalid_probe(api: Api, status: int, reply: object) -> None:
 
 # @verifies REQ-LLM-001
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/chat/completions"])
-def test_cancel_pending_response(api: Api, path: str) -> None:
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"",
+        b"HTTP/1.1 200 OK\r\nContent-Len",
+        b'HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{"ch',
+    ],
+    ids=["waiting", "headers", "body"],
+)
+def test_cancel_pending_response(api: Api, path: str, prefix: bytes) -> None:
     api.block = path
+    api.prefix = prefix
     stop = Event()
 
     def run() -> None:
@@ -234,6 +250,21 @@ def test_cancel_pending_response(api: Api, path: str) -> None:
     with ThreadPoolExecutor(1) as pool:
         future = pool.submit(run)
         assert api.waiting.wait(2)
+        if prefix:
+            assert not api.release.wait(0.15)
         stop.set()
         with pytest.raises(Cancelled):
             future.result(timeout=2)
+
+
+# @verifies REQ-LLM-001
+def test_partial_response_survives_poll_timeouts(api: Api) -> None:
+    api.block = "/v1/models"
+    api.prefix = b'HTTP/1.0 200 OK\r\n\r\n{"data":'
+    api.suffix = json.dumps([{"id": MODEL}]).encode() + b"}"
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(list_models, api.target["baseUrl"])
+        assert api.waiting.wait(2)
+        assert not api.release.wait(0.2)
+        api.release.set()
+        assert future.result(timeout=2) == [MODEL]
