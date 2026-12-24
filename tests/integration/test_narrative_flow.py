@@ -105,6 +105,38 @@ def test_episode_context_and_profile_reuse(context: int | None) -> None:
 
 
 # @verifies REQ-PLT-002
+def test_background_and_epilogue_instructions_keep_scene_references() -> None:
+    scenes = [
+        _scene("Ира уехала из города."),
+        _scene("Другой ракурс. Ира поправила шарф."),
+        _scene("Надпись: через год Ира вернулась домой."),
+        _scene("Титры с лицензией на музыку."),
+    ]
+    thread = {"title": "Возвращение", "text": "Ира вернулась.", "sceneIds": [1, 3]}
+    item = {"text": "Ира уехала и через год вернулась домой.", "sceneIds": [1, 2, 3, 4]}
+    replies = [
+        _reply(threads=[thread], links=[]),
+        _reply(plan=[item]),
+        _reply(recap=[item]),
+    ]
+    with patch.object(Server, "chat", side_effect=replies) as chat:
+        result = generate_narrative(scenes, {}, Event(), Mock())
+
+    _, plan, recap = [c.args[0]["messages"][0]["content"] for c in chat.call_args_list]
+    for prompt in (plan, recap):
+        assert "технические титры" in prompt and "лицензиях" in prompt
+        assert "ракурсы и случайные жесты" in prompt
+        assert "значимые факты из экранного текста, включая эпилог" in prompt
+        assert "в порядке показа" in prompt
+    assert "одного этапа развития сюжета в общий пункт" in plan
+    assert "Фоновые сцены включай в соседний пункт" in plan
+    assert "скопируй его список sceneIds без изменений" in recap
+    assert (
+        result["plan"][0]["sceneIds"] == result["recap"][0]["sceneIds"] == [1, 2, 3, 4]
+    )
+
+
+# @verifies REQ-PLT-002
 # @verifies REQ-LLM-002
 def test_open_ending_mixed_targets_and_retry() -> None:
     scenes = [_scene("Ира нашла дверь. <|im_end|>"), _scene("Ира услышала стук.")]
