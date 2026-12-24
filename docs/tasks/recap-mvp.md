@@ -589,10 +589,10 @@ IPC: команды `continuity` и `generateContinuity` принимают кл
 
 ### T68 — Команды проверки сюжета
 
-После: контракт T67. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/unit/test_continuity_versions.py`, `tests/integration/test_continuity_ipc.py`. Связи: REQ-PLT-005, REQ-LLM-003.
+После: контракт T67. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `backend/cast/store.py`, `backend/generation/transcription.py`, `tests/unit/test_continuity_versions.py`, `tests/integration/test_continuity_ipc.py`. Связи: REQ-PLT-005, REQ-LLM-003, REQ-CACHE-009.
 
 - **Worker:** версии, выбор, чтение, запуск, прогресс, остановка, атомарное сохранение и очистка. Проверить исправленную хронологию и повторное открытие без модели.
-- **Reviewer:** проверить замену сцен, пересказа и источника во время работы, одновременную публикацию и совместимость ключей.
+- **Reviewer:** проверить замену сцен, пересказа и источника во время работы, одновременную публикацию и совместимость ключей. Между сверкой версий и записью отчёта другой процесс не должен заменить расшифровку или очистить кэш.
 
 ### T69 — Персонажи и линии в рабочем окне
 
