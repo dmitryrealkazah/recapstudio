@@ -551,7 +551,7 @@ IPC: ключ исходной хронологии как у `dialogue` с об
 
 ### T64 — Хранение проверки и исправленных хронологий
 
-После: контракты T62–T63. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/integration/test_audit_ipc.py`. Связи: REQ-AUDIT-001–004.
+После: контракты T62–T63. Область: `backend/ipc/`, `backend/contracts/ipc.py`, `backend/cache/files.py`, `tests/integration/test_audit_ipc.py`, `tests/unit/test_audit_versions.py`. Связи: REQ-AUDIT-001–004.
 
 - **Worker:** реализовать команды, прогресс и остановку, версионную публикацию, выбор исправленной копии как источника сцен. Сохранять решения и копию атомарно.
 - **Reviewer:** проверить устаревшие входы, одновременные сохранения, раздельность вариантов, очистку и работу без сервера.
