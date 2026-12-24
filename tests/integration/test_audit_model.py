@@ -43,6 +43,58 @@ def _facts(*texts: str) -> dict[str, object]:
 
 
 # @verifies REQ-AUDIT-002
+def test_prompts_separate_intentions_and_require_full_evidence() -> None:
+    source = speech("Пилот решил", "вернуться.", "Он ответил, что топлива мало.")
+    story = Dialogue(
+        dialogueId="flight",
+        transcriptId="t1",
+        events=[
+            {
+                "eventId": "decision",
+                "segmentIds": ["s1", "s2"],
+                "text": "Пилот решил вернуться.",
+            },
+            {
+                "eventId": "radio",
+                "segmentIds": ["s3"],
+                "text": "Пилот говорил с диспетчером.",
+            },
+        ],
+        lines=[],
+    )
+    detail = "Пилот сообщил о нехватке топлива."
+    with patch.object(dialogue, "connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                rows=[
+                    {"end": 2, "fact": "Пилот решил вернуться."},
+                    {"end": 3, "fact": detail},
+                ]
+            ),
+            answer(rows=[_row(1, "covered", 1), _row(2, "missing", text=detail)]),
+        ]
+        rows = generate_audit(story, source, {"audit": _MODEL}, Event(), Mock())
+
+    extract, compare = [c.args[0]["messages"] for c in chat.call_args_list]
+    rules = extract[0]["content"]
+    assert "действие, решение, намерение и исход — отдельный факт" in rules
+    assert "минимальную группу фраз" in rules
+    assert "Объединяй короткие фрагменты одного предложения" in rules
+    checks = compare[0]["content"]
+    assert "covered или merged" in checks and "подтверждает весь факт" in checks
+    assert "Описание разговора не подтверждает содержание ответа" in checks
+    assert "ставь missing" in checks and "только недостающую часть" in checks
+    data = json.loads(compare[1]["content"])
+    assert [f["speech"] for f in data["facts"]] == [[1, 2], [3]]
+    assert data["events"][1] == [2, "Пилот говорил с диспетчером.", [3]]
+    assert [(r["status"], r["text"]) for r in rows] == [
+        ("covered", ""),
+        ("missing", detail),
+    ]
+
+
+# @verifies REQ-AUDIT-002
 # @verifies REQ-LLM-002
 def test_independent_passes_multiple_facts_split_and_repeat() -> None:
     source = speech(
