@@ -116,6 +116,13 @@
   </section>
 }
 @if (!dirty() && story(); as result) {
+  @for (current of [result]; track current) {
+    <section>
+      <app-continuity [source]="continuityKey()" [story]="current" [checks]="storyVariant()?.checks"
+        [speech]="transcript()!" [sceneCount]="scenes().length" [blocked]="active()"
+        (generate)="generate('continuity')" (variantChanged)="clearCheckNotice()" (scene)="focusScene($event)" />
+    </section>
+  }
   <section class="story">
     <h2>Сюжетные линии</h2>
     @for (thread of result.threads; track $index) {

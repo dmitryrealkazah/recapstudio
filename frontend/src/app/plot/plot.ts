@@ -4,10 +4,11 @@ import { BRIDGE, Dialogue, Narrative, Problem, RunEvent, Scene, SceneAnalysis, S
   SceneVariant, StoryModels, StoryVariant, Transcript } from '../../bridge';
 import { Profiles, describe, profile, same } from '../models/profiles';
 import { Audit } from './audit';
+import { Continuity } from './continuity';
 import { timecode } from '../generation/dialogue';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
-type StoryCard = StoryVariant | Pick<StoryVariant, 'storyModels' | 'narrativeId'>;
+type StoryCard = StoryVariant | Pick<StoryVariant, 'storyModels' | 'narrativeId' | 'checks'>;
 type AnalysisCard = (Omit<SceneVariant, 'narratives'> | Pick<SceneVariant, 'sceneModels' | 'analysisId'>) &
   { narratives: StoryCard[] };
 type SourceCard = Omit<SceneSource, 'variants'> & { variants?: AnalysisCard[] };
@@ -35,7 +36,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails, Audit],
+  imports: [LazyDetails, Audit, Continuity],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })
@@ -64,7 +65,10 @@ export class Plot {
   readonly profile = profile;
   readonly describe = describe;
   readonly same = same;
-  private stage: 'scenes' | 'narrative' = 'scenes';
+  readonly continuity = viewChild(Continuity);
+  private readonly labels = { scenes: 'Разбор сцен', narrative: 'Создание пересказа', continuity: 'Проверка персонажей и линий' };
+  private stage: keyof typeof this.labels = 'scenes';
+  private checkNotice = false;
   private storyRequest = 0;
   readonly modes = {
     characters: 'Диалоги, видеоряд и персонажи', multimodal: 'Диалоги и видеоряд', dialogue: 'Только диалоги',
@@ -155,6 +159,8 @@ export class Plot {
     return { ...this.key(), analysisId: this.analysis()!.analysisId,
       ...(Object.keys(storyModels).length ? { storyModels } : {}) };
   }
+
+  readonly continuityKey = computed(() => ({ ...this.storyKey(), narrativeId: this.story()!.narrativeId }));
 
   // Пока автор принимал решения, другой экземпляр мог заменить разбор или пересказ.
   afterAudit(sources: SceneSource[]) {
@@ -269,6 +275,7 @@ export class Plot {
     }
     this.story.set(result);
     this.updateStory({
+      checks: this.storyVariant()?.checks,
       narrativeId: expected, storyModels: this.storyModels(), elapsedMs: result.elapsedMs,
       threadCount: result.threads.length, recapCount: result.recap.length,
     });
@@ -353,6 +360,7 @@ export class Plot {
 
   async save() {
     if (!this.sceneDirty() || this.active() || this.invalid()) return;
+    this.stage = 'scenes';
     const request = ++this.request;
     ++this.storyRequest;
     this.readingStory.set(false);
@@ -373,25 +381,33 @@ export class Plot {
   }
 
   // @requirement REQ-SCN-001
-  async generate(stage: 'scenes' | 'narrative' = 'scenes') {
+  async generate(stage: keyof typeof this.labels = 'scenes') {
     if (this.active() || this.dirty() || this.readingStory() || !this.events().size) return;
-    if (stage === 'narrative') {
+    if (stage === 'continuity') {
+      if (!this.story() || !this.continuity()?.canGenerate()) return;
+    } else if (stage === 'narrative') {
       if (!this.analysis() || (this.storyVariant() && !window.confirm('Заменить пересказ с этими настройками?'))) return;
     } else if (this.analysis() && !window.confirm('Заменить разбор сцен? Будут потеряны правки и пересказы этого варианта.')) return;
     this.stage = stage;
     const request = ++this.request;
     this.sceneActive.set(true);
-    this.status.set(stage === 'scenes' ? 'Разбор сцен…' : 'Создание пересказа…');
+    this.status.set(`${this.labels[stage]}…`);
     this.error.set('');
     try {
-      const { runId } = stage === 'narrative'
-        ? await this.bridge.call('generateNarrative', this.storyKey())
-        : await this.bridge.call('generateScenes', {
-          ...this.key(), analysisId: this.analysis()?.analysisId ?? null,
-        });
+      const { runId } = await this.start(stage);
       if (request === this.request) this.runId.set(runId);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
+    }
+  }
+
+  private start(stage: keyof typeof this.labels) {
+    switch (stage) {
+      case 'continuity': return this.bridge.call('generateContinuity', this.continuity()!.key());
+      case 'narrative': return this.bridge.call('generateNarrative', this.storyKey());
+      case 'scenes': return this.bridge.call('generateScenes', {
+        ...this.key(), analysisId: this.analysis()?.analysisId ?? null,
+      });
     }
   }
 
@@ -409,7 +425,15 @@ export class Plot {
     }
   }
 
+  clearCheckNotice() {
+    if (!this.checkNotice || this.active()) return;
+    this.checkNotice = false;
+    this.status.set('');
+    this.error.set('');
+  }
+
   private finish(status: string, error = '') {
+    this.checkNotice = this.sceneActive() && this.stage === 'continuity';
     this.status.set(status);
     this.error.set(error);
     this.loading.set(false);
@@ -420,14 +444,33 @@ export class Plot {
 
   private async receive(event: RunEvent) {
     if (!this.runId() || event.runId !== this.runId() || event.stage !== this.stage) return;
-    const label = this.stage === 'scenes' ? 'Разбор сцен' : 'Создание пересказа';
+    const label = this.labels[this.stage];
     switch (event.event) {
       case 'progress':
         this.status.set(event.current != null && event.total != null
           ? `${label} · ${event.current} из ${event.total}` : `${label}…`);
         break;
-      case 'stopped': return this.finish(this.stage === 'scenes' ? 'Разбор остановлен' : 'Создание пересказа остановлено');
+      case 'stopped': return this.finish(this.stage === 'continuity' ? 'Проверка остановлена' :
+        this.stage === 'scenes' ? 'Разбор остановлен' : 'Создание пересказа остановлено');
       case 'failed': return this.finish('', event.error.message);
+      // @requirement REQ-PLT-005
+      case 'continuityReady': {
+        this.runId.set('');
+        this.status.set('Чтение проверки…');
+        const request = this.request;
+        try {
+          const check = await this.continuity()!.read(event.continuityId);
+          if (request !== this.request) return;
+          if (!check) return this.finish('', 'Проверка изменилась. Обновите список.');
+          const story = this.storyVariant()!;
+          this.updateStory({ ...story, checks: [...(story.checks ?? []), check] });
+          this.finish('Проверка готова');
+          this.saved.emit();
+        } catch (problem) {
+          if (request === this.request) this.finish('', (problem as Problem).message);
+        }
+        break;
+      }
       case 'narrativeReady':
       case 'scenesReady': {
         this.runId.set('');

@@ -1,11 +1,12 @@
 import { Injectable, signal } from '@angular/core';
-import { AuditModels, DialogueModels, SceneModels, StoryModels, Target } from '../../bridge';
+import { AuditModels, ContinuityModels, DialogueModels, SceneModels, StoryModels, Target } from '../../bridge';
 
-type Assignments = DialogueModels & AuditModels & SceneModels & StoryModels;
+type Assignments = DialogueModels & AuditModels & SceneModels & StoryModels & ContinuityModels;
 export type Stage = keyof Assignments;
 export const labels = {
   events: 'События', draft: 'Черновик', audit: 'Проверка хронологии', blocks: 'Блоки', scenes: 'Сцены',
   threads: 'Сюжетные линии', plan: 'План', recap: 'Итоговый текст',
+  states: 'История персонажей', arcs: 'Проверка сюжетных линий',
 };
 export const stages = Object.keys(labels) as Stage[];
 const storageKey = 'recapstudio.stageModels.v1';
@@ -26,10 +27,13 @@ export function describe(target?: Target) {
   return target ? `${target.model} · ${target.context} · ${target.reasoning} · ${target.baseUrl}` : 'Встроенная';
 }
 
-export function profile(group: 'dialogue' | 'scenes' | 'story', models: Assignments = {}) {
-  const keys: Stage[] = group === 'dialogue' ? ['events', 'draft'] : group === 'scenes'
-    ? ['blocks', 'scenes'] : ['threads', 'plan', 'recap'];
-  return keys.map(key => `${labels[key]}: ${describe(models[key])}`).join(' / ');
+const groups = {
+  dialogue: ['events', 'draft'], scenes: ['blocks', 'scenes'],
+  story: ['threads', 'plan', 'recap'], continuity: ['states', 'arcs'],
+} as const;
+
+export function profile(group: keyof typeof groups, models: Assignments = {}) {
+  return groups[group].map(key => `${labels[key]}: ${describe(models[key])}`).join(' / ');
 }
 
 export function same(a: Assignments, b: Assignments) {

@@ -1,0 +1,67 @@
+<div class="row">
+  <button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="!expanded() && blocked()" (click)="toggle()">
+    {{ expanded() ? '▾' : '▸' }} Персонажи и завершённость линий
+  </button>
+  @if (report()) {
+    <strong [class.warning]="gaps() || warnings()">Возможных пропусков: {{ gaps() }} · Предупреждений: {{ warnings() }}</strong>
+  } @else { <small>Готовых проверок: {{ checks()?.length ?? 0 }}</small> }
+</div>
+@if (expanded()) {
+  <p>Проверка не меняет пересказ. Сверяйте выводы модели со сценами и речью.</p>
+  <div class="checks" role="group" aria-label="Проверки пересказа">
+    @for (check of checks(); track check.continuityId) {
+      <button [disabled]="blocked()" [attr.aria-pressed]="check === selected()" (click)="select(check.continuityModels)">
+        {{ profile('continuity', check.continuityModels) }}
+        <small>Сохранено · {{ check.elapsedMs / 1000 }} с{{ same(check.continuityModels, configured) ? ' · Из настроек' : '' }}</small>
+      </button>
+    }
+    @if (!hasConfigured()) {
+      <button [disabled]="blocked()" [attr.aria-pressed]="!selected()" (click)="select(configured)">
+        Из настроек · {{ profile('continuity', configured) }}
+      </button>
+    }
+  </div>
+  @if (!selected()) {
+    <button class="primary" [disabled]="!canGenerate()" (click)="generate.emit()">Проверить персонажей и линии</button>
+  }
+  @if (reading()) { <p role="status">Чтение проверки…</p> }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  @if (report(); as result) {
+    <p>{{ result.elapsedMs / 1000 }} с · Персонажей: {{ result.histories.length }} · Линий: {{ result.arcs.length }}</p>
+    <h2>Истории персонажей</h2>
+    @for (hero of result.histories; track $index) {
+      <article>
+        <h3>{{ hero.name }}</h3>
+        @for (warning of hero.warnings; track $index) {
+          <p class="warning">Сверьте: {{ warning.text }}
+            @for (id of warning.sceneIds; track id) { <button (click)="scene.emit(id)">Сцена {{ id }}</button> }
+          </p>
+        }
+        @for (change of hero.changes; track $index) {
+          <p><button (click)="scene.emit(change.scene)">Сцена {{ change.scene }}</button>
+            <strong>{{ kinds[change.kind] }}:</strong> {{ change.text }}</p>
+        } @empty { <p>Нет подтверждённых изменений.</p> }
+      </article>
+    } @empty { <p>Нет подтверждённых изменений.</p> }
+    <h2>Завершённость линий</h2>
+    @for (arc of result.arcs; track arc.thread) {
+      <article>
+        <h3>{{ arc.thread }}. {{ story().threads[arc.thread - 1].title }}</h3>
+        @for (item of phases; track item.key) {
+          @let phase = arc[item.key];
+          <p><strong [class.warning]="phase.status === 'gap'">{{ item.title }} · {{ statuses[phase.status] }}</strong>
+            — {{ phase.text }}
+            @for (id of phase.sceneIds; track id) { <button (click)="scene.emit(id)">Сцена {{ id }}</button> }
+          </p>
+          @for (id of phase.segmentIds; track id) {
+            @let phrase = segments().get(id)!;
+            <blockquote>
+              <small>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small>
+              <p>{{ phrase.text }}</p>
+            </blockquote>
+          }
+        }
+      </article>
+    }
+  }
+}

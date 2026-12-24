@@ -80,7 +80,22 @@ export type AuditReport = {
 };
 export type SceneModels = Partial<Record<'blocks' | 'scenes', Target>>;
 export type StoryModels = Partial<Record<'threads' | 'plan' | 'recap', Target>>;
+export type ContinuityModels = Partial<Record<'states' | 'arcs', Target>>;
+export type Check = { continuityModels: ContinuityModels; continuityId: string; elapsedMs: number };
+type Phase = {
+  status: 'present' | 'gap' | 'uncertain' | 'open'; text: string; sceneIds: number[]; segmentIds: string[];
+};
+export type ContinuityReport = {
+  analysisId: string; narrativeId: string; continuityId: string; elapsedMs: number;
+  histories: {
+    name: string;
+    changes: { scene: number; kind: 'fact' | 'plan' | 'belief' | 'knowledge' | 'motive'; text: string }[];
+    warnings: { sceneIds: number[]; text: string }[];
+  }[];
+  arcs: { thread: number; setup: Phase; development: Phase; outcome: Phase }[];
+};
 export type StoryVariant = {
+  checks?: Check[];
   storyModels: StoryModels; narrativeId: string; elapsedMs: number; threadCount: number; recapCount: number;
 };
 export type SceneVariant = {
@@ -105,6 +120,7 @@ type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mo
   { sceneModels?: SceneModels };
 type AuditKey = Omit<SceneKey, 'sceneModels'> & { auditModels?: AuditModels };
 type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
+export type ContinuityKey = StoryKey & { narrativeId: string; continuityModels?: ContinuityModels };
 export type Scene = {
   title: string; summary: string; importance: 'high' | 'medium' | 'low';
   blocks: { text: string; eventIds: string[] }[];
@@ -170,6 +186,8 @@ export type Operations = {
   probeModel: [{ target: Target; vision: boolean }, { ok: true }];
   narrative: [StoryKey, { result: Narrative | null }];
   generateNarrative: [StoryKey, Attempt];
+  continuity: [ContinuityKey, { result: ContinuityReport | null }];
+  generateContinuity: [ContinuityKey, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
@@ -205,6 +223,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'scenesReady'; stage: 'scenes'; analysisId: string }
   | { event: 'auditReady'; stage: 'audit'; auditId: string }
   | { event: 'narrativeReady'; stage: 'narrative'; narrativeId: string }
+  | { event: 'continuityReady'; stage: 'continuity'; continuityId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

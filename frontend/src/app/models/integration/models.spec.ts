@@ -125,9 +125,11 @@ it('проверяет адрес и обе пробы, сохраняет ра�
   await change('Контекст', '65536');
   button('Назначить', root.querySelector('[aria-label="Сцены"]')!).click();
   button('Назначить', root.querySelector('[aria-label="Проверка хронологии"]')!).click();
+  button('Назначить', root.querySelector('[aria-label="История персонажей"]')!).click();
   button('Встроенная', root.querySelector('[aria-label="План"]')!).click();
   await ui.settle();
   const restored = new Profiles();
+  expect(restored.pick('states', 'arcs')).toEqual({ states: { ...target, model: 'alpha', context: 65536 }, arcs: target });
   expect(restored.pick('audit')).toEqual({ audit: { ...target, model: 'alpha', context: 65536 } });
   expect(restored.pick('blocks', 'scenes')).toEqual({ blocks: target, scenes: { ...target, model: 'alpha', context: 65536 } });
   expect(restored.pick('plan', 'recap')).toEqual({ recap: target });

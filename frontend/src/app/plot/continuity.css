@@ -1,0 +1,12 @@
+:host { display: block; overflow-wrap: anywhere; }
+.row { flex-wrap: wrap; justify-content: space-between; }
+button { max-width: 100%; }
+.checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .6rem; margin-bottom: .8rem; }
+.checks button { text-align: left; line-height: 1.45; }
+.checks small { display: block; margin-top: .4rem; }
+[aria-pressed=true] { border-color: #65e5c4; background: #203632; color: #74ebce; }
+.warning { color: #f8d59b; }
+article { background: #141a21; border-radius: .5rem; padding: .6rem 1rem; margin: .6rem 0; }
+article button { margin: .15rem; padding: .2rem .4rem; font-size: .85rem; color: #8ce2d1; }
+h3, p { margin: .6rem 0; }
+blockquote { border-left: 2px solid #47656c; padding-left: .9rem; margin: .7rem 0; }

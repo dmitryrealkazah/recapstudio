@@ -145,6 +145,186 @@ const comparison: SceneSource = {
   ],
 };
 
+const phase = { status: 'present', text: 'Встреча', sceneIds: [1], segmentIds: [] };
+const report = {
+  analysisId: 'v1', narrativeId: 'n1', continuityId: 'c1', elapsedMs: 3700,
+  histories: [{ name: 'Ира', warnings: [{ text: 'Откуда она знает?', sceneIds: [1] }],
+    changes: ['belief', 'plan', 'motive', 'fact', 'knowledge'].map(kind => ({ scene: 1, kind, text: kind })) }],
+  arcs: [{ thread: 1, setup: phase, development: { ...phase, status: 'uncertain' },
+    outcome: { status: 'gap', text: 'Не учли приветствие', sceneIds: [], segmentIds: ['s'] } }],
+};
+
+async function openChecks(saved = true) {
+  const checks = saved ? [
+    { continuityId: 'c1', continuityModels: {}, elapsedMs: 3700 },
+    { continuityId: 'c2', continuityModels: { states: target }, elapsedMs: 100 },
+  ] : undefined;
+  const variant = comparison.variants![1];
+  const ui = await setup([plain, { ...source, variants: [{ ...variant, sceneModels: {},
+    narratives: variant.narratives.map(n => ({ ...n, checks })) }] }]);
+  ui.reply(ui.calls('scenes')[0], { analysis });
+  await ui.settle();
+  ui.reply(ui.calls('narrative')[0], { result: story });
+  await ui.settle();
+  const toggle = () => ui.click(ui.root.querySelector<HTMLButtonElement>('app-continuity .toggle')!);
+  const checksUI = () => ui.root.querySelectorAll<HTMLButtonElement>('.checks button');
+  expect(ui.calls('continuity')).toHaveLength(0);
+  await toggle();
+  return { ...ui, toggle, checksUI };
+}
+
+// @verifies REQ-PLT-003
+// @verifies REQ-PLT-004
+it('показывает историю, предупреждение и пропуск с фразой, переходит к сцене', async () => {
+  const { root, calls, reply, click, settle, toggle } = await openChecks();
+  reply(calls('continuity')[0], { result: report });
+  await settle();
+  const panel = root.querySelector('app-continuity')!;
+  expect(panel.textContent).toMatch(/Ира.*Откуда она знает.*Предположение: belief.*План: plan.*Мотив: motive.*Факт: fact.*Знание: knowledge/s);
+  expect(panel.textContent).toMatch(/Друзья.*Завязка · Есть в сценах.*Развитие · Неясно.*Развязка · Возможный пропуск/s);
+  expect(panel.querySelector('blockquote')?.textContent).toContain('00:00:00.025 — 00:00:00.330');
+  expect(panel.querySelector('blockquote')?.textContent).toContain('Добрый день!');
+  await click(panel.querySelector<HTMLButtonElement>('article:last-child button')!);
+  expect(document.activeElement?.id).toBe('scene-1');
+  await toggle();
+  expect(panel.textContent).toContain('Возможных пропусков: 1 · Предупреждений: 1');
+  expect(panel.querySelector('article')).toBeNull();
+});
+
+// @verifies REQ-LLM-003
+// @verifies REQ-PLT-005
+it('открывает проверки без генерации, игнорирует поздние ответы после смены варианта, пересказа и источника', async () => {
+  const { checksUI, root, calls, reply, click, settle, toggle } = await openChecks();
+  await click(checksUI()[1]);
+  expect(calls('continuity')[1].params).toEqual({ ...key, analysisId: 'v1', narrativeId: 'n1', continuityModels: { states: target } });
+  reply(calls('continuity')[1], { result: { ...report, continuityId: 'c2', histories: [], elapsedMs: 100,
+    arcs: [{ ...report.arcs[0], outcome: { ...phase, status: 'open', text: 'Встретятся ли снова?' } }] } });
+  reply(calls('continuity')[0], { result: report });
+  await settle();
+  expect(root.textContent).toContain('Открытый финал');
+  expect(root.textContent).toContain('0.1 с · Персонажей: 0 · Линий: 1');
+  expect(root.textContent).not.toContain('Откуда она знает');
+  await click(checksUI()[0]);
+  await click(root.querySelectorAll<HTMLButtonElement>('[aria-label="Варианты пересказа"] button')[1]);
+  reply(calls('narrative')[1], { result: { ...story, narrativeId: 'n2' } });
+  await settle();
+  await toggle();
+  reply(calls('continuity')[2], { result: report });
+  await settle();
+  expect(root.textContent).not.toContain('Откуда она знает');
+  await click(root.querySelector<HTMLButtonElement>('.sources button')!);
+  reply(calls('continuity')[3], { result: { ...report, narrativeId: 'n2' } });
+  await settle();
+  expect(root.querySelector('app-continuity')).toBeNull();
+  expect(calls('generateContinuity')).toHaveLength(0);
+});
+
+// @verifies REQ-PLT-005
+it('блокирует правки и другие операции до остановки или чтения готового отчёта', async () => {
+  const { root, calls, reply, click, button, settle, emit, expand, checksUI } = await openChecks(false);
+  const start = 'Проверить персонажей и линии';
+  const run = { type: 'event', stage: 'continuity', runId: 'check' } as const;
+  await expand('Изменить сцену');
+  await click(start);
+  expect(calls('generateContinuity')[0].params).toEqual({ ...key, analysisId: 'v1', narrativeId: 'n1' });
+  reply(calls('generateContinuity')[0], { runId: run.runId });
+  emit({ ...run, event: 'progress', current: 1, total: 3 });
+  await settle();
+  expect(root.textContent).toContain('Проверка персонажей и линий · 1 из 3');
+  expect(root.querySelector<HTMLInputElement>('.card input')!.disabled).toBe(true);
+  expect(root.querySelector<HTMLButtonElement>('app-audit .toggle')!.disabled).toBe(true);
+  for (const label of [start, 'Пересказать заново', 'Модели', 'Обновить список']) expect(button(label).disabled).toBe(true);
+  await click('Остановить');
+  expect(calls('stop')[0].params).toEqual({ runId: run.runId });
+  reply(calls('stop')[0], { accepted: true });
+  emit({ ...run, event: 'stopped' });
+  await settle();
+  expect(root.textContent).toContain('Проверка остановлена');
+  await click(start);
+  reply(calls('generateContinuity')[1], { runId: 'again' });
+  emit({ ...run, event: 'continuityReady', continuityId: 'old' });
+  emit({ ...run, runId: 'again', event: 'continuityReady', continuityId: 'c1' });
+  await settle();
+  expect(calls('continuity')).toHaveLength(1);
+  expect(button('Модели').disabled).toBe(true);
+  reply(calls('continuity')[0], { result: report });
+  await settle();
+  expect(button('Модели').disabled).toBe(false);
+  expect(checksUI()[0].textContent).toContain('Сохранено · 3.7 с');
+  expect(root.textContent).toContain('Откуда она знает');
+  expect(button(start)).toBeUndefined();
+});
+
+// @verifies REQ-LLM-002
+// @verifies REQ-PLT-005
+it('передаёт оба назначения для исправленной хронологии и не публикует результат при ошибке', async () => {
+  const continuityModels = { states: target, arcs: { ...target, model: 'beta' } };
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({
+    assignments: { ...sceneModels, ...storyModels, ...continuityModels }, editor: target,
+  }) });
+  const { root, click, calls, settle, reply, emit, button } = await setup([
+    { ...comparison, originalId: 'original', auditModels: { audit: target } },
+  ]);
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  reply(calls('narrative')[0], { result: { ...story, narrativeId: 'n2' } });
+  await settle();
+  await click(root.querySelector<HTMLButtonElement>('app-continuity .toggle')!);
+  await click('Проверить персонажей и линии');
+  expect(calls('generateContinuity')[0].params).toEqual({
+    ...key, models, sceneModels, analysisId: 'v1', storyModels, narrativeId: 'n2', continuityModels,
+  });
+  reply(calls('generateContinuity')[0], { runId: 'check' });
+  emit({ type: 'event', stage: 'continuity', event: 'failed', runId: 'check',
+    error: { code: 'offline', stage: 'continuity', message: 'Сервер недоступен' } });
+  await settle();
+  expect(root.textContent).toContain('Сервер недоступен');
+  expect(root.textContent).toContain('Готовых проверок: 0');
+  expect(root.textContent).toContain('Они встретились.');
+  expect(button('Проверить персонажей и линии').disabled).toBe(false);
+  expect(calls('continuity')).toHaveLength(0);
+});
+
+// @verifies REQ-PLT-005
+it.each(['Сервер недоступен', 'Проверка остановлена'])('при выборе сохранённой проверки убирает только её прежнее сообщение: %s', async message => {
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ assignments: { arcs: target }, editor: target }) });
+  const { root, click, calls, settle, reply, emit, checksUI } = await openChecks();
+  await click('Проверить персонажей и линии');
+  const error = { code: 'offline', stage: 'continuity', message };
+  if (message === 'Сервер недоступен') {
+    emit({ type: 'response', requestId: calls('generateContinuity')[0].requestId, error });
+  } else {
+    reply(calls('generateContinuity')[0], { runId: 'check' });
+    emit({ type: 'event', stage: 'continuity', runId: 'check', event: 'stopped' });
+  }
+  await settle();
+  expect(root.textContent).toContain(message);
+  await click(checksUI()[0]);
+  reply(calls('continuity')[0], { result: report });
+  await settle();
+  expect(root.textContent).toContain('Откуда она знает');
+  expect(root.textContent).not.toContain(message);
+
+  await click('Пересказать заново');
+  emit({ type: 'response', requestId: calls('generateNarrative')[0].requestId,
+    error: { ...error, stage: 'narrative', message: 'Не удалось создать пересказ' } });
+  await settle();
+  await click(checksUI()[1]);
+  expect(root.textContent).toContain('Не удалось создать пересказ');
+});
+
+// @verifies REQ-PLT-005
+it.each([{ narrativeId: 'n2' }, { analysisId: 'wrong' }, { continuityId: 'changed' },
+  { arcs: [{ ...report.arcs[0], outcome: { ...phase, status: 'open', sceneIds: [] } }] },
+  { arcs: [{ ...report.arcs[0], outcome: { ...phase, segmentIds: ['unknown'] } }] },
+])('не показывает несогласованную проверку %j', async patch => {
+  const { root, reply, calls, settle } = await openChecks();
+  reply(calls('continuity')[0], { result: { ...report, ...patch } });
+  await settle();
+  expect(root.textContent).toContain('Проверка не соответствует пересказу');
+  expect(root.textContent).not.toContain('Откуда она знает');
+});
+
 // @verifies REQ-AUDIT-004
 it.each(['v2', 'v1'])('после сохранения решений перечитывает изменённые данные другого экземпляра: разбор %s', async analysisId => {
   const snapshot = (version: string, narrativeId: string, auditId: string): SceneSource => ({
