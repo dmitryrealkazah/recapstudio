@@ -103,7 +103,8 @@ def test_corrupt_response_is_bounded(content: str) -> None:
 # @verifies REQ-SCN-001
 def test_cancel_after_block_before_cards() -> None:
     stop = Event()
-    content = json.dumps({"join": False, "groups": [{"end": 2, "text": "Отъезд"}]})
+    # Два соседних кадра одного отъезда переданы как одна запись.
+    content = json.dumps({"join": False, "groups": [{"end": 1, "text": "Отъезд"}]})
     reply = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
 
     def progress(done: int, total: int) -> None:

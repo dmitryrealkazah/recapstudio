@@ -314,11 +314,75 @@ def test_duplicate_event_and_incomplete_card_coverage() -> None:
 
 
 # @verifies REQ-SCN-002
+def test_identical_multiframe_events_use_one_input() -> None:
+    dialogue, transcript = _sources("characters", 1)
+    first = dialogue["events"][0]
+    first["frames"] = [
+        {"frameId": "F1", "timeMs": 1000},
+        {"frameId": "F2", "timeMs": 2000},
+    ]
+    dialogue["events"].append(StoryEvent(**{**first, "eventId": "e1"}))
+    replies = [
+        _reply(False, {"end": 1, "text": "Просьба закрыть дверь."}),
+        _reply(False, {**_CARD, "end": 1}),
+    ]
+    with patch.object(Server, "chat", side_effect=replies) as chat:
+        scenes = generate_scenes(dialogue, transcript, Event(), Mock())
+    user = chat.call_args_list[0].args[0]["messages"][1]
+    assert len(json.loads(user["content"])["items"]) == 1
+    assert scenes[0]["blocks"][0]["eventIds"] == ["e0", "e1"]
+
+
+# @verifies REQ-SCN-002
+def test_nearby_views_keep_first_speech_and_all_source_ids() -> None:
+    dialogue, transcript = _sources("characters", 9)
+    events = dialogue["events"]
+    for i, event in enumerate(events):
+        event["text"] = "Человек просит закрыть дверь."
+        event["frames"] = [
+            {"frameId": f"F{i}", "timeMs": i * 2000 + (1001 if i >= 6 else 0)}
+        ]
+        if i >= 5:
+            # Совпадение имени не делает двух людей одним персонажем.
+            event["characters"] = [{"id": "P002", "name": "Иван"}]
+    events[2]["segmentIds"] = ["s0"]
+    # У s4 тот же текст, но другая ссылка. У следующего события другой человек.
+    events[6]["segmentIds"] = []
+    events[7]["segmentIds"] = ["s6"]
+    events[8]["segmentIds"] = []
+    events[8]["text"] = "Звучит просьба затворить дверь."
+    advances = []
+    replies = [
+        _reply(
+            False, *[{"end": n, "text": "Просьба закрыть дверь."} for n in range(1, 7)]
+        ),
+        _reply(False, {**_CARD, "end": 6}),
+    ]
+    with patch.object(Server, "chat", side_effect=replies) as chat:
+        scenes = generate_scenes(
+            dialogue, transcript, Event(), lambda n, t: advances.append((n, t))
+        )
+    system, user = chat.call_args_list[0].args[0]["messages"]
+    assert "перефразирует то же сообщение" in system["content"]
+    items = json.loads(user["content"])["items"]
+    assert len(items) == 6 and items[0]["speech"] == [transcript["segments"][0]["text"]]
+    assert [b["eventIds"] for b in scenes[0]["blocks"]] == [
+        ["e0", "e1", "e2", "e3"],
+        ["e4"],
+        ["e5"],
+        ["e6"],
+        ["e7"],
+        ["e8"],
+    ]
+    assert advances == [(0, 18), (9, 18), (18, 18)]
+
+
+# @verifies REQ-SCN-002
 # @verifies REQ-SCN-003
 def test_long_chronology_joins_across_both_request_boundaries() -> None:
     dialogue, transcript = _sources("characters", 703)
     # Последнее описание и следующее за ним сняты с разных ракурсов.
-    dialogue["events"][20]["text"] = "Дверь закрылась."
+    dialogue["events"][20]["text"] = "Дверь захлопнулась."
     dialogue["events"][20]["segmentIds"] = []
     counts = {"blocks": 0, "scenes": 0}
     advances = []
@@ -339,11 +403,16 @@ def test_long_chronology_joins_across_both_request_boundaries() -> None:
             assert user["previous"] and user["tail"]["text"]
         if stage == "blocks":
             if join:
-                assert user["tail"]["text"] == items[0]["text"] == "Дверь закрылась."
+                assert user["tail"]["text"] == "Дверь закрылась."
+                assert items[0]["text"] == "Дверь захлопнулась."
             return _reply(
                 join, *[{"end": item["n"], "text": item["text"]} for item in items]
             )
-        assert "месту, времени" in body["messages"][0]["content"]
+        system = body["messages"][0]["content"]
+        assert "месту, времени" in system and "непрерывный разговор" in system
+        assert "Повтор описания не доказывает повтор действия" in system
+        if counts[stage] == 1:
+            assert len(items) == 24
         return _reply(join, {**_CARD, "end": len(items)})
 
     with (

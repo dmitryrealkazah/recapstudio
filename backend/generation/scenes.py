@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Literal, TypedDict, cast
 
-from backend.contracts.generation import Dialogue, Transcript
+from backend.contracts.generation import Dialogue, StoryEvent, Transcript
 from backend.generation.dialogue import _PROFILE, Json, _unique
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
 
@@ -93,6 +93,8 @@ _BLOCKS = """Составь подробные смысловые блоки, а
 каждый отдельный факт. При расхождении в содержании речи приоритет у фраз speech,
 а не у описания. visible — люди в кадре, не указание на говорящего.
 Объединяй только повторы и разные ракурсы одного действия или сообщения.
+Если соседнее описание перефразирует то же сообщение без новой фразы,
+включи его в тот же блок. Повтор описания не доказывает повтор действия или слов.
 Новое сообщение, смена действия или говорящего, признание, решение, результат —
 начни новый блок, даже если место, тема и люди те же. Не заменяй важную фразу
 фоновым движением. Если в одном событии несколько фактов, передай их все.
@@ -106,7 +108,10 @@ join=true только для повтора или уточнения того 
 
 # @requirement REQ-SCN-003
 _SCENES = """Объедини блоки в сцены по месту, времени и развитию действия.
-Смена ракурса сама по себе не заканчивает сцену. Дай каждой сцене короткое название
+Один непрерывный разговор обычно составляет одну сцену. Не дроби его по смене
+говорящего, темы, жеста или ракурса. Не выделяй отдельную реплику без смены ситуации.
+Повтор описания не доказывает повтор действия: не утверждай, что слова или действия
+повторялись, без прямого подтверждения. Дай каждой сцене короткое название
 title, описание происходящего и наблюдаемого результата summary и значимость
 для сюжета importance: high, medium или low. Не теряй признания, решения и их исход.
 Отдели позднейший итог или эпилог от разговора. Не приписывай сообщение рассказчика
@@ -240,7 +245,7 @@ def _group(
     while start < len(items):
         previous = result[-1].fields if result else None
         tail = items[start - 1] if start else None
-        size = min(12 if cards else 20, len(items) - start)
+        size = min(24 if cards else 20, len(items) - start)
         retry = False
         # Длинное событие T35 может включать речь из нескольких запросов.
         # Учитываем его в покрытии и прогрессе только после последней части.
@@ -369,6 +374,28 @@ def _group(
     return result
 
 
+# @requirement REQ-SCN-002
+def _duplicate(first: StoryEvent, previous: StoryEvent, event: StoryEvent) -> bool:
+    if first["text"] != event["text"]:
+        return False
+    if event["segmentIds"] and event["segmentIds"] != first["segmentIds"]:
+        return False
+    if {c["id"] for c in first.get("characters", [])} != {
+        c["id"] for c in event.get("characters", [])
+    }:
+        return False
+    before = previous.get("frames", [])
+    after = event.get("frames", [])
+    if not before or not after:
+        return not before and not after and first["segmentIds"] == event["segmentIds"]
+    if {(f["frameId"], f["timeMs"]) for f in before} == {
+        (f["frameId"], f["timeMs"]) for f in after
+    }:
+        return True
+    gap = min(f["timeMs"] for f in after) - max(f["timeMs"] for f in before)
+    return 0 <= gap <= 3000
+
+
 # @requirement REQ-SCN-001
 def _sources(
     dialogue: Dialogue, transcript: Transcript, stop: Event
@@ -378,8 +405,13 @@ def _sources(
     segments = {segment["segmentId"]: segment for segment in transcript["segments"]}
     items: list[Json] = []
     ends = [0]  # После n входов Qwen обработано ends[n] исходных событий.
-    for index, event in enumerate(dialogue["events"], 1):
+    events = dialogue["events"]
+    for index, event in enumerate(events, 1):
         _check(stop)
+        # Речь сверяем с началом цепочки, а расстояние — с последним кадром.
+        if items and _duplicate(events[ends[-2]], events[index - 2], event):
+            ends[-1] = index
+            continue
         try:
             speech = [segments[key] for key in event["segmentIds"]]
         except KeyError:
@@ -392,13 +424,8 @@ def _sources(
             item["timeMs"] = min(times)
         if event.get("characters"):
             item["visible"] = [c["name"] for c in event["characters"] if c["name"]]
-        # Полный повтор в тот же момент показываем один раз. Разные моменты
-        # и ракурсы оставляем модели: похожий текст не гарантирует одно действие.
-        if items and items[-1] == item:
-            ends[-1] = index
-        else:
-            items.append(item)
-            ends.append(index)
+        items.append(item)
+        ends.append(index)
     return items, ends
 
 
