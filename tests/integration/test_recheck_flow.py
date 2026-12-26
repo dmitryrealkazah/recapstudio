@@ -33,6 +33,7 @@ def _reply(*, compare: bool = False, **fields: object) -> Json:
     result: Json = {
         "status": "uncertain",
         "answer": "Надпись не читается.",
+        "fact": "",
         "speaker": "",
         "addressee": "",
         "subject": "",
@@ -45,10 +46,7 @@ def _reply(*, compare: bool = False, **fields: object) -> Json:
     if compare:
         result = {
             "status": "uncertain",
-            "level": "",
-            "correction": "",
-            "eventIds": ["e2"],
-            "sceneIds": [],
+            "claimKey": "event:e2",
         }
     result.update(fields)
     return {
@@ -127,6 +125,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
             _reply(
                 status="confirmed",
                 answer="Виден красный прямоугольник.",
+                fact="Виден красный прямоугольник.",
                 frameIds=["f75"],
             ),
             _reply(compare=True, status="confirmed", segmentIds=[]),
@@ -135,7 +134,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         first, second = chat.call_args_list
         parts = first.args[0]["messages"][1]["content"]
         data = json.loads(parts[0]["text"])
-        assert data["speech"] == []
+        assert data["speech"] == ""
         assert "events" not in data and "Виден документ" not in parts[0]["text"]
         properties = first.args[0]["response_format"]["json_schema"]["schema"][
             "properties"
@@ -181,7 +180,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         visual, matching = chat.call_args_list[-2:]
         assert "Группа крови" not in visual.args[0]["messages"][1]["content"][0]["text"]
         versions = json.loads(matching.args[0]["messages"][1]["content"])
-        assert versions["speech"] == speech["segments"] and versions[
+        assert versions["speech"] == "s1: Группа крови II." and versions[
             "targetSegmentIds"
         ] == ["s1"]
         assert versions["primary"]["status"] == "uncertain"
@@ -234,7 +233,10 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         332: "У нас с Аллой",
         333: "будет ребёнок.",
         341: "Он откладывал встречу с Олей.",
-        345: "С Олей.",
+        342: "Он не знал, как сказать",
+        343: "что придётся",
+        344: "расстаться",
+        345: "с Олей.",
         346: "Она",
         347: "Что?",
         348: "Она беременна.",
@@ -262,7 +264,7 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             {
                 "eventId": "e2",
                 "text": "Он уверен, что Оля беременна.",
-                "segmentIds": ["s348"],
+                "segmentIds": ["s345", "s348"],
             },
         ],
     )
@@ -313,7 +315,7 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             alternatives=["Алла: ждут ребёнка.", "Оля: упомянута перед местоимением."],
             segmentIds=["s332", "s333", "s345", "s348"],
         )
-        chat.side_effect = [observation, _reply(compare=True, sceneIds=[1, 2, 6])]
+        chat.side_effect = [observation, _reply(compare=True, claimKey="warning:1:1")]
         result = generate_recheck(
             project,
             story,
@@ -331,8 +333,14 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         admit.assert_not_called()
         initial, matched = chat.call_args_list
         source = json.loads(initial.args[0]["messages"][1]["content"])
-        assert source["targetSegmentIds"] == ["s348"]
-        assert source["speech"][-18:] == speech["segments"][-18:]
+        assert "targetSegmentIds" not in source
+        continuous = "\n".join(
+            f"{s['segmentId']}: {s['text']}" for s in speech["segments"][-18:]
+        )
+        assert source["speech"].endswith(
+            continuous.replace("s345:", "→ s345:").replace("s348:", "→ s348:")
+        )
+        assert "startMs" not in source["speech"] and "endMs" not in source["speech"]
         assert not source.keys() & {
             "events",
             "scenes",
@@ -345,21 +353,24 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         request = matched.args[0]
         assert request["response_format"]["json_schema"]["strict"]
         properties = request["response_format"]["json_schema"]["schema"]["properties"]
-        assert properties["sceneIds"]["items"]["enum"] == [1, 2, 3, 6]
         data = json.loads(request["messages"][1]["content"])
-        assert data["sceneId"] == 2 and data["scenes"][1]["title"] == "Встреча"
-        assert data["histories"][0]["changes"] == changes
-        assert data["histories"][0]["warnings"] == warnings
-        assert [s["sceneId"] for s in data["scenes"]] == [1, 2, 3, 6]
-        assert data["scenes"][-1]["summary"] == "Признание"
-        assert result["sceneIds"] == [1, 2, 6]
-        assert data["recap"] == ["Пересказ разговора."]
-        assert data["speech"][-18:] == speech["segments"][-18:]
-        assert data["speech"][0]["segmentId"] != "s300"
+        claims = data["claims"]
+        assert properties["claimKey"]["enum"] == ["", *claims]
+        assert data["sceneId"] == 2 and claims["title:2"]["text"] == "Встреча"
+        assert claims["history:1:1"]["kind"] == "belief"
+        assert claims["history:1:2"]["text"] == changes[1]["text"]
+        assert claims["warning:1:1"]["text"] == warnings[0]["text"]
+        assert "summary:4" not in claims and claims["summary:6"]["text"] == "Признание"
+        assert result["sceneIds"] == [2, 6]
+        assert (
+            claims["recap:1"]["text"] == "Пересказ разговора."
+            and "recap:2" not in claims
+        )
+        assert data["speech"].endswith(continuous) and "s300:" not in data["speech"]
         assert result["frames"] == [] and result["speaker"] == ""
         assert result["status"] == "uncertain" and len(result["alternatives"]) == 2
         assert result["knowledge"] == "Подозрение, не знание до признания."
-        invalid = _reply(compare=True, sceneIds=[4])
+        invalid = _reply(compare=True, claimKey="summary:4")
         chat.side_effect = [observation, invalid, invalid]
         with pytest.raises(ServerError, match="ссылки"):
             generate_recheck(
@@ -468,19 +479,20 @@ def test_unlinked_previous_phrase_in_epilogue(
             _reply(
                 status="confirmed",
                 answer="Им — матери и новорождённому.",
+                fact=correct,
                 segmentIds=["s99"],
             ),
             _reply(
                 status="confirmed",
                 answer="Им — матери и новорождённому.",
+                fact=correct,
                 actor="Соседи",
                 segmentIds=["s1", "s2"],
             ),
             _reply(
                 compare=True,
                 status="conflict",
-                level="Сюжетная линия 2",
-                correction=correct,
+                claimKey="thread:2",
             ),
         ]
         result = generate_recheck(
@@ -504,17 +516,20 @@ def test_unlinked_previous_phrase_in_epilogue(
             <= _Budget().available
         )
         data = json.loads(user["content"])
-        assert data["speech"] == speech["segments"]
-        assert data["recap"] == [correct]
-        (thread,) = data["threads"]
-        assert thread["thread"] == 2 and thread["title"] == "Семья"
+        assert (
+            data["speech"] == "s1: Мать и новорождённый дома.\ns2: Им помогают соседи."
+        )
+        claims = data["claims"]
+        assert claims["recap:1"]["text"] == correct
+        thread = claims["thread:2"]
+        assert "thread:1" not in claims and "Семья" in thread["label"]
         assert thread["text"].endswith(wrong)
         assert ("…" in thread["text"]) == long_context
-        assert [(a["thread"], a["stage"], a["text"]) for a in data["arcs"]] == [
-            (2, "development", "Кто помог?"),
-            (2, "outcome", "Кому помогают?"),
-        ]
-        assert result["level"] == "Сюжетная линия 2" and result["correction"] == correct
+        assert claims["arc:2:development"]["text"] == "Кто помог?"
+        assert claims["arc:2:outcome"]["text"] == "Кому помогают?"
+        assert "arc:2:setup" not in claims
+        assert "Сюжетная линия №2" in result["level"] and wrong in result["level"]
+        assert result["correction"] == correct
         assert result["actor"] == "Соседи" and result["segmentIds"] == ["s1", "s2"]
         assert (result["startMs"], result["endMs"]) == (510, 900)
 
@@ -542,6 +557,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
     primary = _reply(
         status="confirmed",
         answer="Сын спрашивает мать. По её словам, угрожала Алла.",
+        fact="Сын спрашивает мать об угрозах Аллы.",
         speaker="Сын",
         addressee="Мать",
         actor="Алла",
@@ -553,15 +569,19 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
             primary,
-            _reply(compare=True, status="confirmed", sceneIds=[1]),
+            _reply(compare=True, status="confirmed", claimKey="title:1"),
             malformed,
             primary,
             _reply(
                 compare=True,
                 status="conflict",
-                sceneIds=[1],
-                level="Заголовок и пересказ",
-                correction=right,
+                claimKey="title:1",
+                correction="Мать спрашивает сына об угрозах отца Аллы.",
+            ),
+            _reply(
+                compare=True,
+                status="conflict",
+                claimKey="title:1",
             ),
         ]
         answers = []
@@ -577,7 +597,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                     story,
                     speech,
                     "e2",
-                    "Кто кого спрашивает и кто угрожал?",
+                    "Кто кого спрашивает и кто угрожал? Верен ли заголовок сцены?",
                     False,
                     None,
                     {"scenes": [scene]},
@@ -587,19 +607,114 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                     Mock(),
                 )
             )
-        first, good, repeated, retry, bad = chat.call_args_list
+        first, good, repeated, retry, reversed_roles, bad = chat.call_args_list
+        assert reversed_roles.args[0]["messages"][1] == bad.args[0]["messages"][1]
+        assert "Ответ неверен" in bad.args[0]["messages"][0]["content"]
         assert first == repeated
         assert retry.args[0]["messages"][1] == first.args[0]["messages"][1]
         assert "отец Аллы" not in first.args[0]["messages"][1]["content"]
         a = json.loads(good.args[0]["messages"][1]["content"])
         b = json.loads(bad.args[0]["messages"][1]["content"])
         assert a["primary"] == b["primary"] and b["primary"]["actor"] == "Алла"
-        assert a["recap"] == [right] and b["recap"] == [wrong]
+        assert (
+            a["claims"]["recap:1"]["text"] == right
+            and b["claims"]["recap:1"]["text"] == wrong
+        )
         assert [r["status"] for r in answers] == ["confirmed", "conflict"]
-        assert answers[1]["correction"] == right
+        assert answers[1]["level"] == f"Заголовок сцены №1: «{wrong}»"
+        assert answers[1]["correction"] == "Сын спрашивает мать об угрозах Аллы."
         for result in answers:
             assert (result["speaker"], result["addressee"], result["actor"]) == (
                 "Сын",
                 "Мать",
                 "Алла",
             )
+
+
+# @verifies REQ-REV-002
+def test_document_heading_resolution_at_64k(tmp_path: Path) -> None:
+    film = tmp_path / "Бланк.mkv"
+    page = np.full((720, 1280, 3), 255, dtype=np.uint8)
+    cv2.putText(page, "REPORT", (560, 360), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+    ffmpeg(
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        "1280x720",
+        "-framerate",
+        "25",
+        "-i",
+        "-",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        str(film),
+        data=page.tobytes() * 8,
+    )
+    project = create_project(tmp_path, Draft("Серия", 5, film))
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {
+                "eventId": "e2",
+                "text": "Виден документ.",
+                "segmentIds": [],
+                "frames": [{"frameId": "f4", "timeMs": 160}],
+            }
+        ],
+    )
+    for context, side in ((32768, 512), (65536, 1024), (131072, 1024)):
+        target = Target(
+            baseUrl="http://127.0.0.1:8080/v1",
+            model="test",
+            context=context,
+            reasoning="off",
+        )
+        with patch("backend.generation.recheck.connect") as connect:
+            chat = connect.return_value.__enter__.return_value.chat
+            chat.side_effect = [
+                _reply(frameIds=["f4"]),
+                _reply(compare=True, segmentIds=[]),
+            ]
+            result = generate_recheck(
+                project,
+                story,
+                _speech(),
+                "e2",
+                "Что за документ?",
+                True,
+                target,
+                None,
+                None,
+                None,
+                Event(),
+                Mock(),
+            )
+            request = chat.call_args_list[0].args[0]
+            system, user = request["messages"]
+            assert "дословно прочти заголовок" in system["content"]
+            parts = user["content"]
+            sources = json.loads(parts[0]["text"])
+            index = next(
+                i for i, f in enumerate(sources["frames"]) if f["frameId"] == "f4"
+            )
+            png = b64decode(parts[2 + 2 * index]["image_url"]["url"].split(",")[1])
+            image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+            assert image is not None and image.shape[1] == side
+            # Проверяем растр заголовка в реальном PNG запроса, не результат OCR заглушки.
+            ref = cv2.resize(page, (side, image.shape[0]), interpolation=cv2.INTER_AREA)
+            crop = np.s_[
+                image.shape[0] // 2 - 24 : image.shape[0] // 2 + 4,
+                side // 2 - 80 : side // 2 + 80,
+            ]
+            assert image[crop].min() < 80
+            assert (
+                cv2.matchTemplate(image[crop], ref[crop], cv2.TM_CCOEFF_NORMED)[0, 0]
+                > 0.95
+            )
+            assert result["status"] == "uncertain" and not result["correction"]

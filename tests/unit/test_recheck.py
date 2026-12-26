@@ -1,13 +1,17 @@
 import json
+from base64 import b64decode, b64encode
+from struct import unpack
 from threading import Event
 from unittest.mock import Mock, patch
 
+import cv2
+import numpy as np
 import pytest
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json
 from backend.generation.recheck import generate_recheck
-from backend.generation.recheck_frames import _positions
+from backend.generation.recheck_frames import _positions, previews
 from backend.inference.server import Cancelled, ServerError
 from backend.project import ProjectFile
 
@@ -46,6 +50,7 @@ def _check(
     answer: Json = {
         "status": "uncertain" if uncertain else "confirmed",
         "answer": "Беременна Лена, не Катя.",
+        "fact": "" if uncertain else "Кате сообщили о беременности Лены.",
         "speaker": "",
         "addressee": "Катя",
         "subject": "Лена",
@@ -57,10 +62,7 @@ def _check(
     }
     review: Json = {
         "status": "conflict",
-        "level": "событие",
-        "correction": "Кате сообщили о беременности Лены.",
-        "eventIds": ["e1"],
-        "sceneIds": [],
+        "claimKey": "event:e1",
     }
     attempts = 0
 
@@ -107,24 +109,29 @@ def test_addressee_is_not_subject() -> None:
     result = _check({}, Event(), calls=calls)
     first, second = calls
     sources = json.loads(first["messages"][1]["content"])
-    assert sources["targetSegmentIds"] == ["s1"] and "events" not in sources
     assert (
-        json.loads(second["messages"][1]["content"])["events"][0]["text"]
+        sources["speech"] == "→ s1: Катя, Лена беременна." and "events" not in sources
+    )
+    assert (
+        json.loads(second["messages"][1]["content"])["claims"]["event:e1"]["text"]
         == "Катя беременна."
     )
     schema = first["response_format"]["json_schema"]["schema"]["properties"]
     assert schema["frameIds"]["maxItems"] == 0
     assert schema["segmentIds"]["items"]["enum"] == ["s1"]
     versions = second["response_format"]["json_schema"]["schema"]["properties"]
-    assert versions["eventIds"]["items"]["enum"] == ["e1"]
-    assert versions["sceneIds"]["maxItems"] == 0
+    assert versions.keys() == {"claimKey", "status"}
+    assert versions["claimKey"]["enum"] == ["", "event:e1"]
     assert (result["addressee"], result["subject"], result["speaker"]) == (
         "Катя",
         "Лена",
         "",
     )
-    assert result["level"] == "событие" and result["segmentIds"] == ["s1"]
+    assert result["level"] == "Событие e1: «Катя беременна.»" and result[
+        "segmentIds"
+    ] == ["s1"]
     assert result["correction"] == "Кате сообщили о беременности Лены."
+    assert "fact" not in result and "claimKey" not in result
 
 
 # @verifies REQ-REV-003
@@ -135,11 +142,13 @@ def test_addressee_is_not_subject() -> None:
         ({"segmentIds": ["s2"]}, False),
         ({"frameIds": ["f1"]}, False),
         ({"eventIds": ["e2"]}, True),
-        ({"eventIds": []}, True),
-        ({"sceneIds": [1]}, True),
+        ({"claimKey": ""}, True),
+        ({"claimKey": "title:9"}, True),
+        ({"claimKey": "event:e2"}, True),
         ({"segmentIds": ["s1", "s1"]}, False),
-        ({"status": "uncertain"}, True),
-        ({"correction": " "}, True),
+        ({"fact": ""}, False),
+        ({"fact": "primary.actor"}, False),
+        ({"correction": "Катя беременна."}, True),
         ({"level": ""}, True),
         ({"answer": None}, False),
         ({"frames": []}, False),
@@ -162,7 +171,7 @@ def test_reject_unfounded_or_invalid_correction(fields: Json, compare: bool) -> 
     [
         ({"speaker": "P034"}, False),
         ({"segmentIds": ["s99"]}, False),
-        ({"sceneIds": ["e1"]}, True),
+        ({"claimKey": "event:e2"}, True),
     ],
 )
 def test_retry_only_invalid_stage(fields: Json, compare: bool) -> None:
@@ -206,3 +215,44 @@ def test_bounded_sampling_and_close_anchors() -> None:
     assert _positions(1, 1, {1}, 5) == [1]
     original = set(range(0, 100, 2))
     assert set(_positions(0, 98, original, 5)) - original
+
+
+# @verifies REQ-REV-002
+def test_large_png_batch_reduced_for_ipc_without_changing_refs() -> None:
+    pixels = np.random.default_rng(42).integers(
+        256, size=(576, 1024, 3), dtype=np.uint8
+    )
+    ok, image = cv2.imencode(".png", pixels)
+    assert ok
+    png = b64encode(image.tobytes()).decode("ascii")
+    frames: list[Json] = [
+        {"frameId": f"f{i}", "timeMs": i * 40, "original": i == 0, "png": png}
+        for i in range(6)
+    ]
+    small = previews(frames, Event())
+    assert len(small) == len(frames)
+    assert sum(len(f["png"]) for f in small) < 12 * 1024**2
+    for full, preview in zip(frames, small, strict=True):
+        assert {**preview, "png": png} == full
+        assert unpack(">II", b64decode(preview["png"])[16:24]) == (512, 288)
+
+
+# @verifies REQ-REV-002
+def test_square_png_overhead_exceeds_base64_limit_at_512px() -> None:
+    rng = np.random.default_rng(42)
+    frames: list[Json] = []
+    for i in range(12):
+        pixels = rng.integers(256, size=(512, 512, 3), dtype=np.uint8)
+        ok, image = cv2.imencode(".png", pixels)
+        assert ok
+        frames.append(
+            {"frameId": f"f{i}", "png": b64encode(image.tobytes()).decode("ascii")}
+        )
+    limit = 12 * 1024**2
+    assert sum(len(f["png"]) for f in frames) > limit
+    small = previews(frames, Event())
+    assert sum(len(f["png"]) for f in small) <= limit
+    assert [f["frameId"] for f in small] == [f["frameId"] for f in frames]
+    for frame in small:
+        width, height = unpack(">II", b64decode(frame["png"])[16:24])
+        assert 0 < width == height < 512

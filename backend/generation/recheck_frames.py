@@ -1,6 +1,6 @@
 """Локальная выборка по PTS события, без повторного поиска планов."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from bisect import bisect_left
 from contextlib import closing
 from itertools import pairwise
@@ -58,6 +58,7 @@ def extract(
     end: int,
     faces: characters.Annotations,
     stop: Event,
+    long_side: int = 512,
 ) -> tuple[int, int, list[Json]]:
     video = admit(project, stop)
     count = len(video.pts)
@@ -90,7 +91,12 @@ def extract(
             continue
         _check(stop)
         with closing(
-            decode(video, positions[begin:index], 512, checkpoint=lambda: _check(stop))
+            decode(
+                video,
+                positions[begin:index],
+                long_side,
+                checkpoint=lambda: _check(stop),
+            )
         ) as decoded:
             for i, png in decoded:
                 _check(stop)
@@ -107,3 +113,43 @@ def extract(
     assert project.draft.film is not None
     _check_film(project.draft.film, video)
     return start, end, frames
+
+
+def previews(frames: list[Json], stop: Event) -> list[Json]:
+    # Ограничиваем именно сумму строк base64: у PNG даже при 512 px есть
+    # накладные расходы. Каждый раз уменьшаем исходные кадры, не их копии.
+    limit = 12 * 1024**2
+    side = _PROFILE.image_long_side_px
+    result = frames
+    while sum(len(f["png"]) for f in result) > limit:
+        _check(stop)
+        if side < 1:
+            raise ValueError("Кадры проверки превышают допустимый размер для показа.")
+        result = _resize(frames, side, stop)
+        side = side * 9 // 10
+    return result
+
+
+def _resize(frames: list[Json], side: int, stop: Event) -> list[Json]:
+    import cv2
+    import numpy as np
+
+    result: list[Json] = []
+    for frame in frames:
+        _check(stop)
+        raw = np.frombuffer(b64decode(frame["png"]), np.uint8)
+        image = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("Не удалось прочитать кадр проверки.")
+        scale = side / max(image.shape[:2])
+        if scale >= 1:
+            result.append(frame)
+            continue
+        height, width = image.shape[:2]
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        small = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+        ok, png = cv2.imencode(".png", small)
+        if not ok:
+            raise ValueError("Не удалось подготовить кадр для показа.")
+        result.append({**frame, "png": b64encode(png.tobytes()).decode("ascii")})
+    return result
