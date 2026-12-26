@@ -72,6 +72,51 @@ def test_original_positions_and_region(tmp_path: Path) -> None:
 
 
 # @verifies REQ-FACT-005
+def test_fine_print_survives_sharper_wide_shot(tmp_path: Path) -> None:
+    film = tmp_path / "Два плана.mkv"
+    wide = np.full((360, 640), 35, np.uint8)
+    wide[:, ::4] = 255
+    page = np.full_like(wide, 215)
+    page[:, :200:6] = 165
+    for i in range(5):
+        cv2.putText(
+            page, "FORM 123456", (405, 140 + i * 20), 0, 0.6, 125, 1, cv2.LINE_AA
+        )
+    ffmpeg(
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-s",
+        "640x360",
+        "-r",
+        "25",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "0",
+        str(film),
+        data=wide.tobytes() * 8 + page.tobytes() * 4,
+    )
+    project = create_project(tmp_path, Draft("Серия", 5, film))
+    frames: list[Json] = [{"frameId": f"f{i}", "timeMs": i * 40} for i in range(12)]
+    # В ручной области нет текста: менее резкий план должен остаться и без этой подсказки.
+    manual: Json = {"x": 0, "y": 0.25, "width": 0.25, "height": 0.5}
+    for region in (None, manual):
+        with patch("backend.generation.detail.recognize", return_value=[""] * 3):
+            crops = inspect_detail(project, frames, region, Event())["crops"]
+        assert len({c["frameId"] for c in crops}) == 3
+        assert any(c["timeMs"] < 320 for c in crops)
+        assert any(c["timeMs"] >= 320 for c in crops)
+        if region is None:
+            assert crops[0]["timeMs"] >= 320 and crops[0]["x"] > 0.35
+        else:
+            assert all(manual.items() <= c.items() for c in crops)
+
+
+# @verifies REQ-FACT-005
 @pytest.mark.skipif(os.name != "nt", reason="Требуется Windows OCR с ru или en-US")
 def test_windows_ocr_digits() -> None:
     image = np.full((220, 720, 3), 255, np.uint8)

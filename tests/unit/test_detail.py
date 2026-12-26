@@ -49,13 +49,34 @@ def test_bounds(fields: Json) -> None:
 def test_pixel_boundaries_on_both_axes(start: float) -> None:
     png = cv2.imencode(".png", np.zeros((360, 640, 3), np.uint8))[1].tobytes()
     region: Json = {"x": start, "y": start, "width": 0.2, "height": 0.2}
-    _, bounds, _ = _crop(png, region)
+    bounds = _crop(png, region).bounds
     assert bounds == {
         "x": 64 / 640,
         "y": 36 / 360,
         "width": 128 / 640,
         "height": 72 / 360,
     }
+
+
+# @verifies REQ-FACT-005
+@pytest.mark.parametrize("angle", [-35, 0, 30])
+def test_auto_prefers_parallel_lines_over_sharp_stripes(angle: int) -> None:
+    gray = np.full((360, 640), 200, np.uint8)
+    gray[:, :220:4] = 0
+    fallback = _crop(cv2.imencode(".png", gray)[1].tobytes(), None)
+    assert not fallback.printed and fallback.bounds["x"] == 0
+    page = gray[:, 320:].copy()
+    for i in range(4):
+        cv2.putText(
+            page, "TEXT 456789", (100, 145 + i * 19), 0, 0.53, 120, 1, cv2.LINE_AA
+        )
+    gray[:, 320:] = cv2.warpAffine(
+        page, cv2.getRotationMatrix2D((160, 165), angle, 1), (320, 360), borderValue=200
+    )
+    crop = _crop(cv2.imencode(".png", gray)[1].tobytes(), None)
+    assert crop.printed
+    assert crop.bounds["x"] * 640 >= 240
+    assert 95 <= crop.bounds["y"] * 360 + 90 <= 235
 
 
 # @verifies REQ-FACT-005
