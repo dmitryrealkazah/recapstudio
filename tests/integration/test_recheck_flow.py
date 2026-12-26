@@ -29,7 +29,7 @@ def _speech() -> Transcript:
     )
 
 
-def _reply(**fields: object) -> Json:
+def _reply(*, compare: bool = False, **fields: object) -> Json:
     result: Json = {
         "status": "uncertain",
         "answer": "Надпись не читается.",
@@ -38,14 +38,18 @@ def _reply(**fields: object) -> Json:
         "subject": "",
         "actor": "",
         "knowledge": "",
-        "level": "",
-        "correction": "",
         "alternatives": [],
         "segmentIds": [],
-        "eventIds": ["e2"],
-        "sceneIds": [],
         "frameIds": [],
     }
+    if compare:
+        result = {
+            "status": "uncertain",
+            "level": "",
+            "correction": "",
+            "eventIds": ["e2"],
+            "sceneIds": [],
+        }
     result.update(fields)
     return {
         "choices": [
@@ -119,14 +123,30 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         server.assert_not_called()
         annotations.return_value = ("v1", {75: [face]})
         chat = server.return_value.__enter__.return_value.chat
-        chat.return_value = _reply(
-            status="confirmed", answer="Виден красный прямоугольник.", frameIds=["f75"]
-        )
+        chat.side_effect = [
+            _reply(
+                status="confirmed",
+                answer="Виден красный прямоугольник.",
+                frameIds=["f75"],
+            ),
+            _reply(compare=True, status="confirmed", segmentIds=[]),
+        ]
         result = run()
-        chat.assert_called_once()
-        parts = chat.call_args.args[0]["messages"][1]["content"]
+        first, second = chat.call_args_list
+        parts = first.args[0]["messages"][1]["content"]
         data = json.loads(parts[0]["text"])
         assert data["speech"] == []
+        assert "events" not in data and "Виден документ" not in parts[0]["text"]
+        properties = first.args[0]["response_format"]["json_schema"]["schema"][
+            "properties"
+        ]
+        assert properties["frameIds"]["items"]["enum"] == [
+            f["frameId"] for f in result["frames"]
+        ]
+        assert properties["segmentIds"]["maxItems"] == 0
+        comparison = json.loads(second.args[0]["messages"][1]["content"])
+        assert comparison["primary"]["frameIds"] == ["f75"]
+        assert "frames" not in comparison
         assert [(f["frameId"], f["faces"]) for f in data["frames"] if f["faces"]] == [
             ("f75", [face])
         ]
@@ -146,15 +166,31 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
                 red.append((frame["timeMs"], frame["original"]))
         assert red == [(3000, False)]
         speech["segments"] = [
-            Segment(segmentId="s1", startMs=1960, endMs=2000, text="Смотри!")
+            Segment(segmentId="s1", startMs=1960, endMs=2000, text="Группа крови II.")
         ]
         story["events"][0]["segmentIds"] = ["s1"]
         story["events"][0]["frames"] = [
             {"frameId": "f50", "timeMs": 2000},
             {"frameId": "f54", "timeMs": 2160},
         ]
-        chat.return_value = _reply(frameIds=["f52"])
+        chat.side_effect = [
+            _reply(frameIds=["f52"]),
+            _reply(compare=True, segmentIds=["s1"]),
+        ]
         widened = run()
+        visual, matching = chat.call_args_list[-2:]
+        assert "Группа крови" not in visual.args[0]["messages"][1]["content"][0]["text"]
+        versions = json.loads(matching.args[0]["messages"][1]["content"])
+        assert versions["speech"] == speech["segments"] and versions[
+            "targetSegmentIds"
+        ] == ["s1"]
+        assert versions["primary"]["status"] == "uncertain"
+        assert widened["status"] == "uncertain"
+        assert (
+            widened["answer"]
+            == "По кадрам: Надпись не читается.\nВ речи: Группа крови II."
+        )
+        assert widened["frameIds"] == ["f52"] and widened["segmentIds"] == ["s1"]
         assert [(f["timeMs"], f["original"]) for f in widened["frames"]] == [
             (1960, False),
             (2000, True),
@@ -164,7 +200,10 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         speech["segments"] = []
         story["events"][0]["segmentIds"] = []
         story["events"][0]["frames"] = [{"frameId": "f5", "timeMs": 200}]
-        chat.return_value = _reply(frameIds=["f5"])
+        chat.side_effect = [
+            _reply(frameIds=["f5"]),
+            _reply(compare=True, segmentIds=[]),
+        ]
         unclear = run()
         assert unclear["status"] == "uncertain" and not unclear["correction"]
         assert (unclear["startMs"], unclear["endMs"]) == (0, 1200)
@@ -183,7 +222,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
             with pytest.raises(Cancelled):
                 run()
             assert decode.call_args.args[1][-1] == 149
-            assert chat.call_count == 3
+            assert chat.call_count == 6
 
 
 # @verifies REQ-REV-003
@@ -268,13 +307,13 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         patch("backend.generation.recheck_frames.admit") as admit,
     ):
         chat = connect.return_value.__enter__.return_value.chat
-        chat.return_value = _reply(
+        observation = _reply(
             answer="Голос за кадром не опознан.",
             knowledge="Подозрение, не знание до признания.",
             alternatives=["Алла: ждут ребёнка.", "Оля: упомянута перед местоимением."],
             segmentIds=["s332", "s333", "s345", "s348"],
-            sceneIds=[1, 2, 6],
         )
+        chat.side_effect = [observation, _reply(compare=True, sceneIds=[1, 2, 6])]
         result = generate_recheck(
             project,
             story,
@@ -290,10 +329,23 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             Mock(),
         )
         admit.assert_not_called()
-        chat.assert_called_once()
+        initial, matched = chat.call_args_list
+        source = json.loads(initial.args[0]["messages"][1]["content"])
+        assert source["targetSegmentIds"] == ["s348"]
+        assert source["speech"][-18:] == speech["segments"][-18:]
+        assert not source.keys() & {
+            "events",
+            "scenes",
+            "recap",
+            "histories",
+            "threads",
+            "arcs",
+        }
         assert connect.call_args.args[0] == target
-        request = chat.call_args.args[0]
+        request = matched.args[0]
         assert request["response_format"]["json_schema"]["strict"]
+        properties = request["response_format"]["json_schema"]["schema"]["properties"]
+        assert properties["sceneIds"]["items"]["enum"] == [1, 2, 3, 6]
         data = json.loads(request["messages"][1]["content"])
         assert data["sceneId"] == 2 and data["scenes"][1]["title"] == "Встреча"
         assert data["histories"][0]["changes"] == changes
@@ -307,7 +359,8 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         assert result["frames"] == [] and result["speaker"] == ""
         assert result["status"] == "uncertain" and len(result["alternatives"]) == 2
         assert result["knowledge"] == "Подозрение, не знание до признания."
-        chat.return_value = _reply(sceneIds=[4])
+        invalid = _reply(compare=True, sceneIds=[4])
+        chat.side_effect = [observation, invalid, invalid]
         with pytest.raises(ServerError, match="ссылки"):
             generate_recheck(
                 project,
@@ -411,14 +464,25 @@ def test_unlinked_previous_phrase_in_epilogue(
     }
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
-        chat.return_value = _reply(
-            status="conflict",
-            level="Сюжетная линия 2",
-            correction=correct,
-            answer="Им — матери и новорождённому.",
-            actor="Соседи",
-            segmentIds=["s1", "s2"],
-        )
+        chat.side_effect = [
+            _reply(
+                status="confirmed",
+                answer="Им — матери и новорождённому.",
+                segmentIds=["s99"],
+            ),
+            _reply(
+                status="confirmed",
+                answer="Им — матери и новорождённому.",
+                actor="Соседи",
+                segmentIds=["s1", "s2"],
+            ),
+            _reply(
+                compare=True,
+                status="conflict",
+                level="Сюжетная линия 2",
+                correction=correct,
+            ),
+        ]
         result = generate_recheck(
             project,
             story,
@@ -433,7 +497,7 @@ def test_unlinked_previous_phrase_in_epilogue(
             Event(),
             Mock(),
         )
-        chat.assert_called_once()
+        assert chat.call_count == 3
         system, user = chat.call_args.args[0]["messages"]
         assert (
             len((system["content"] + user["content"]).encode()) + 512
@@ -453,3 +517,89 @@ def test_unlinked_previous_phrase_in_epilogue(
         assert result["level"] == "Сюжетная линия 2" and result["correction"] == correct
         assert result["actor"] == "Соседи" and result["segmentIds"] == ["s1", "s2"]
         assert (result["startMs"], result["endMs"]) == (510, 900)
+
+
+# @verifies REQ-REV-003
+def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> None:
+    project = create_project(tmp_path, Draft("Серия", 5))
+    speech = _speech()
+    speech["segments"] = [
+        Segment(segmentId="s1", startMs=0, endMs=400, text="Мам, кто тебе угрожал?"),
+        Segment(segmentId="s2", startMs=450, endMs=950, text="Сынок, Алла грозилась."),
+    ]
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {
+                "eventId": "e2",
+                "text": "Сын спросил мать об угрозах.",
+                "segmentIds": ["s1", "s2"],
+            }
+        ],
+    )
+    primary = _reply(
+        status="confirmed",
+        answer="Сын спрашивает мать. По её словам, угрожала Алла.",
+        speaker="Сын",
+        addressee="Мать",
+        actor="Алла",
+        segmentIds=["s1", "s2"],
+    )
+    malformed = {"choices": [{"finish_reason": "stop", "message": {"content": "{"}}]}
+    right, wrong = "Угрожала Алла.", "Угрожал отец Аллы."
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            primary,
+            _reply(compare=True, status="confirmed", sceneIds=[1]),
+            malformed,
+            primary,
+            _reply(
+                compare=True,
+                status="conflict",
+                sceneIds=[1],
+                level="Заголовок и пересказ",
+                correction=right,
+            ),
+        ]
+        answers = []
+        for version in (right, wrong):
+            scene = {
+                "title": version,
+                "summary": "Разговор",
+                "blocks": [{"eventIds": ["e2"]}],
+            }
+            answers.append(
+                generate_recheck(
+                    project,
+                    story,
+                    speech,
+                    "e2",
+                    "Кто кого спрашивает и кто угрожал?",
+                    False,
+                    None,
+                    {"scenes": [scene]},
+                    {"recap": [{"sceneIds": [1], "text": version}]},
+                    None,
+                    Event(),
+                    Mock(),
+                )
+            )
+        first, good, repeated, retry, bad = chat.call_args_list
+        assert first == repeated
+        assert retry.args[0]["messages"][1] == first.args[0]["messages"][1]
+        assert "отец Аллы" not in first.args[0]["messages"][1]["content"]
+        a = json.loads(good.args[0]["messages"][1]["content"])
+        b = json.loads(bad.args[0]["messages"][1]["content"])
+        assert a["primary"] == b["primary"] and b["primary"]["actor"] == "Алла"
+        assert a["recap"] == [right] and b["recap"] == [wrong]
+        assert [r["status"] for r in answers] == ["confirmed", "conflict"]
+        assert answers[1]["correction"] == right
+        for result in answers:
+            assert (result["speaker"], result["addressee"], result["actor"]) == (
+                "Сын",
+                "Мать",
+                "Алла",
+            )
