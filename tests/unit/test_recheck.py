@@ -61,6 +61,8 @@ def _check(
         "speaker": "",
         "addressee": "Катя",
         "subject": "Лена",
+        "action": "беременность",
+        "state": "да",
         "actor": "",
         "knowledge": "",
         "alternatives": [],
@@ -70,6 +72,7 @@ def _check(
     review: Json = {
         "status": "conflict",
         "claimKey": "event:e1",
+        "distinct": [],
     }
     attempts = 0
 
@@ -82,6 +85,16 @@ def _check(
         data = json.loads(request["messages"][1]["content"])
         second = "primary" in data
         result = review if second else answer
+        if "claim" in data:
+            result = {
+                "subject": "Катя",
+                "actor": "",
+                "addressee": "",
+                "speaker": "",
+                "action": "беременность",
+                "state": "да",
+                "status": "confirmed",
+            }
         if second == compare:
             attempts += 1
             if not retry or attempts == 1:
@@ -114,7 +127,11 @@ def _check(
 def test_addressee_is_not_subject() -> None:
     calls: list[Json] = []
     result = _check({}, Event(), calls=calls)
-    first, second = calls
+    first, second, parsed = calls
+    assert json.loads(parsed["messages"][1]["content"]) == {
+        "question": "Кто беременна?",
+        "claim": "Катя беременна.",
+    }
     sources = json.loads(first["messages"][1]["content"])
     assert sources["speech"] == "s1: Катя, Лена беременна." and "events" not in sources
     assert sources["targetRange"] == {"first": "s1", "last": "s1"}
@@ -128,7 +145,7 @@ def test_addressee_is_not_subject() -> None:
     assert schema["frameIds"]["maxItems"] == 0
     assert schema["segmentIds"]["items"]["enum"] == ["s1"]
     versions = second["response_format"]["json_schema"]["schema"]["properties"]
-    assert versions.keys() == {"claimKey", "status"}
+    assert versions.keys() == {"claimKey", "status", "distinct"}
     assert versions["claimKey"]["enum"] == ["", "event:e1"]
     assert (result["addressee"], result["subject"], result["speaker"]) == (
         "Катя",
@@ -263,7 +280,7 @@ def test_retry_only_invalid_stage(fields: Json, compare: bool) -> None:
     calls: list[Json] = []
     result = _check(fields, Event(), compare=compare, retry=True, calls=calls)
     assert result["subject"] == "Лена" and result["status"] == "conflict"
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert "Ответ неверен" in calls[2 if compare else 1]["messages"][0]["content"]
 
 

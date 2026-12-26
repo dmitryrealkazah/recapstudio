@@ -29,7 +29,7 @@ def _speech() -> Transcript:
     )
 
 
-def _reply(*, compare: bool = False, **fields: object) -> Json:
+def _reply(*, compare: bool = False, parsed: bool = False, **fields: object) -> Json:
     result: Json = {
         "status": "uncertain",
         "answer": "Надпись не читается.",
@@ -38,6 +38,8 @@ def _reply(*, compare: bool = False, **fields: object) -> Json:
         "addressee": "",
         "subject": "",
         "actor": "",
+        "action": "",
+        "state": "",
         "knowledge": "",
         "alternatives": [],
         "segmentIds": [],
@@ -47,6 +49,17 @@ def _reply(*, compare: bool = False, **fields: object) -> Json:
         result = {
             "status": "uncertain",
             "claimKey": "event:e2",
+            "distinct": [],
+        }
+    elif parsed:
+        result = {
+            "status": "confirmed",
+            "speaker": "",
+            "actor": "",
+            "subject": "",
+            "addressee": "",
+            "action": "",
+            "state": "",
         }
     elif "frameIds" not in fields:
         result["priorEvidence"] = []
@@ -128,12 +141,14 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
                 status="confirmed",
                 answer="Виден красный прямоугольник.",
                 fact="Виден красный прямоугольник.",
+                action="видеть",
                 frameIds=["f75"],
             ),
             _reply(compare=True, status="confirmed", segmentIds=[]),
+            _reply(parsed=True, action="видеть"),
         ]
         result = run()
-        first, second = chat.call_args_list
+        first, second, _ = chat.call_args_list
         parts = first.args[0]["messages"][1]["content"]
         data = json.loads(parts[0]["text"])
         assert data["speech"] == ""
@@ -222,7 +237,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
             with pytest.raises(Cancelled):
                 run()
             assert decode.call_args.args[1][-1] == 149
-            assert chat.call_count == 6
+            assert chat.call_count == 7
 
 
 # @verifies REQ-REV-003
@@ -496,13 +511,17 @@ def test_unlinked_previous_phrase_in_epilogue(
                 answer="Им — матери и новорождённому.",
                 fact=correct,
                 actor="Соседи",
+                action="помогать",
+                addressee="Мать и новорождённый",
                 segmentIds=["s1", "s2"],
             ),
             _reply(
                 compare=True,
                 status="conflict",
                 claimKey="thread:2",
+                distinct=["addressee"],
             ),
+            _reply(parsed=True, action="помогать", addressee="Родители"),
         ]
         result = generate_recheck(
             project,
@@ -520,8 +539,8 @@ def test_unlinked_previous_phrase_in_epilogue(
             Event(),
             Mock(),
         )
-        assert chat.call_count == 3
-        system, user = chat.call_args.args[0]["messages"]
+        assert chat.call_count == 4
+        system, user = chat.call_args_list[-2].args[0]["messages"]
         assert (
             len((system["content"] + user["content"]).encode()) + 512
             <= _Budget().available
@@ -581,6 +600,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         speaker="Сын",
         addressee="Мать",
         actor="Алла",
+        action="угрожать",
         segmentIds=["s1", "s2"],
     )
     malformed = {"choices": [{"finish_reason": "stop", "message": {"content": "{"}}]}
@@ -590,6 +610,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         chat.side_effect = [
             primary,
             _reply(compare=True, status="confirmed", claimKey="title:1"),
+            _reply(parsed=True, action="угрожать", actor="Алла"),
             malformed,
             primary,
             _reply(
@@ -602,7 +623,9 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                 compare=True,
                 status="conflict",
                 claimKey="title:1",
+                distinct=["actor"],
             ),
+            _reply(parsed=True, action="угрожать", actor="Отец Аллы"),
         ]
         answers = []
         for version in (right, wrong):
@@ -627,7 +650,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                     Mock(),
                 )
             )
-        first, good, repeated, retry, reversed_roles, bad = chat.call_args_list
+        first, good, _, repeated, retry, reversed_roles, bad, _ = chat.call_args_list
         assert reversed_roles.args[0]["messages"][1] == bad.args[0]["messages"][1]
         assert "Ответ неверен" in bad.args[0]["messages"][0]["content"]
         assert first == repeated
@@ -642,7 +665,9 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
             and b["claims"]["title:1"]["text"] == wrong
         )
         assert "заголовок" not in first.args[0]["messages"][1]["content"]
-        assert [r["status"] for r in answers] == ["confirmed", "conflict"]
+        # Первый заголовок верно называет исполнителя, но не говорит, кто кого спросил.
+        assert [r["status"] for r in answers] == ["uncertain", "conflict"]
+        assert not answers[0]["correction"]
         assert answers[1]["level"] == f"Заголовок сцены №1: «{wrong}»"
         assert answers[1]["correction"] == "Сын спрашивает мать об угрозах Аллы."
         for result in answers:
@@ -736,12 +761,17 @@ def test_explicit_level_excludes_competing_claims(
             _reply(
                 status="confirmed",
                 fact="Передача только обещана.",
+                action="передать",
+                state="план",
                 answer="Обещает отдать завтра.",
                 priorEvidence=["s1"],
                 segmentIds=["s2"],
             ),
             _reply(compare=True, status="confirmed", claimKey=rejected),
-            _reply(compare=True, status="conflict", claimKey=allowed),
+            _reply(
+                compare=True, status="conflict", claimKey=allowed, distinct=["state"]
+            ),
+            _reply(parsed=True, action="передать", state="выполнено"),
         ]
         result = generate_recheck(
             project,
@@ -771,7 +801,7 @@ def test_explicit_level_excludes_competing_claims(
             )
             assert not result["level"] and not result["correction"]
             return
-        match, retry = chat.call_args_list[1:]
+        match, retry = chat.call_args_list[1:3]
         for call in (match, retry):
             request = call.args[0]
             schema = request["response_format"]["json_schema"]["schema"]["properties"]
@@ -846,10 +876,13 @@ def test_numbered_source_outside_local_scenes(
             _reply(
                 status="confirmed",
                 fact="Только планирует отъезд.",
+                action="уехать",
+                state="план",
                 answer="Пока только план.",
                 segmentIds=["s2"],
             ),
-            _reply(compare=True, status="conflict", claimKey=key),
+            _reply(compare=True, status="conflict", claimKey=key, distinct=["state"]),
+            _reply(parsed=True, action="уехать", state="выполнено"),
         ]
         result = generate_recheck(
             project,
@@ -866,7 +899,7 @@ def test_numbered_source_outside_local_scenes(
             Mock(),
         )
         extract.assert_not_called()
-        initial, match = chat.call_args_list
+        initial, match, _ = chat.call_args_list
         local = json.loads(initial.args[0]["messages"][1]["content"])
         data = json.loads(match.args[0]["messages"][1]["content"])
         assert data["sceneId"] == 2 and list(data["claims"]) == [key]

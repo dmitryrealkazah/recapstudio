@@ -1,0 +1,544 @@
+import json
+from base64 import b64encode
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.contracts.generation import Dialogue, Segment, Transcript
+from backend.generation.dialogue import Json
+from backend.generation.recheck import generate_recheck
+from backend.inference.local_api import Target
+from backend.inference.server import Cancelled, ServerError
+from backend.project import Draft, create_project
+from tests.fixtures.vertical import ffmpeg
+
+
+def _reply(**fields: object) -> Json:
+    return {
+        "choices": [
+            {"finish_reason": "stop", "message": {"content": json.dumps(fields)}}
+        ]
+    }
+
+
+def _materials() -> tuple[Dialogue, Transcript, Json]:
+    phrases = {
+        1: "У нас с Леной будет ребёнок.",
+        45: "Катя, она беременна.",
+        55: "Лена? Ясно.",
+        60: "Позднее признание.",
+    }
+    speech = Transcript(
+        transcriptId="t",
+        bundleId="b",
+        revision="r",
+        title="Речь",
+        streamIndex=0,
+        segments=[
+            Segment(
+                segmentId=f"s{i}",
+                startMs=i * 100,
+                endMs=i * 100 + 80,
+                text=phrases.get(i, "Да."),
+            )
+            for i in range(1, 61)
+        ],
+    )
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {"eventId": f"e{i}", "text": "Старая версия", "segmentIds": [f"s{i}"]}
+            for i in (1, 4, 45, 55, 60)
+        ],
+    )
+    analysis = {
+        "scenes": [
+            {
+                "title": "Катя беременна.",
+                "summary": "Описание",
+                "blocks": [{"eventIds": [e["eventId"]]}],
+            }
+            for e in story["events"]
+        ]
+    }
+    return story, speech, analysis
+
+
+def _ordinary() -> list[Json]:
+    return [
+        _reply(
+            priorEvidence=["s1"],
+            fact="Лена беременна.",
+            answer="Речь о Лене.",
+            speaker="",
+            addressee="Катя",
+            subject="Лена",
+            actor="",
+            action="беременность",
+            state="да",
+            knowledge="",
+            status="confirmed",
+            alternatives=[],
+            segmentIds=["s45"],
+            frameIds=[],
+        ),
+        _reply(claimKey="title:3", status="confirmed", distinct=[]),
+        _reply(
+            speaker="",
+            addressee="",
+            subject="Катя",
+            actor="",
+            action="беременность",
+            state="да",
+            status="confirmed",
+        ),
+    ]
+
+
+def _run(
+    tmp_path: Path,
+    stop: Event,
+    *,
+    independent: bool = False,
+    progress: Mock | None = None,
+) -> Json:
+    story, speech, analysis = _materials()
+    return generate_recheck(
+        create_project(tmp_path, Draft("Серия", 5)),
+        story,
+        speech,
+        "e45",
+        "Кто беременна? Верен ли заголовок сцены?",
+        False,
+        Target(
+            baseUrl="http://127.0.0.1:8080/v1",
+            model="test",
+            context=65536,
+            reasoning="low",
+        ),
+        analysis,
+        None,
+        None,
+        stop,
+        progress or Mock(),
+        memory={
+            "facts": [
+                {"segmentIds": ["s1"], "endMs": 180, "text": "Старая версия"},
+                {"segmentIds": ["s2", "s60"], "endMs": 6080, "text": "Будущее"},
+            ]
+        },
+        speakers={
+            "speakers": [
+                {"segmentId": "s45", "voice": "v2", "name": "", "status": "narrator"}
+            ]
+        },
+        independent=independent,
+    )
+
+
+# @verifies REQ-FACT-002
+# @verifies REQ-FACT-003
+def test_false_confirmation_of_title_and_distant_evidence(tmp_path: Path) -> None:
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = _ordinary()
+        result = _run(tmp_path, Event())
+        primary, selection, claim = [
+            json.loads(c.args[0]["messages"][1]["content"]) for c in chat.call_args_list
+        ]
+    assert (
+        primary["memorySegmentIds"] == ["s1"]
+        and primary["speakers"]["s45"]["status"] == "narrator"
+    )
+    assert "Старая версия" not in str(primary) and "Катя беременна" not in str(primary)
+    assert "s1: У нас с Леной" in primary["speech"] and "\n…\ns4:" in primary["speech"]
+    assert (
+        "s45:" in primary["speech"]
+        and "s55:" in primary["speech"]
+        and "s60:" not in primary["speech"]
+    )
+    assert list(selection["claims"]) == ["title:3"]
+    assert [f["text"] for f in selection["memory"]] == ["Старая версия"]
+    assert claim == {"question": "Кто беременна?", "claim": "Катя беременна."}
+    assert result["status"] == "conflict" and result["correction"] == "Лена беременна."
+    assert result["differences"] == [
+        {"role": "subject", "expected": "Лена", "actual": "Катя"}
+    ]
+    assert result["segmentIds"] == ["s1", "s45"] and result["sceneIds"] == [3]
+    assert "Контекст ограничен" in result["answer"]
+
+
+# @verifies REQ-FACT-003
+def test_context_pressure_keeps_both_targets_and_marks_gap(tmp_path: Path) -> None:
+    story, speech, analysis = _materials()
+    story["events"][2]["segmentIds"] = ["s45", "s47"]
+    speech["segments"][45]["text"] = "Очень длинная реплика. " * 4000
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(
+                priorEvidence=[],
+                fact="",
+                answer="Неясно.",
+                speaker="",
+                addressee="",
+                subject="",
+                actor="",
+                action="",
+                state="",
+                knowledge="",
+                status="uncertain",
+                alternatives=[],
+                segmentIds=["s45", "s47"],
+                frameIds=[],
+            ),
+            _reply(status="uncertain", claimKey="event:e45", distinct=[]),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Кто говорит?",
+            False,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+        )
+        for call in chat.call_args_list:
+            data = json.loads(call.args[0]["messages"][1]["content"])
+            assert "s45: Катя, она беременна.\n…\ns47: Да." in data["speech"]
+            assert data["targetRange"] == {"first": "s45", "last": "s47"}
+    assert (
+        result["segmentIds"] == ["s45", "s47"]
+        and "Контекст ограничен" in result["answer"]
+    )
+
+
+# @verifies REQ-FACT-004
+def test_alternative_and_judge_cannot_publish_ambiguous_fix(tmp_path: Path) -> None:
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            *_ordinary(),
+            _reply(
+                support="evidence",
+                alternative="Возможна смена темы",
+                basis="Пауза",
+                segmentIds=["s45"],
+                frameIds=[],
+            ),
+            _reply(
+                forPrimary="Есть имя",
+                forAlternative="Смена темы возможна",
+                uncertainty="Неясно местоимение",
+                status="primary",
+                segmentIds=["s1", "s45"],
+                frameIds=[],
+            ),
+        ]
+        result = _run(tmp_path, Event(), independent=True)
+        assert connect.call_args.args[0]["reasoning"] == "low"
+        alt, judge = [
+            json.loads(c.args[0]["messages"][1]["content"])
+            for c in chat.call_args_list[-2:]
+        ]
+    assert "primary" not in alt and "claims" not in alt and "s45:" in alt["speech"]
+    assert (
+        "s1:" in judge["speech"]
+        and judge["primary"]["subject"] == "Лена"
+        and judge["alternative"]["basis"] == "Пауза"
+    )
+    assert result["status"] == "uncertain" and not result["correction"]
+    assert all(
+        s in result["challenge"]
+        for s in ("Пауза", "Есть имя", "Смена темы", "Неясно", "s45")
+    )
+
+
+# @verifies REQ-FACT-004
+def test_stop_before_judgment(tmp_path: Path) -> None:
+    stop = Event()
+    progress = Mock(side_effect=lambda n, total: stop.set() if n == total - 1 else None)
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            *_ordinary(),
+            _reply(
+                support="evidence",
+                alternative="Другая тема",
+                basis="Пауза",
+                segmentIds=["s45"],
+                frameIds=[],
+            ),
+        ]
+        with pytest.raises(Cancelled):
+            _run(tmp_path, stop, independent=True, progress=progress)
+        assert chat.call_count == 4
+
+
+# @verifies REQ-FACT-004
+def test_invalid_alternative_cannot_replace_the_result(tmp_path: Path) -> None:
+    invalid = _reply(
+        support="evidence",
+        alternative="Другая тема",
+        basis="Пауза",
+        segmentIds=["s999"],
+        frameIds=[],
+    )
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [*_ordinary(), invalid, invalid]
+        with pytest.raises(ServerError, match="Повторно"):
+            _run(tmp_path, Event(), independent=True)
+        assert chat.call_count == 5
+
+
+# @verifies REQ-FACT-004
+@pytest.mark.parametrize("grounded", [True, False])
+def test_retry_alternative_without_sources(tmp_path: Path, grounded: bool) -> None:
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            *_ordinary(),
+            _reply(
+                support="evidence",
+                alternative="Другая тема",
+                basis="Пауза",
+                segmentIds=[],
+                frameIds=[],
+            ),
+            _reply(
+                support="evidence" if grounded else "none",
+                alternative="Другая тема",
+                basis="Пауза" if grounded else "нет основания",
+                segmentIds=["s45"] if grounded else [],
+                frameIds=[],
+            ),
+            _reply(
+                forPrimary="Есть имя",
+                forAlternative="Смена темы не доказана",
+                uncertainty="",
+                status="primary",
+                segmentIds=["s1", "s45"],
+                frameIds=[],
+            ),
+        ]
+        result = _run(tmp_path, Event(), independent=True)
+        first, retry, judge = [c.args[0]["messages"] for c in chat.call_args_list[3:]]
+        assert first[1] == retry[1] and "Ответ неверен" in retry[0]["content"]
+        alternative = json.loads(judge[1]["content"])["alternative"]
+        assert alternative["segmentIds"] == (["s45"] if grounded else [])
+        assert ("нет основания" in result["challenge"]) == (not grounded)
+
+
+# @verifies REQ-FACT-004
+# @verifies REQ-FACT-005
+def test_contradictory_crop_judgment_revokes_correction(tmp_path: Path) -> None:
+    story, speech, analysis = _materials()
+    story["events"][2]["text"] = "Код 71."
+    frames = [{"frameId": "f1", "timeMs": 40, "png": "frame", "original": True}]
+    detail = {
+        "crops": [{"frameId": "f1", "timeMs": 40, "png": "crop", "ocr": "17"}],
+        "ocrStatus": "read",
+        "ocrText": "17",
+    }
+    with (
+        patch("backend.generation.recheck.extract", return_value=(0, 80, frames)),
+        patch("backend.generation.detail.inspect_detail", return_value=detail),
+        patch("backend.generation.recheck.connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(status="confirmed", reading="17", frameIds=["f1"]),
+            _reply(
+                status="conflict",
+                claimKey="event:e45",
+                segmentIds=[],
+                distinct=["state"],
+            ),
+            _reply(
+                status="confirmed",
+                speaker="",
+                addressee="",
+                subject="",
+                actor="",
+                action="надпись",
+                state="71",
+            ),
+            _reply(
+                support="evidence",
+                alternative="чтения различаются",
+                basis="разные фрагменты",
+                segmentIds=[],
+                frameIds=["f1"],
+            ),
+            _reply(
+                forPrimary="нет подтверждения",
+                forAlternative="есть расхождения",
+                uncertainty="",
+                status="primary",
+                segmentIds=[],
+                frameIds=["f1"],
+            ),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Какой код?",
+            True,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+            detail=True,
+            independent=True,
+        )
+    assert result["differences"] == [
+        {"role": "state", "expected": "17", "actual": "71"}
+    ]
+    assert result["status"] == "uncertain" and not result["correction"]
+    assert "Оценка: не установлено" in result["challenge"]
+
+
+# @verifies REQ-FACT-005
+def test_crops_are_images_not_ocr_prompts(tmp_path: Path) -> None:
+    film = tmp_path / "Кадры.mkv"
+    ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=6", "-c:v", "libx264", str(film)
+    )
+    project = create_project(tmp_path, Draft("Серия", 5, film))
+    story, speech, analysis = _materials()
+    story["events"][2]["frames"] = [{"frameId": "f100", "timeMs": 4000}]
+    region = {"x": 0.2, "y": 0.1, "width": 0.5, "height": 0.5}
+    with (
+        patch("backend.generation.recheck.connect") as connect,
+        patch("backend.generation.detail.recognize") as ocr,
+    ):
+        ocr.side_effect = lambda images, stop: ["Код 17"] * len(images)
+        chat = connect.return_value.__enter__.return_value.chat
+
+        def respond(request: Json) -> Json:
+            parts = request["messages"][1]["content"]
+            if isinstance(parts, list):
+                frame = json.loads(parts[0]["text"])["frames"][0]
+                return _reply(
+                    status="confirmed", reading="Код 71", frameIds=[frame["frameId"]]
+                )
+            return _reply(
+                status="uncertain", claimKey="event:e45", segmentIds=[], distinct=[]
+            )
+
+        chat.side_effect = respond
+        result = generate_recheck(
+            project,
+            story,
+            speech,
+            "e45",
+            "Какой код?",
+            True,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+            detail=True,
+            region=region,
+        )
+        parts = chat.call_args_list[0].args[0]["messages"][1]["content"]
+    assert "Код 17" not in parts[0]["text"] and "ocr" not in parts[0]["text"]
+    assert [p["image_url"]["url"] for p in parts if p["type"] == "image_url"] == [
+        "data:image/png;base64," + c["png"] for c in result["detail"]["crops"]
+    ]
+    assert (
+        result["detail"]["ocrText"] == "Код 17"
+        and result["detail"]["ocrStatus"] == "read"
+    )
+    assert (
+        result["status"] == "uncertain"
+        and not result["correction"]
+        and "Код 71" not in str(result)
+    )
+
+
+# @verifies REQ-FACT-005
+# @verifies REQ-REV-002
+def test_frames_and_crops_share_ipc_limit(tmp_path: Path) -> None:
+    rng = np.random.default_rng(77)
+
+    def png(side: int) -> str:
+        image = rng.integers(256, size=(side, side, 3), dtype=np.uint8)
+        ok, data = cv2.imencode(".png", image)
+        assert ok
+        return b64encode(data.tobytes()).decode("ascii")
+
+    frame_png, crop_png = png(512), png(1024)
+    frames = [
+        {"frameId": f"f{i}", "timeMs": i * 40, "original": i == 0, "png": frame_png}
+        for i in range(5)
+    ]
+    crops = [
+        {
+            "frameId": f"f{i}",
+            "timeMs": i * 40,
+            "x": 20,
+            "y": 12,
+            "width": 200,
+            "height": 200,
+            "ocr": "17",
+            "png": crop_png,
+        }
+        for i in (3, 1)
+    ]
+    limit = 12 * 1024**2
+    sizes = [len(frames) * len(frame_png), len(crops) * len(crop_png)]
+    assert max(sizes) < limit < sum(sizes)
+    detail = {"crops": crops, "ocrStatus": "read", "ocrText": "17"}
+    story, speech, analysis = _materials()
+    with (
+        patch("backend.generation.recheck.extract", return_value=(0, 200, frames)),
+        patch("backend.generation.detail.inspect_detail", return_value=detail),
+        patch("backend.generation.recheck.connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(status="confirmed", reading="17", frameIds=["f3"]),
+            _reply(status="uncertain", claimKey="", segmentIds=[], distinct=[]),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Какой код?",
+            True,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+            detail=True,
+        )
+        parts = chat.call_args_list[0].args[0]["messages"][1]["content"]
+        assert parts[2]["image_url"]["url"] == "data:image/png;base64," + crop_png
+    previews = result["frames"] + result["detail"]["crops"]
+    assert sum(len(row["png"]) for row in previews) <= limit
+    assert len(result["frames"]) == len(frames)
+    assert {**result["detail"], "crops": crops} == detail
+    for original, preview in zip(frames + crops, previews, strict=True):
+        assert {**preview, "png": original["png"]} == original
