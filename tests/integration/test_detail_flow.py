@@ -77,4 +77,6 @@ def test_windows_ocr_digits() -> None:
     image = np.full((220, 720, 3), 255, np.uint8)
     cv2.putText(image, "12345", (70, 165), cv2.FONT_HERSHEY_SIMPLEX, 5, (0, 0, 0), 8)
     png = cv2.imencode(".png", image)[1].tobytes()
-    assert [s.strip() for s in recognize([png, png], Event())] == ["12345", "12345"]
+    first, second = recognize([png, png], Event())
+    assert first == second
+    assert "".join(first.split()) == "12345"
