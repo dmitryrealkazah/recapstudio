@@ -121,6 +121,19 @@ type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mo
 type AuditKey = Omit<SceneKey, 'sceneModels'> & { auditModels?: AuditModels };
 type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
 export type ContinuityKey = StoryKey & { narrativeId: string; continuityModels?: ContinuityModels };
+export type RecheckKey = SceneKey & Partial<Pick<ContinuityKey, 'analysisId' | 'storyModels' | 'narrativeId' | 'continuityModels'>> &
+  { continuityId?: string };
+export type RecheckSummary = {
+  recheckId: string; eventId: string; question: string; visual: boolean; target: Target | null; elapsedMs: number;
+};
+export type RecheckAnswer = RecheckSummary & {
+  status: 'confirmed' | 'conflict' | 'uncertain';
+  answer: string; speaker: string; addressee: string; subject: string; actor: string;
+  knowledge: string; level: string; correction: string; alternatives: string[];
+  segmentIds: string[]; eventIds: string[]; sceneIds: number[]; frameIds: string[];
+  frames: { frameId: string; timeMs: number; original: boolean; png: string }[];
+  startMs: number; endMs: number;
+};
 export type Scene = {
   title: string; summary: string; importance: 'high' | 'medium' | 'low';
   blocks: { text: string; eventIds: string[] }[];
@@ -188,6 +201,9 @@ export type Operations = {
   generateNarrative: [StoryKey, Attempt];
   continuity: [ContinuityKey, { result: ContinuityReport | null }];
   generateContinuity: [ContinuityKey, Attempt];
+  rechecks: [RecheckKey, { items: RecheckSummary[] }];
+  recheck: [RecheckKey & { recheckId: string }, { result: RecheckAnswer | null }];
+  generateRecheck: [RecheckKey & Pick<RecheckSummary, 'eventId' | 'question' | 'visual'> & { target?: Target }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
@@ -224,6 +240,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'auditReady'; stage: 'audit'; auditId: string }
   | { event: 'narrativeReady'; stage: 'narrative'; narrativeId: string }
   | { event: 'continuityReady'; stage: 'continuity'; continuityId: string }
+  | { event: 'recheckReady'; stage: 'recheck'; recheckId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

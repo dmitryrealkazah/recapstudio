@@ -1,5 +1,5 @@
 <div class="row">
-  <button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="!expanded() && blocked()" (click)="toggle()">
+  <button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="blocked()" (click)="toggle()">
     {{ expanded() ? '▾' : '▸' }} Персонажи и завершённость линий
   </button>
   @if (report()) {
@@ -35,6 +35,7 @@
         @for (warning of hero.warnings; track $index) {
           <p class="warning">Сверьте: {{ warning.text }}
             @for (id of warning.sceneIds; track id) { <button (click)="scene.emit(id)">Сцена {{ id }}</button> }
+            <button class="ask" [disabled]="blocked()" (click)="question.emit(warning)">Задать вопрос</button>
           </p>
         }
         @for (change of hero.changes; track $index) {
@@ -52,6 +53,7 @@
           <p><strong [class.warning]="phase.status === 'gap'">{{ item.title }} · {{ statuses[phase.status] }}</strong>
             — {{ phase.text }}
             @for (id of phase.sceneIds; track id) { <button (click)="scene.emit(id)">Сцена {{ id }}</button> }
+            <button class="ask" [disabled]="blocked()" (click)="question.emit(phase)">Задать вопрос</button>
           </p>
           @for (id of phase.segmentIds; track id) {
             @let phrase = segments().get(id)!;

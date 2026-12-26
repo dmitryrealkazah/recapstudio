@@ -32,7 +32,7 @@
       @if (!source.originalId && transcript(); as speech) {
         @for (original of [source]; track original.dialogueId) {
           <app-audit [source]="original" [revision]="revision()" [speech]="speech" [events]="events()"
-            [blocked]="sceneActive() || sceneDirty() || readingStory()" (updated)="afterAudit($event)" (saved)="saved.emit()" />
+            [blocked]="sceneActive() || sceneDirty() || readingStory() || !!recheck()?.active()" (updated)="afterAudit($event)" (saved)="saved.emit()" />
         }
       }
       <h2>Варианты разбора</h2>
@@ -119,10 +119,20 @@
   @for (current of [result]; track current) {
     <section>
       <app-continuity [source]="continuityKey()" [story]="current" [checks]="storyVariant()?.checks"
+        (question)="recheck()?.fromNotice($event)"
         [speech]="transcript()!" [sceneCount]="scenes().length" [blocked]="active()"
         (generate)="generate('continuity')" (variantChanged)="clearCheckNotice()" (scene)="focusScene($event)" />
     </section>
   }
+}
+@if (!dirty() && events().size && transcript(); as speech) {
+  <section>
+    <app-recheck [sources]="recheckSources()" [events]="events()" [speech]="speech" [scenes]="scenes()"
+      [blocked]="recheckBlocked()"
+      (scene)="focusScene($event)" (saved)="saved.emit()" />
+  </section>
+}
+@if (!dirty() && story(); as result) {
   <section class="story">
     <h2>Сюжетные линии</h2>
     @for (thread of result.threads; track $index) {
@@ -201,6 +211,7 @@
                   <div class="event">
                     <div class="row">
                       <small>{{ id }} · {{ time(event.start) }} — {{ time(event.end) }}</small>
+                      <button [disabled]="recheckBlocked() || active() || dirty()" (click)="recheck()?.direct(id)">Задать вопрос</button>
                       @if (j || k) {
                         <button [disabled]="editingBlocked()" (click)="split(i, j, k)">Разделить перед событием</button>
                       }

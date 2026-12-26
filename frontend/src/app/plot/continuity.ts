@@ -17,6 +17,7 @@ export class Continuity {
   readonly checks = input<Check[]>();
   readonly blocked = input.required<boolean>();
   readonly scene = output<number>();
+  readonly question = output<{ text: string; sceneIds: number[] }>();
   readonly generate = output();
   readonly variantChanged = output();
   readonly expanded = signal(false);

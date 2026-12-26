@@ -1,0 +1,117 @@
+<button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="locked()" (click)="toggle()">
+  {{ expanded() ? '▾' : '▸' }} Вопрос к событию
+</button>
+@if (expanded()) {
+  <label>Источники вопроса и сохранённых ответов
+    <select #scope class="scope" [disabled]="locked()" (change)="selectLevel(+scope.value)">
+      @for (option of sources(); track $index) {
+        <option [value]="$index" [selected]="level() === $index">{{ option.title }}</option>
+      }
+    </select>
+  </label>
+  <p>Для старого ответа выберите тот же состав и варианты источников.
+    @if (sources().length >= 3) { Для ответа по проверке персонажей и линий откройте её отчёт. }
+  </p>
+  @if (notice(); as note) {
+    <div class="row">
+      <strong>Замечание: {{ note.text }}</strong>
+      <button [disabled]="locked()" (click)="direct('')">Все события</button>
+    </div>
+    @if (note.sceneIds.length) {
+      <label>Сцена
+        <select #episode class="episode" [disabled]="locked()" (change)="selectScene(+episode.value)">
+          <option value="0" [selected]="!sceneId()">Выберите сцену</option>
+          @for (s of choices(); track s.id) {
+            <option [value]="s.id" [selected]="sceneId() === s.id">{{ s.id }} · {{ s.title }}</option>
+          }
+        </select>
+      </label>
+    }
+  }
+  <label>Событие хронологии
+    <select #event class="event-choice" [disabled]="locked() || !options().length" (change)="choose(event.value)">
+      <option value="" [selected]="!eventId()">Выберите событие</option>
+      @for (e of options(); track e.eventId) {
+        <option [value]="e.eventId" [selected]="e.eventId === eventId()">{{ e.eventId }} · {{ time(e.start) }} · {{ e.text }}</option>
+      }
+    </select>
+  </label>
+  @if (current(); as e) {
+    <article>
+      <small>{{ e.eventId }} · {{ time(e.start) }} — {{ time(e.end) }}</small>
+      <p>{{ e.text }}</p>
+      @for (id of e.segmentIds; track id) {
+        @let phrase = segments().get(id)!;
+        <p><small>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small> {{ phrase.text }}</p>
+      }
+      @for (frame of e.frames; track frame.frameId) {
+        <small>Опорный кадр {{ frame.frameId }} · {{ time(frame.timeMs) }} </small>
+      }
+    </article>
+    <label>Вопрос
+      <input #query [disabled]="locked() || reading()" [value]="question()" (input)="question.set(query.value)"
+        placeholder="Например, кто нашёл документ?">
+    </label>
+    <div class="row">
+      <label><input #frames type="checkbox" [checked]="visual()" [disabled]="locked() || reading()"
+        (change)="visual.set(frames.checked)"> Уточнить с кадрами из MKV</label>
+      <small>{{ visual() ? 'События' : 'Проверка хронологии' }} · {{ describe(target()) }}</small>
+      @if (active()) {
+        @if (runId()) {
+          <button class="stop" [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+        }
+      } @else {
+        <button class="primary" [disabled]="locked() || reading() || listing() || !question().trim()" (click)="generate()">
+          {{ visual() ? 'Проверить с кадрами' : 'Проверить по тексту' }}
+        </button>
+      }
+    </div>
+  }
+  @if (reading() || status()) { <p role="status">{{ status() || 'Чтение ответа…' }}</p> }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  @if (answer(); as result) {
+    <article class="answer">
+      <strong>{{ result.question }} · {{ labels[result.status] }}</strong>
+      <p><small>{{ time(result.startMs) }} — {{ time(result.endMs) }} · {{ result.visual ? 'С кадрами' : 'По тексту' }}
+        · {{ describe(result.target ?? undefined) }} · {{ result.elapsedMs / 1000 }} с</small></p>
+      <p>{{ result.answer }}</p>
+      @if (result.speaker) { <p>Говорит: {{ result.speaker }}</p> }
+      @if (result.addressee) { <p>Адресат: {{ result.addressee }}</p> }
+      @if (result.subject) { <p>О ком или о чём речь: {{ result.subject }}</p> }
+      @if (result.actor) { <p>Действует: {{ result.actor }}</p> }
+      @if (result.knowledge) { <p>Момент знания: {{ result.knowledge }}</p> }
+      @for (option of result.alternatives; track $index) { <p>Вариант: {{ option }}</p> }
+      @if (result.level) { <p>Уровень ошибки: {{ result.level }}</p> }
+      @if (result.correction) { <p class="accent">Предложение: {{ result.correction }}</p> }
+      @for (id of result.sceneIds; track id) {
+        <button (click)="scene.emit(id)">Сцена {{ id }} · {{ scenes()[id - 1].title }}</button>
+      }
+      @for (id of result.eventIds; track id) {
+        @let linked = events().get(id)!;
+        <p><small>Событие {{ id }} · {{ time(linked.start) }} — {{ time(linked.end) }}</small> {{ linked.text }}</p>
+      }
+      @for (id of result.segmentIds; track id) {
+        @let phrase = segments().get(id)!;
+        <p><small>Фраза {{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small> {{ phrase.text }}</p>
+      }
+      <div class="frames">
+        @for (f of result.frames; track f.frameId) {
+          <figure>
+            <img [src]="'data:image/png;base64,' + f.png" [alt]="'Кадр ' + f.frameId">
+            <figcaption>{{ f.original ? 'Опорный' : 'Новый' }} · {{ f.frameId }} · {{ time(f.timeMs) }}
+              @if (result.frameIds.includes(f.frameId)) { <strong class="accent">Ссылка в ответе</strong> }
+            </figcaption>
+          </figure>
+        }
+      </div>
+    </article>
+  }
+  <h3>Сохранённые вопросы · {{ items().length }}</h3>
+  @if (listing()) { <p role="status">Чтение списка вопросов…</p> }
+  @for (item of items(); track item.recheckId) {
+    <button class="saved" [disabled]="locked() || listing()" (click)="open(item)" [attr.aria-pressed]="answer()?.recheckId === item.recheckId">
+      {{ item.eventId }} · {{ item.question }}
+      <small>{{ item.visual ? 'С кадрами' : 'По тексту' }} · {{ describe(item.target ?? undefined) }} · {{ item.elapsedMs / 1000 }} с</small>
+    </button>
+  }
+}

@@ -1,10 +1,11 @@
 import { Component, computed, Directive, HostListener, inject, input, model, output, signal, SimpleChanges, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, Narrative, Problem, RunEvent, Scene, SceneAnalysis, SceneModels, SceneSource,
+import { BRIDGE, Dialogue, Narrative, Problem, RecheckKey, RunEvent, Scene, SceneAnalysis, SceneModels, SceneSource,
   SceneVariant, StoryModels, StoryVariant, Transcript } from '../../bridge';
 import { Profiles, describe, profile, same } from '../models/profiles';
 import { Audit } from './audit';
 import { Continuity } from './continuity';
+import { Recheck } from './recheck';
 import { timecode } from '../generation/dialogue';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
@@ -14,7 +15,8 @@ type AnalysisCard = (Omit<SceneVariant, 'narratives'> | Pick<SceneVariant, 'scen
 type SourceCard = Omit<SceneSource, 'variants'> & { variants?: AnalysisCard[] };
 
 // @requirement REQ-SCN-003
-function evidence(dialogue: Dialogue, transcript: Transcript) {
+// @requirement REQ-REV-001
+export function evidence(dialogue: Dialogue, transcript: Transcript) {
   const segments = new Map(transcript.segments.map(s => [s.segmentId, s]));
   return new Map(dialogue.events.map(event => {
     const phrases = event.segmentIds.map(id => segments.get(id)!);
@@ -36,7 +38,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails, Audit, Continuity],
+  imports: [LazyDetails, Audit, Continuity, Recheck],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })
@@ -66,6 +68,7 @@ export class Plot {
   readonly describe = describe;
   readonly same = same;
   readonly continuity = viewChild(Continuity);
+  readonly recheck = viewChild(Recheck);
   private readonly labels = { scenes: 'Разбор сцен', narrative: 'Создание пересказа', continuity: 'Проверка персонажей и линий' };
   private stage: keyof typeof this.labels = 'scenes';
   private checkNotice = false;
@@ -86,7 +89,7 @@ export class Plot {
   readonly invalid = computed(() => this.scenes().some(s =>
     !s.title.trim() || !s.summary.trim() || s.blocks.some(b => !b.text.trim())));
   readonly sceneActive = signal(false);
-  readonly active = computed(() => this.sceneActive() || !!this.audit()?.active());
+  readonly active = computed(() => this.sceneActive() || !!this.audit()?.active() || !!this.recheck()?.active());
   readonly editingBlocked = computed(() => this.active() || !!this.audit()?.dirty());
   readonly loading = signal(false);
   readonly runId = signal('');
@@ -161,6 +164,25 @@ export class Plot {
   }
 
   readonly continuityKey = computed(() => ({ ...this.storyKey(), narrativeId: this.story()!.narrativeId }));
+
+  // @requirement REQ-REV-004
+  readonly recheckSources = computed(() => {
+    const sources: { title: string; key: RecheckKey }[] = [{ title: 'Только хронология', key: this.sourceKey() }];
+    const analysis = this.analysis();
+    if (!analysis) return sources;
+    const scenes = { ...this.key(), analysisId: analysis.analysisId };
+    sources.push({ title: 'Хронология и разбор сцен', key: scenes });
+    if (!this.story()) return sources;
+    sources.push({ title: 'Хронология, разбор и пересказ', key: this.continuityKey() });
+    const check = this.continuity();
+    if (check?.expanded() && check.report()) {
+      const key = { ...check.key(), continuityId: check.report()!.continuityId };
+      sources.push({ title: 'Хронология, разбор, пересказ и проверка персонажей и линий', key });
+    }
+    return sources;
+  });
+  readonly recheckBlocked = computed(() => this.sceneActive() || !!this.audit()?.active() ||
+    this.readingStory() || !!this.continuity()?.reading());
 
   // Пока автор принимал решения, другой экземпляр мог заменить разбор или пересказ.
   afterAudit(sources: SceneSource[]) {

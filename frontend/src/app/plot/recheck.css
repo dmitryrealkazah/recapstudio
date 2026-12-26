@@ -1,0 +1,14 @@
+:host { display: block; overflow-wrap: anywhere; }
+.row { flex-wrap: wrap; margin: .8rem 0; }
+button { max-width: 100%; }
+label, .saved, small { display: block; margin: .45rem 0; }
+.saved { width: 100%; text-align: left; }
+.saved[aria-pressed=true] { border-color: #65e5c4; }
+input[type=checkbox] { width: auto; }
+select { display: block; width: 100%; background: #11161c; color: inherit; font: inherit;
+  padding: .5rem; border: 1px solid #414b59; border-radius: .45rem; }
+article { background: #141a21; padding: .6rem 1rem; border-radius: .5rem; margin: .7rem 0; }
+p { margin: .6rem 0; white-space: pre-line; }
+.frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: .75rem; }
+figure { margin: 0; }
+img { width: 100%; }
