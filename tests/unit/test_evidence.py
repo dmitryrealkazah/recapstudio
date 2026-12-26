@@ -4,7 +4,12 @@ from unittest.mock import Mock
 import pytest
 
 from backend.generation.dialogue import Json, _Budget
-from backend.generation.evidence import ROLES, checked_reading, compare_roles
+from backend.generation.evidence import (
+    ROLES,
+    checked_reading,
+    compare_roles,
+    has_mention,
+)
 from backend.generation.recheck import _DETAIL, _ask
 from backend.inference.server import ContextOverflow
 
@@ -17,6 +22,83 @@ def test_unilateral_role_does_not_confirm_claim(role: str) -> None:
     assert compare_roles(unknown, named, "confirmed", []) == ("uncertain", [])
     assert compare_roles(named, unknown, "confirmed", []) == ("uncertain", [])
     assert compare_roles(named, named, "confirmed", []) == ("confirmed", [])
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize("stage", ["primary", "claim", "selection"])
+def test_target_swap_never_upgrades_uncertainty(stage: str) -> None:
+    primary = {
+        **dict.fromkeys(ROLES, ""),
+        "action": "ответить",
+        "status": "confirmed",
+        "speaker": "Лиза",
+        "addressee": "Юра",
+    }
+    claim = {**primary, "speaker": "Юра", "addressee": ""}
+    if stage != "selection":
+        (primary if stage == "primary" else claim)["status"] = "uncertain"
+    status, _ = compare_roles(
+        primary,
+        claim,
+        "uncertain" if stage == "selection" else "confirmed",
+        [],
+        "speaker",
+    )
+    assert status == "uncertain"
+
+
+# @verifies REQ-FACT-003
+def test_group_does_not_gain_an_unmentioned_participant() -> None:
+    lines = ["Идём с Варей и Сашей.", "После репетиции их ждёт тренер."]
+    assert has_mention("Варя и Саша", lines)
+    assert not has_mention("Варя и брат", lines)
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    "name,surname", [("Иван", "Иванов"), ("Пётр", "Петров"), ("Сергей", "Сергеев")]
+)
+def test_surname_is_not_inflection_of_first_name(name: str, surname: str) -> None:
+    assert not has_mention(name, [f"{surname} задал вопрос."])
+    assert not has_mention(surname, [f"{name} задал вопрос."])
+    assert has_mention(surname, [f"Спросили {surname}а."])
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    "left,right", [("нет", ""), ("", "нет"), ("нет", "да"), ("нет", "нет")]
+)
+def test_negative_action_does_not_identify_speaker(left: str, right: str) -> None:
+    primary = {
+        **dict.fromkeys(ROLES, ""),
+        "speaker": "Инна",
+        "addressee": "Пётр",
+        "action": "спросить",
+        "status": "confirmed",
+        "state": left,
+    }
+    claim = {**primary, "speaker": "Пётр", "addressee": "Инна", "state": right}
+    for role in ("open", "speaker"):
+        assert compare_roles(primary, claim, "conflict", ["speaker"], role) == (
+            "uncertain",
+            [],
+        )
+
+
+# @verifies REQ-FACT-002
+def test_speaker_in_the_reply_is_not_the_speaker_in_the_question() -> None:
+    primary = {
+        **dict.fromkeys(ROLES, ""),
+        "speaker": "Илья",
+        "addressee": "Вика",
+        "action": "спросить",
+        "status": "confirmed",
+    }
+    reply = {**primary, "speaker": "Вика", "action": "ответить", "addressee": "Илья"}
+    assert compare_roles(primary, reply, "conflict", ["speaker"], "speaker") == (
+        "uncertain",
+        [],
+    )
 
 
 # @verifies REQ-FACT-005

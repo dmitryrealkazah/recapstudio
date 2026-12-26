@@ -29,6 +29,13 @@ def _speech() -> Transcript:
     )
 
 
+def _focus(role: str = "open", lemma: str = "") -> Json:
+    data = {"kind": "action" if lemma else "open", "role": role, "lemma": lemma}
+    return {
+        "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(data)}}]
+    }
+
+
 def _reply(*, compare: bool = False, parsed: bool = False, **fields: object) -> Json:
     result: Json = {
         "status": "uncertain",
@@ -63,6 +70,7 @@ def _reply(*, compare: bool = False, parsed: bool = False, **fields: object) -> 
         }
     elif "frameIds" not in fields:
         result["priorEvidence"] = []
+        result["anchor"] = ""
     result.update(fields)
     return {
         "choices": [
@@ -137,6 +145,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         annotations.return_value = ("v1", {75: [face]})
         chat = server.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _focus(),
             _reply(
                 status="confirmed",
                 answer="Виден красный прямоугольник.",
@@ -145,10 +154,10 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
                 frameIds=["f75"],
             ),
             _reply(compare=True, status="confirmed", segmentIds=[]),
-            _reply(parsed=True, action="видеть"),
+            _reply(parsed=True, action="видеть", anchor="Виден документ"),
         ]
         result = run()
-        first, second, _ = chat.call_args_list
+        _, first, second, _ = chat.call_args_list
         parts = first.args[0]["messages"][1]["content"]
         data = json.loads(parts[0]["text"])
         assert data["speech"] == ""
@@ -190,6 +199,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
             {"frameId": "f54", "timeMs": 2160},
         ]
         chat.side_effect = [
+            _focus(),
             _reply(frameIds=["f52"]),
             _reply(compare=True, segmentIds=["s1"]),
         ]
@@ -216,6 +226,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         story["events"][0]["segmentIds"] = []
         story["events"][0]["frames"] = [{"frameId": "f5", "timeMs": 200}]
         chat.side_effect = [
+            _focus(),
             _reply(frameIds=["f5"]),
             _reply(compare=True, segmentIds=[]),
         ]
@@ -237,7 +248,7 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
             with pytest.raises(Cancelled):
                 run()
             assert decode.call_args.args[1][-1] == 149
-            assert chat.call_count == 7
+            assert chat.call_count == 10
 
 
 # @verifies REQ-REV-003
@@ -332,7 +343,11 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             priorEvidence=["s332", "s333"],
             segmentIds=["s333", "s345", "s348"],
         )
-        chat.side_effect = [observation, _reply(compare=True, claimKey="warning:1:1")]
+        chat.side_effect = [
+            _focus(),
+            observation,
+            _reply(compare=True, claimKey="warning:1:1"),
+        ]
         result = generate_recheck(
             project,
             story,
@@ -348,14 +363,15 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             Mock(),
         )
         admit.assert_not_called()
-        initial, matched = chat.call_args_list
+        _, initial, matched = chat.call_args_list
         source = json.loads(initial.args[0]["messages"][1]["content"])
         assert "targetSegmentIds" not in source
         assert source["targetRange"] == {"first": "s345", "last": "s348"}
         schema = initial.args[0]["response_format"]["json_schema"]["schema"][
             "properties"
         ]
-        assert list(schema)[:3] == ["priorEvidence", "fact", "answer"]
+        assert list(schema)[:2] == ["priorEvidence", "anchor"]
+        assert list(schema).index("subject") < list(schema).index("fact")
         earlier = schema["priorEvidence"]["items"]["enum"]
         assert "s332" in earlier and "s344" in earlier and "s345" not in earlier
         continuous = "\n".join(
@@ -395,7 +411,7 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         assert result["segmentIds"] == ["s332", "s333", "s345", "s348"]
         assert data["primary"]["segmentIds"] == result["segmentIds"]
         invalid = _reply(compare=True, claimKey="summary:4")
-        chat.side_effect = [observation, invalid, invalid]
+        chat.side_effect = [_focus(), observation, invalid, invalid]
         with pytest.raises(ServerError, match="ссылки"):
             generate_recheck(
                 project,
@@ -500,6 +516,7 @@ def test_unlinked_previous_phrase_in_epilogue(
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _focus("addressee", "помогать"),
             _reply(
                 status="confirmed",
                 answer="Им — матери и новорождённому.",
@@ -511,6 +528,7 @@ def test_unlinked_previous_phrase_in_epilogue(
                 answer="Им — матери и новорождённому.",
                 fact=correct,
                 actor="Соседи",
+                anchor="Им помогают соседи",
                 action="помогать",
                 addressee="Мать и новорождённый",
                 segmentIds=["s1", "s2"],
@@ -521,7 +539,7 @@ def test_unlinked_previous_phrase_in_epilogue(
                 claimKey="thread:2",
                 distinct=["addressee"],
             ),
-            _reply(parsed=True, action="помогать", addressee="Родители"),
+            _reply(parsed=True, action="помогать", addressee="Родители", anchor=wrong),
         ]
         result = generate_recheck(
             project,
@@ -539,7 +557,7 @@ def test_unlinked_previous_phrase_in_epilogue(
             Event(),
             Mock(),
         )
-        assert chat.call_count == 4
+        assert chat.call_count == 5
         system, user = chat.call_args_list[-2].args[0]["messages"]
         assert (
             len((system["content"] + user["content"]).encode()) + 512
@@ -568,13 +586,19 @@ def test_unlinked_previous_phrase_in_epilogue(
             assert claims["arc:2:outcome"]["text"] == "Кому помогают?"
             assert "arc:2:setup" not in claims
         assert "Сюжетная линия №2" in result["level"] and wrong in result["level"]
-        assert result["correction"] == correct
+        assert result["correction"] == "Адресат: Мать и новорождённый"
         assert result["actor"] == "Соседи" and result["segmentIds"] == ["s1", "s2"]
         assert (result["startMs"], result["endMs"]) == (510, 900)
 
 
 # @verifies REQ-REV-003
-def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("speaker", "addressee", "expected"),
+    [("Сынок", "Мам", ("Сынок", "Мам", "Алла")), ("Сын", "Мать", ("", "", "Алла"))],
+)
+def test_same_primary_despite_contradictory_titles_and_recap(
+    tmp_path: Path, speaker: str, addressee: str, expected: tuple[str, str, str]
+) -> None:
     project = create_project(tmp_path, Draft("Серия", 5))
     speech = _speech()
     speech["segments"] = [
@@ -597,9 +621,10 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         status="confirmed",
         answer="Сын спрашивает мать. По её словам, угрожала Алла.",
         fact="Сын спрашивает мать об угрозах Аллы.",
-        speaker="Сын",
-        addressee="Мать",
+        speaker=speaker,
+        addressee=addressee,
         actor="Алла",
+        anchor="Алла грозилась",
         action="угрожать",
         segmentIds=["s1", "s2"],
     )
@@ -608,9 +633,11 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _focus("actor", "угрожать"),
             primary,
             _reply(compare=True, status="confirmed", claimKey="title:1"),
-            _reply(parsed=True, action="угрожать", actor="Алла"),
+            _reply(parsed=True, action="угрожать", actor="Алла", anchor=right),
+            _focus("actor", "угрожать"),
             malformed,
             primary,
             _reply(
@@ -625,7 +652,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                 claimKey="title:1",
                 distinct=["actor"],
             ),
-            _reply(parsed=True, action="угрожать", actor="Отец Аллы"),
+            _reply(parsed=True, action="угрожать", actor="Отец Аллы", anchor=wrong),
         ]
         answers = []
         for version in (right, wrong):
@@ -650,7 +677,9 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                     Mock(),
                 )
             )
-        first, good, _, repeated, retry, reversed_roles, bad, _ = chat.call_args_list
+        _, first, good, _, _, repeated, retry, reversed_roles, bad, _ = (
+            chat.call_args_list
+        )
         assert reversed_roles.args[0]["messages"][1] == bad.args[0]["messages"][1]
         assert "Ответ неверен" in bad.args[0]["messages"][0]["content"]
         assert first == repeated
@@ -669,13 +698,9 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         assert [r["status"] for r in answers] == ["uncertain", "conflict"]
         assert not answers[0]["correction"]
         assert answers[1]["level"] == f"Заголовок сцены №1: «{wrong}»"
-        assert answers[1]["correction"] == "Сын спрашивает мать об угрозах Аллы."
+        assert answers[1]["correction"] == "Исполнитель: Алла"
         for result in answers:
-            assert (result["speaker"], result["addressee"], result["actor"]) == (
-                "Сын",
-                "Мать",
-                "Алла",
-            )
+            assert (result["speaker"], result["addressee"], result["actor"]) == expected
 
 
 # @verifies REQ-REV-003
@@ -758,9 +783,11 @@ def test_explicit_level_excludes_competing_claims(
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _focus("state"),
             _reply(
                 status="confirmed",
                 fact="Передача только обещана.",
+                anchor="Я отдам его завтра.",
                 action="передать",
                 state="план",
                 answer="Обещает отдать завтра.",
@@ -771,7 +798,14 @@ def test_explicit_level_excludes_competing_claims(
             _reply(
                 compare=True, status="conflict", claimKey=allowed, distinct=["state"]
             ),
-            _reply(parsed=True, action="передать", state="выполнено"),
+            _reply(
+                parsed=True,
+                action="передать",
+                state="выполнено",
+                anchor="письмо"
+                if allowed in ("event:e2", "summary:2", "thread:2")
+                else "Письмо",
+            ),
         ]
         result = generate_recheck(
             project,
@@ -787,21 +821,21 @@ def test_explicit_level_excludes_competing_claims(
             Event(),
             Mock(),
         )
-        initial = chat.call_args_list[0]
+        initial = chat.call_args_list[1]
         assert (
             json.loads(initial.args[0]["messages"][1]["content"])["question"]
             == "Что произошло в этом событии?"
         )
         assert result["segmentIds"] == ["s1", "s2"]
         if allowed is None:
-            chat.assert_called_once()
+            assert chat.call_count == 2
             assert (
                 result["status"] == "uncertain"
                 and result["answer"] == "Обещает отдать завтра."
             )
             assert not result["level"] and not result["correction"]
             return
-        match, retry = chat.call_args_list[1:3]
+        match, retry = chat.call_args_list[2:4]
         for call in (match, retry):
             request = call.args[0]
             schema = request["response_format"]["json_schema"]["schema"]["properties"]
@@ -809,7 +843,7 @@ def test_explicit_level_excludes_competing_claims(
             data = json.loads(request["messages"][1]["content"])
             assert list(data["claims"]) == [allowed]
             assert data["speech"] == "s1: Письмо у меня.\ns2: Я отдам его завтра."
-        assert result["correction"] == "Передача только обещана."
+        assert result["correction"] == "Состояние: план"
         assert data["claims"][allowed]["text"] in result["level"]
 
 
@@ -873,16 +907,18 @@ def test_numbered_source_outside_local_scenes(
     ):
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _focus("state", "уехать"),
             _reply(
                 status="confirmed",
                 fact="Только планирует отъезд.",
+                anchor="Собираюсь уехать.",
                 action="уехать",
                 state="план",
                 answer="Пока только план.",
                 segmentIds=["s2"],
             ),
             _reply(compare=True, status="conflict", claimKey=key, distinct=["state"]),
-            _reply(parsed=True, action="уехать", state="выполнено"),
+            _reply(parsed=True, action="уехать", state="выполнено", anchor=text),
         ]
         result = generate_recheck(
             project,
@@ -899,7 +935,7 @@ def test_numbered_source_outside_local_scenes(
             Mock(),
         )
         extract.assert_not_called()
-        initial, match, _ = chat.call_args_list
+        _, initial, match, _ = chat.call_args_list
         local = json.loads(initial.args[0]["messages"][1]["content"])
         data = json.loads(match.args[0]["messages"][1]["content"])
         assert data["sceneId"] == 2 and list(data["claims"]) == [key]
@@ -958,6 +994,7 @@ def test_document_heading_resolution_at_64k(tmp_path: Path) -> None:
         with patch("backend.generation.recheck.connect") as connect:
             chat = connect.return_value.__enter__.return_value.chat
             chat.side_effect = [
+                _focus(),
                 _reply(frameIds=["f4"]),
                 _reply(compare=True, segmentIds=[]),
             ]
@@ -975,7 +1012,7 @@ def test_document_heading_resolution_at_64k(tmp_path: Path) -> None:
                 Event(),
                 Mock(),
             )
-            request = chat.call_args_list[0].args[0]
+            request = chat.call_args_list[1].args[0]
             system, user = request["messages"]
             assert "сначала прочти заголовок" in system["content"]
             assert "если их явно не спросили" in system["content"]

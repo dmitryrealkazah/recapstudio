@@ -55,6 +55,7 @@ def _check(
     )
     answer: Json = {
         "priorEvidence": [],
+        "anchor": "Лена беременна",
         "status": "uncertain" if uncertain else "confirmed",
         "answer": "Беременна Лена, не Катя.",
         "fact": "" if uncertain else "Кате сообщили о беременности Лены.",
@@ -78,15 +79,23 @@ def _check(
 
     def reply(request: Json) -> Json:
         nonlocal attempts
+        data = json.loads(request["messages"][1]["content"])
+        if data.keys() == {"question"}:
+            frame = {"kind": "condition", "role": "subject", "lemma": "беременность"}
+            return {
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": json.dumps(frame)}}
+                ]
+            }
         if calls is not None:
             calls.append(request)
         if cancel == "chat":
             stop.set()
-        data = json.loads(request["messages"][1]["content"])
         second = "primary" in data
         result = review if second else answer
         if "claim" in data:
             result = {
+                "anchor": "Катя беременна",
                 "subject": "Катя",
                 "actor": "",
                 "addressee": "",
@@ -130,6 +139,7 @@ def test_addressee_is_not_subject() -> None:
     first, second, parsed = calls
     assert json.loads(parsed["messages"][1]["content"]) == {
         "question": "Кто беременна?",
+        "focus": {"kind": "condition", "role": "subject", "lemma": "беременность"},
         "claim": "Катя беременна.",
     }
     sources = json.loads(first["messages"][1]["content"])
@@ -140,7 +150,8 @@ def test_addressee_is_not_subject() -> None:
         == "Катя беременна."
     )
     schema = first["response_format"]["json_schema"]["schema"]["properties"]
-    assert list(schema)[:3] == ["priorEvidence", "fact", "answer"]
+    assert list(schema)[:2] == ["priorEvidence", "anchor"]
+    assert list(schema).index("subject") < list(schema).index("fact")
     assert schema["priorEvidence"]["maxItems"] == 0
     assert schema["frameIds"]["maxItems"] == 0
     assert schema["segmentIds"]["items"]["enum"] == ["s1"]
@@ -155,7 +166,7 @@ def test_addressee_is_not_subject() -> None:
     assert result["level"] == "Событие e1: «Катя беременна.»" and result[
         "segmentIds"
     ] == ["s1"]
-    assert result["correction"] == "Кате сообщили о беременности Лены."
+    assert result["correction"] == "Предмет сообщения: Лена"
     assert not result.keys() & {"fact", "claimKey", "priorEvidence"}
 
 
@@ -250,6 +261,8 @@ def test_source_number_only_when_unambiguous(
         ({"segmentIds": ["s1", "s1"]}, False),
         ({"fact": ""}, False),
         ({"fact": "primary.actor"}, False),
+        ({"anchor": "Домысел"}, False),
+        ({"answer": "Она говорит: «Выдуманная цитата»."}, False),
         ({"correction": "Катя беременна."}, True),
         ({"level": ""}, True),
         ({"answer": None}, False),

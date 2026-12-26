@@ -72,7 +72,9 @@ def _materials() -> tuple[Dialogue, Transcript, Json]:
 
 def _ordinary() -> list[Json]:
     return [
+        _reply(kind="condition", role="subject", lemma="беременность"),
         _reply(
+            anchor="она беременна",
             priorEvidence=["s1"],
             fact="Лена беременна.",
             answer="Речь о Лене.",
@@ -90,6 +92,7 @@ def _ordinary() -> list[Json]:
         ),
         _reply(claimKey="title:3", status="confirmed", distinct=[]),
         _reply(
+            anchor="Катя беременна",
             speaker="",
             addressee="",
             subject="Катя",
@@ -149,7 +152,7 @@ def test_false_confirmation_of_title_and_distant_evidence(tmp_path: Path) -> Non
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = _ordinary()
         result = _run(tmp_path, Event())
-        primary, selection, claim = [
+        frame, primary, selection, claim = [
             json.loads(c.args[0]["messages"][1]["content"]) for c in chat.call_args_list
         ]
     assert (
@@ -165,13 +168,309 @@ def test_false_confirmation_of_title_and_distant_evidence(tmp_path: Path) -> Non
     )
     assert list(selection["claims"]) == ["title:3"]
     assert [f["text"] for f in selection["memory"]] == ["Старая версия"]
-    assert claim == {"question": "Кто беременна?", "claim": "Катя беременна."}
-    assert result["status"] == "conflict" and result["correction"] == "Лена беременна."
+    assert frame == {"question": "Кто беременна?"}
+    assert claim == {**frame, "focus": primary["focus"], "claim": "Катя беременна."}
+    assert (
+        result["status"] == "conflict"
+        and result["correction"] == "Предмет сообщения: Лена"
+    )
     assert result["differences"] == [
         {"role": "subject", "expected": "Лена", "actual": "Катя"}
     ]
     assert result["segmentIds"] == ["s1", "s45"] and result["sceneIds"] == [3]
     assert "Контекст ограничен" in result["answer"]
+
+
+# @verifies REQ-FACT-002
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("kind", "role", "lemma", "question", "phrase", "title", "observed", "claimed"),
+    [
+        (
+            "speech",
+            "speaker",
+            "спросить",
+            "Кто задал вопрос о ключах?",
+            "Инна спросила Петра, где ключи.",
+            "Пётр спросил про ключи.",
+            {"speaker": "Инна", "addressee": "Пётр"},
+            {"speaker": "Пётр"},
+        ),
+        (
+            "action",
+            "actor",
+            "нарисовать",
+            "Кто нарисовал афишу?",
+            "Глеб сказал, что Нина нарисовала афишу.",
+            "Глеб нарисовал афишу.",
+            {"speaker": "Глеб", "actor": "Нина"},
+            {"actor": "Глеб"},
+        ),
+        (
+            "condition",
+            "subject",
+            "победа",
+            "О чьей победе объявили?",
+            "Тимур сообщил Кире о победе Риты.",
+            "Кира победила и получила медаль.",
+            {"speaker": "Тимур", "addressee": "Кира", "subject": "Рита"},
+            {"subject": "Кира"},
+        ),
+        (
+            "condition",
+            "subject",
+            "победа",
+            "О чьей победе объявили?",
+            "Тимур сообщил Кире о победе Риты.",
+            "Тимур рассказал Кире, что Рита победила.",
+            {"speaker": "Тимур", "addressee": "Кира", "subject": "Рита"},
+            {"speaker": "Тимур", "addressee": "Кира", "subject": "Рита"},
+        ),
+    ],
+)
+def test_shared_focus_when_checking_a_title(
+    tmp_path: Path,
+    kind: str,
+    role: str,
+    lemma: str,
+    question: str,
+    phrase: str,
+    title: str,
+    observed: Json,
+    claimed: Json,
+) -> None:
+    story, speech, analysis = _materials()
+    speech["segments"][44]["text"] = phrase
+    analysis["scenes"][2]["title"] = title
+    focus = {"kind": kind, "role": role, "lemma": lemma}
+    roles: Json = {
+        "speaker": "",
+        "addressee": "",
+        "actor": "",
+        "subject": "",
+        "action": lemma,
+        "state": "",
+        "status": "confirmed",
+    }
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(**focus),
+            _reply(
+                **(roles | observed),
+                priorEvidence=[],
+                anchor=phrase,
+                fact="Длинный пересказ с лишней деталью.",
+                answer=observed[role],
+                knowledge="",
+                alternatives=[],
+                segmentIds=["s45"],
+                frameIds=[],
+            ),
+            _reply(
+                status="conflict" if role == "actor" else "confirmed",
+                claimKey="title:3",
+                distinct=[role] if role == "actor" else [],
+            ),
+            _reply(**(roles | claimed), anchor=title),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            question + " Верен ли заголовок сцены?",
+            False,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+        )
+        requests = [c.args[0] for c in chat.call_args_list]
+    framing, source, selection, claim = [
+        json.loads(r["messages"][1]["content"]) for r in requests
+    ]
+    assert framing == {"question": question}
+    assert source["focus"] == claim["focus"] == selection["focus"] == focus
+    assert title not in str(source) and "Старая версия" not in str(source)
+    assert claim == {"question": question, "focus": focus, "claim": title}
+    for request in (requests[1], requests[3]):
+        schema = request["response_format"]["json_schema"]["schema"]["properties"]
+        assert schema["action"]["enum"] == [lemma, ""]
+        assert set(schema["state"]["enum"]) == {"", "да", "нет"}
+    if observed == claimed:
+        assert result["status"] == "confirmed"
+        assert not result["differences"] and not result["correction"]
+        return
+    assert result["status"] == "conflict"
+    assert result["differences"] == [
+        {"role": role, "expected": observed[role], "actual": claimed[role]}
+    ]
+    assert (
+        observed[role] in result["correction"] and "лишней" not in result["correction"]
+    )
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize("scenario", ["negative", "source", "claim"])
+def test_unproven_swap_cannot_supply_correction(tmp_path: Path, scenario: str) -> None:
+    story, speech, analysis = _materials()
+    role = "subject" if scenario == "claim" else "speaker"
+    phrase, title = "Инна спросила, где ключи.", "Пётр спросил, где ключи."
+    focus = {"kind": "speech", "role": role, "lemma": "спросить"}
+    question = "Кто задал вопрос?"
+    if scenario == "negative":
+        phrase = "Инна не спрашивала Петра, где ключи."
+    if scenario == "claim":
+        question = "О ком сообщили?"
+        phrase, title = "Сообщили об Инне.", "Сообщили о Петре."
+        focus = {"kind": "condition", "role": role, "lemma": "сообщить"}
+    speech["segments"][44]["text"] = phrase
+    analysis["scenes"][2]["title"] = title
+    common = {
+        "speaker": "",
+        "addressee": "",
+        "actor": "",
+        "subject": "",
+        "action": focus["lemma"],
+        "state": "",
+        "status": "confirmed",
+    }
+    left = common | {role: "Инна", "anchor": phrase}
+    right = common | {role: "Пётр", "anchor": title}
+    if scenario == "claim":
+        right["addressee"] = "Инна"
+    else:
+        left["addressee"] = "Пётр"
+        if scenario == "negative":
+            left["state"] = "нет"
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(**focus),
+            _reply(
+                **left,
+                priorEvidence=[],
+                fact=phrase,
+                answer=phrase,
+                knowledge="",
+                alternatives=[],
+                segmentIds=["s45"],
+                frameIds=[],
+            ),
+            _reply(status="confirmed", claimKey="title:3", distinct=[]),
+            _reply(**right),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            question + " Верен ли заголовок сцены?",
+            False,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+        )
+        selection = json.loads(chat.call_args_list[2].args[0]["messages"][1]["content"])
+    if scenario == "source":
+        assert not selection["primary"]["addressee"]
+        assert not result["addressee"]
+    assert result["status"] == "uncertain" and not result["correction"]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("pause", [False, True])
+def test_reaction_does_not_follow_the_next_conversation(
+    tmp_path: Path, pause: bool
+) -> None:
+    story, speech, _ = _materials()
+    speech["segments"].extend(
+        Segment(
+            segmentId=f"s{i}",
+            startMs=i * 100,
+            endMs=i * 100 + 80,
+            text="Посторонний разговор.",
+        )
+        for i in range(61, 130)
+    )
+    if pause:
+        for s in speech["segments"][46:]:
+            s["startMs"] += 9000
+            s["endMs"] += 9000
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            *_ordinary()[:2],
+            _reply(status="uncertain", claimKey="", distinct=[]),
+        ]
+        generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Кто беременна?",
+            False,
+            None,
+            None,
+            None,
+            None,
+            Event(),
+            Mock(),
+        )
+        for call in chat.call_args_list[1:]:
+            speech_text = json.loads(call.args[0]["messages"][1]["content"])["speech"]
+            assert "s46:" in speech_text and "s105:" not in speech_text
+            assert ("s47:" in speech_text) != pause
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"subject": "Лена и незнакомец"},
+        {"anchor": "У нас с Леной будет ребёнок."},
+    ],
+)
+def test_retry_invented_participant_or_prior_phrase_as_anchor(
+    tmp_path: Path, unsupported: Json
+) -> None:
+    framing, observation, selection, claim = _ordinary()
+    values = json.loads(observation["choices"][0]["message"]["content"])
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            framing,
+            _reply(**(values | unsupported)),
+            observation,
+            selection,
+            claim,
+        ]
+        result = _run(tmp_path, Event())
+        first, retry = [call.args[0]["messages"] for call in chat.call_args_list[1:3]]
+    assert first[1] == retry[1] and "Ответ неверен" in retry[0]["content"]
+    assert result["subject"] == "Лена" and "незнакомец" not in str(result)
+
+
+def test_cancel_after_question_before_sources(tmp_path: Path) -> None:
+    stop = Event()
+
+    def frame(request: Json) -> Json:
+        assert set(json.loads(request["messages"][1]["content"])) == {"question"}
+        stop.set()
+        return _ordinary()[0]
+
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = frame
+        with pytest.raises(Cancelled):
+            _run(tmp_path, stop)
+        chat.assert_called_once()
 
 
 # @verifies REQ-FACT-003
@@ -182,7 +481,9 @@ def test_context_pressure_keeps_both_targets_and_marks_gap(tmp_path: Path) -> No
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
+            _reply(kind="speech", role="speaker", lemma="говорить"),
             _reply(
+                anchor="",
                 priorEvidence=[],
                 fact="",
                 answer="Неясно.",
@@ -214,7 +515,7 @@ def test_context_pressure_keeps_both_targets_and_marks_gap(tmp_path: Path) -> No
             Event(),
             Mock(),
         )
-        for call in chat.call_args_list:
+        for call in chat.call_args_list[1:]:
             data = json.loads(call.args[0]["messages"][1]["content"])
             assert "s45: Катя, она беременна.\n…\ns47: Да." in data["speech"]
             assert data["targetRange"] == {"first": "s45", "last": "s47"}
@@ -283,7 +584,7 @@ def test_stop_before_judgment(tmp_path: Path) -> None:
         ]
         with pytest.raises(Cancelled):
             _run(tmp_path, stop, independent=True, progress=progress)
-        assert chat.call_count == 4
+        assert chat.call_count == 5
 
 
 # @verifies REQ-FACT-004
@@ -300,7 +601,7 @@ def test_invalid_alternative_cannot_replace_the_result(tmp_path: Path) -> None:
         chat.side_effect = [*_ordinary(), invalid, invalid]
         with pytest.raises(ServerError, match="Повторно"):
             _run(tmp_path, Event(), independent=True)
-        assert chat.call_count == 5
+        assert chat.call_count == 6
 
 
 # @verifies REQ-FACT-004
@@ -334,7 +635,7 @@ def test_retry_alternative_without_sources(tmp_path: Path, grounded: bool) -> No
             ),
         ]
         result = _run(tmp_path, Event(), independent=True)
-        first, retry, judge = [c.args[0]["messages"] for c in chat.call_args_list[3:]]
+        first, retry, judge = [c.args[0]["messages"] for c in chat.call_args_list[4:]]
         assert first[1] == retry[1] and "Ответ неверен" in retry[0]["content"]
         alternative = json.loads(judge[1]["content"])["alternative"]
         assert alternative["segmentIds"] == (["s45"] if grounded else [])
@@ -368,6 +669,7 @@ def test_contradictory_crop_judgment_revokes_correction(tmp_path: Path) -> None:
             ),
             _reply(
                 status="confirmed",
+                anchor="Код 71",
                 speaker="",
                 addressee="",
                 subject="",
