@@ -20,9 +20,11 @@ from backend.ipc import (
     cast_commands,
     continuity_commands,
     dialogue_commands,
+    insight_commands,
     narrative_commands,
     scene_commands,
 )
+from backend.ipc.insight_commands import text as _text
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ class Question:
     text: str
     visual: bool
     target: Target | None
+    options: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class Selection:
     film: str | None
     question: Question | None
     recheck_id: str | None
+    insight: insight_commands.Request | None
 
     @property
     def project(self) -> ProjectFile:
@@ -110,18 +114,12 @@ class Selection:
         )
 
 
-def _text(fields: dict[str, object], name: str) -> str:
-    value = fields.pop(name, None)
-    if not isinstance(value, str) or not value.strip() or "\0" in value:
-        raise ValueError(f"Укажите {name}")
-    return value
-
-
 def selection(
     project: ProjectFile, fields: dict[str, object], method: str
 ) -> Selection:
     question = None
     identity = None
+    insight = insight_commands.request(fields, method)
     if method == "generateRecheck":
         visual = fields.pop("visual", None)
         if not isinstance(visual, bool):
@@ -130,7 +128,11 @@ def selection(
         if "target" in fields:
             target = targets({"target": fields.pop("target")}, {"target"})["target"]
         question = Question(
-            _text(fields, "eventId"), _text(fields, "question"), visual, target
+            _text(fields, "eventId"),
+            _text(fields, "question"),
+            visual,
+            target,
+            insight_commands.question_options(fields, visual),
         )
     elif method == "recheck":
         identity = _text(fields, "recheckId")
@@ -169,12 +171,13 @@ def selection(
         film,
         question,
         identity,
+        insight,
     )
 
 
 # @requirement REQ-REV-004
 def read(choice: Selection) -> dict[str, object]:
-    identity = choice.recheck_id
+    identity = choice.insight.identity if choice.insight else choice.recheck_id
     empty: dict[str, object] = {"result": None} if identity else {"items": []}
     with project_lock(choice.project):
         if choice.film != cast_commands.source_key(choice.project):
@@ -184,6 +187,16 @@ def read(choice: Selection) -> dict[str, object]:
                 return empty
         except ValueError:
             return empty
+        if choice.insight:
+            records = insight_commands.records(choice, identity)
+            if identity:
+                record = next(records, None)
+                return {
+                    "result": {**record["answer"], **record["summary"]}
+                    if record
+                    else None
+                }
+            return {"items": [record["summary"] for record in records]}
         files = Files(choice.project)
         files.index()
         prefix = choice.prefix
@@ -211,71 +224,104 @@ def run(
     stop: Event,
     emit: Callable[[ipc.Progress], None],
     publish_first: Callable[[Path, Path], None],
-) -> ipc.RecheckReady | ipc.Stopped | ipc.Failed:
+) -> ipc.RecheckReady | ipc.InsightReady | ipc.Stopped | ipc.Failed:
+    stage = "insight" if choice.insight else "recheck"
+
     def progress(current: int, total: int) -> None:
         emit(
             ipc.Progress(
                 type="event",
                 event="progress",
                 runId=run_id,
-                stage="recheck",
+                stage=stage,
                 current=current,
                 total=total,
             )
         )
 
     try:
-        from backend.generation.recheck import generate_recheck
-
         question = choice.question
-        assert question is not None
+        if choice.insight:
+            options = choice.insight.options
+        else:
+            assert question is not None
+            options = question.options
         with project_lock(choice.project):
             choice.check_film()
             inputs = choice.inputs()
             if inputs is None:
                 raise ValueError("Источники проверки устарели.")
-            if not any(
+            if question and not any(
                 e["eventId"] == question.event_id for e in inputs.story["events"]
             ):
                 raise ValueError("Нет такого события в хронологии.")
+            saved = insight_commands.dependencies(choice, options)
         started = monotonic_ns()
-        answer = generate_recheck(
-            choice.project,
-            inputs.story,
-            inputs.speech,
-            question.event_id,
-            question.text,
-            question.visual,
-            question.target,
-            cast(dict[str, Any] | None, inputs.analysis),
-            inputs.narrative,
-            inputs.continuity,
-            stop,
-            progress,
-        )
         identity = uuid4().hex
-        summary = {
-            "recheckId": identity,
-            "eventId": question.event_id,
-            "question": question.text,
-            "visual": question.visual,
-            "target": question.target,
-            "elapsedMs": (monotonic_ns() - started) // 1_000_000,
-        }
+        summary = options.copy()
+        if question:
+            from backend.generation.recheck import generate_recheck
+
+            extras = saved.copy()
+            for key in ("independent", "withDetail", "region"):
+                if key in options:
+                    extras["detail" if key == "withDetail" else key] = options[key]
+            answer = generate_recheck(
+                choice.project,
+                inputs.story,
+                inputs.speech,
+                question.event_id,
+                question.text,
+                question.visual,
+                question.target,
+                cast(dict[str, Any] | None, inputs.analysis),
+                inputs.narrative,
+                inputs.continuity,
+                stop,
+                progress,
+                **extras,
+            )
+            prefix = choice.prefix
+            summary.update(
+                recheckId=identity,
+                eventId=question.event_id,
+                question=question.text,
+                visual=question.visual,
+                target=question.target,
+            )
+        else:
+            answer = insight_commands.generate(
+                choice, inputs, options, saved, stop, progress
+            )
+            prefix = insight_commands.prefix(choice, options["kind"] == "review")
+            summary["insightId"] = identity
+        summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
         data = json.dumps(
             {"summary": summary, "answer": answer}, ensure_ascii=False
         ).encode()
 
+        # @requirement REQ-FACT-008
         def commit(pending: Path, final: Path) -> None:
             choice.check_film()
-            if choice.inputs() != inputs:
+            if (
+                choice.inputs() != inputs
+                or insight_commands.dependencies(choice, options) != saved
+            ):
                 raise ValueError("Источник изменился во время проверки.")
             publish_first(pending, final)
 
         with project_lock(choice.project):
             files = Files(choice.project)
             files.index()
-            files.put(choice.prefix + identity, data, stop=stop, publish=commit)
+            files.put(prefix + identity, data, stop=stop, publish=commit)
+        if choice.insight:
+            return ipc.InsightReady(
+                type="event",
+                event="insightReady",
+                runId=run_id,
+                stage=stage,
+                insightId=identity,
+            )
         return ipc.RecheckReady(
             type="event",
             event="recheckReady",
@@ -285,18 +331,16 @@ def run(
         )
     except Exception as exc:
         if stop.is_set():
-            return ipc.Stopped(
-                type="event", event="stopped", runId=run_id, stage="recheck"
-            )
-        logger.exception("Ошибка проверки события %s", run_id)
+            return ipc.Stopped(type="event", event="stopped", runId=run_id, stage=stage)
+        logger.exception("Ошибка анализа %s %s", stage, run_id)
         return ipc.Failed(
             type="event",
             event="failed",
             runId=run_id,
-            stage="recheck",
+            stage=stage,
             error=ipc.Error(
-                code="recheckFailed",
-                stage="recheck",
+                code=f"{stage}Failed",
+                stage=stage,
                 message=str(exc) or type(exc).__name__,
             ),
         )

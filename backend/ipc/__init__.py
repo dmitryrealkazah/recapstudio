@@ -431,6 +431,9 @@ def serve(
             "rechecks",
             "recheck",
             "generateRecheck",
+            "insights",
+            "insight",
+            "generateInsight",
             "recognizeCast",
             "cast",
             "castFaces",
@@ -485,7 +488,14 @@ def serve(
                         experiment = narrative_commands.selection(saved, fields)
                     elif method in ("continuity", "generateContinuity"):
                         experiment = continuity_commands.selection(saved, fields)
-                    elif method in ("rechecks", "recheck", "generateRecheck"):
+                    elif method in (
+                        "rechecks",
+                        "recheck",
+                        "generateRecheck",
+                        "insights",
+                        "insight",
+                        "generateInsight",
+                    ):
                         experiment = recheck_commands.selection(saved, fields, method)
                     elif method == "recognizeCast":
                         experiment = cast_commands.selection(saved, fields)
@@ -519,6 +529,8 @@ def serve(
                     "continuity",
                     "rechecks",
                     "recheck",
+                    "insights",
+                    "insight",
                 ):
                     epoch = transcript_epoch
                     catalog_epoch = cast_epoch
@@ -532,6 +544,8 @@ def serve(
                         "continuity",
                         "rechecks",
                         "recheck",
+                        "insights",
+                        "insight",
                     )
                     depends_on_cast = (
                         reads_cast
@@ -546,6 +560,8 @@ def serve(
                                 "continuity",
                                 "rechecks",
                                 "recheck",
+                                "insights",
+                                "insight",
                             )
                             and params.get("mode") == "characters"
                         )

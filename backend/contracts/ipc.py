@@ -114,6 +114,11 @@ class RecheckReady(RunEvent):
     recheckId: str
 
 
+class InsightReady(RunEvent):
+    event: Literal["insightReady"]
+    insightId: str
+
+
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
@@ -140,6 +145,7 @@ type Event = (
     | NarrativeReady
     | ContinuityReady
     | RecheckReady
+    | InsightReady
     | Transcribed
     | DialogueGenerated
     | Stopped
