@@ -63,6 +63,7 @@ async function setup(withReport = false, defer: Command['method'][] = []) {
       case 'continuity': return respond({ result: report });
       case 'rechecks': return respond({ items: cmd.params.continuityId || !withReport ? [summary] : [] });
       case 'generateRecheck': return respond({ runId: run.runId });
+      case 'generateInsight': return respond({ runId: `i${calls('generateInsight').length}` });
       case 'stop': return respond({ accepted: true });
     }
   });
@@ -277,4 +278,214 @@ it('не теряет правку сцены при позднем чтении
   expect(root.querySelector('app-recheck')).toBeNull();
   expect(calls('saveScenes')).toHaveLength(0);
   expect(calls('generateRecheck')).toHaveLength(0);
+});
+
+const voices = { kind: 'speakers', insightId: 'voices', elapsedMs: 1200, target: null };
+const facts = { kind: 'facts', insightId: 'memory', elapsedMs: 3000, speakersId: 'voices', target: text };
+const insight = { type: 'event', stage: 'insight', runId: 'i1' } as const;
+const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревает сестру.', important: true,
+  kind: 'suspicion', startMs: 2300, endMs: 2400, knownBy: ['Ира'], eventIds: ['e2'], segmentIds: ['s'],
+  roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
+
+// @verifies REQ-FACT-006
+// @verifies REQ-FACT-001
+it('получает подсказку и память до разбора и использует только ссылки на сохранённые результаты', async () => {
+  const { click, field, calls, reply, settle, emit } = await setup();
+  await click('app-insights .toggle');
+  expect(calls('insights')[0].params).toEqual(key);
+  reply(calls('insights')[0], { items: [] });
+  await settle();
+  expect(field('.draft').disabled).toBe(true);
+  await click('app-insights .speakers');
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers' });
+  for (const selector of ['.sources button', '.variants button', 'app-audit .toggle', 'app-recheck .toggle']) {
+    expect(field(selector).disabled).toBe(true);
+  }
+  emit({ ...insight, event: 'insightReady', insightId: 'voices' });
+  await settle();
+  expect(field('.sources button').disabled).toBe(true);
+  reply(calls('insight')[0], { result: { ...voices, speakers: [{ segmentId: 's', startMs: 2300, endMs: 2400,
+    voice: 'Группа 2', name: '', status: 'unknown', reason: 'Лицо скрыто', frameIds: [] }] } });
+  await settle();
+  expect(field('app-insights article').textContent).toMatch(/00:00:02.300.*Теперь знаю.*Группа 2.*Не установлен.*Лицо скрыто/s);
+  await click('app-insights .facts');
+  expect(calls('generateInsight')[1].params).toEqual({ ...key, kind: 'facts', speakersId: 'voices', target: text });
+  emit({ ...insight, runId: 'i2', event: 'insightReady', insightId: 'memory' });
+  await settle();
+  reply(calls('insight')[1], { result: memory });
+  await settle();
+  expect(field('app-insights article').textContent).toMatch(/Подозрение.*Кому известно: Ира.*Сестра.*Не уверена.*Теперь знаю.*Признание/s);
+  expect(field('.memory').value).toBe('memory');
+  await click('app-insights .ask');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).toMatchObject({ eventId: 'e2', memoryId: 'memory', speakersId: 'voices' });
+});
+
+// @verifies REQ-FACT-007
+// @verifies REQ-FACT-003
+it('из отчёта переходит к источникам и вопросу с кадрами в контексте нужного пересказа', async () => {
+  const { click, field, calls, reply, settle, emit, change } = await setup(true);
+  const story = { ...key, analysisId: 'v', sceneModels: { blocks: text }, narrativeId: 'n', storyModels: { recap: text } };
+  await click('app-insights .toggle');
+  expect(calls('insights')[0].params).toEqual(story);
+  reply(calls('insights')[0], { items: [facts, voices] });
+  await settle();
+  change('.memory', 'memory');
+  change('.voices', 'voices');
+  await click('app-insights .review');
+  expect(calls('generateInsight')[0].params).toEqual({ ...story, kind: 'review', memoryId: 'memory', target: text });
+  emit({ ...insight, event: 'insightReady', insightId: 'report' });
+  await settle();
+  const row = { paragraph: 1, sentence: 2, text: 'Ира знает.', claim: 'Знала раньше', status: 'conflict',
+    reason: 'Только сейчас', correction: 'Узнала позже', segmentIds: ['s'], eventIds: ['e2'], sceneIds: [2], factIds: ['f'] };
+  reply(calls('insight')[0], { result: { kind: 'review', insightId: 'report', memoryId: 'memory', target: text,
+    elapsedMs: 1, rows: [row, { ...row, paragraph: 0, sentence: 0, status: 'missing' }] } });
+  await settle();
+  expect(field('app-insights').textContent).toMatch(/предложение 2.*Противоречие.*Узнала позже.*Теперь знаю.*Сцена 2.*Возможные пропуски/s);
+  await click('app-insights article button');
+  expect(document.activeElement?.id).toBe('scene-2');
+  await click('app-insights .ask');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).toEqual({ ...story, question: 'Подтверждается ли утверждение: «Знала раньше»?',
+    eventId: 'e2', memoryId: 'memory', speakersId: 'voices', visual: true, target: video });
+});
+
+// @verifies REQ-FACT-002
+// @verifies REQ-FACT-004
+it('сравнивает роли и показывает альтернативу без изменения внешнего профиля и старого ответа при ошибке', async () => {
+  const { click, field, calls, reply, settle, emit, change } = await setup();
+  const profiles = TestBed.inject(Profiles);
+  const assigned = { ...text, reasoning: 'off' as const };
+  profiles.assignments.set({ audit: assigned });
+  await click('app-recheck .toggle');
+  change('.event-choice', 'e1');
+  change('app-recheck input', 'Кто знал?');
+  await click('.independent');
+  change('app-recheck .reasoning', 'low');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).toMatchObject({ independent: true, target: text });
+  expect(profiles.assignments().audit).toEqual(assigned);
+  emit({ ...run, event: 'recheckReady', recheckId: 'q' });
+  await settle();
+  reply(calls('recheck')[0], { result: { ...result, independent: true, challenge: 'Могла догадаться.',
+    differences: [{ role: 'actor', expected: 'Ира', actual: 'Сестра' }] } });
+  await settle();
+  expect(field('.answer').textContent).toMatch(/Действует.*По источнику: Ира.*В утверждении: Сестра.*Могла догадаться/s);
+  await click('app-recheck .primary');
+  emit({ ...run, event: 'failed', error: { code: 'model', stage: 'recheck', message: 'Не поддерживается' } });
+  await settle();
+  expect(field('.answer').textContent).toContain('Могла догадаться');
+  expect(field('app-recheck [role=alert]').textContent).toContain('Не поддерживается');
+});
+
+// @verifies REQ-FACT-004
+it('отключает исходный low только для независимой проверки', async () => {
+  const { click, field, calls, change, emit, settle } = await setup();
+  await click('app-recheck .toggle');
+  change('.event-choice', 'e1');
+  change('app-recheck input', 'Кто знал?');
+  await click('.independent');
+  expect(field('app-recheck .reasoning').value).toBe('low');
+  change('app-recheck .reasoning', 'off');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).toMatchObject({ independent: true, target: { ...text, reasoning: 'off' } });
+  expect(TestBed.inject(Profiles).assignments().audit).toEqual(text);
+  emit({ ...run, event: 'stopped' });
+  await settle();
+  await click('.independent');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[1].params).toMatchObject({ target: text });
+});
+
+// @verifies REQ-FACT-003
+// @verifies REQ-FACT-008
+it('ждёт чтения другой памяти и голосов перед запуском вопроса', async () => {
+  const { click, field, calls, change, reply, settle } = await setup();
+  await click('app-insights .toggle');
+  const nextMemory = { ...facts, insightId: 'memoryB' };
+  const nextVoices = { ...voices, insightId: 'voicesB' };
+  reply(calls('insights')[0], { items: [nextMemory, nextVoices, facts, voices] });
+  await settle();
+  change('.memory', 'memory');
+  change('.voices', 'voices');
+  await click('app-recheck .toggle');
+  change('.event-choice', 'e1');
+  change('app-recheck input', 'Кто знал?');
+  for (const result of [{ ...memory, ...nextMemory }, { ...nextVoices, speakers: [] }]) {
+    await click(`app-insights [data-kind=${result.kind}]`);
+    const read = calls('insight').at(-1)!;
+    expect(read.params).toMatchObject({ insightId: result.insightId });
+    expect(field('app-recheck .primary').disabled).toBe(true);
+    field('app-recheck .primary').click();
+    expect(calls('generateRecheck')).toHaveLength(0);
+    reply(read, { result });
+    await settle();
+    expect(field('app-recheck .primary').disabled).toBe(false);
+  }
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).toMatchObject({ memoryId: 'memoryB', speakersId: 'voicesB' });
+});
+
+// @verifies REQ-FACT-005
+it('различает автовыбор и ручную область, не скрывает кадр при отсутствии OCR', async () => {
+  const { click, field, calls, reply, settle, emit, change } = await setup();
+  await click('app-recheck .toggle');
+  change('.event-choice', 'e1');
+  change('app-recheck input', 'Кто знал?');
+  await click('app-recheck input[type=checkbox]');
+  await click('.detail');
+  await click('app-recheck .primary');
+  expect(calls('generateRecheck')[0].params).not.toHaveProperty('region');
+  expect(calls('generateRecheck')[0].params).toMatchObject({ detail: true, visual: true });
+  emit({ ...run, event: 'stopped' });
+  await settle();
+  await click('.manual');
+  change('[name=x]', '10');
+  expect(field('app-recheck .primary').disabled).toBe(true);
+  change('[name=width]', '40');
+  await click('app-recheck .primary');
+  const region = { x: .1, y: 0, width: .4, height: 1 };
+  expect(calls('generateRecheck')[1].params).toMatchObject({ detail: true, region });
+  emit({ ...run, event: 'recheckReady', recheckId: 'q' });
+  await settle();
+  reply(calls('recheck')[0], { result: { ...result, visual: true, target: video, withDetail: true, region,
+    detail: { ocrStatus: 'unavailable', ocrText: 'Нет языка', crops: [{ frameId: 'a', timeMs: 1200, png: 'QQ==' }] } } });
+  await settle();
+  expect(field('.answer').textContent).toMatch(/Распознавание недоступно: Нет языка.*00:00:01.200/s);
+  expect(field('.answer img').src).toBe('data:image/png;base64,QQ==');
+});
+
+// @verifies REQ-FACT-008
+it('отдельный вариант не меняет сцены; отмена и запоздалое чтение не подменяют результат', async () => {
+  const { click, field, calls, reply, settle, emit, root } = await setup(true);
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [voices, facts] });
+  await settle();
+  await click('[data-kind=facts]');
+  reply(calls('insight')[0], { result: memory });
+  await settle();
+  await click('.draft');
+  const options = { kind: 'draft', memoryId: 'memory', modelsForDraft: { blocks: text, recap: text } };
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, ...options });
+  await click('app-insights .stop');
+  emit({ ...insight, event: 'stopped' });
+  emit({ ...insight, event: 'insightReady', insightId: 'late' });
+  await settle();
+  expect(calls('insight')).toHaveLength(1);
+  expect(field('app-insights article').textContent).toContain('Подозрение');
+  await click('.draft');
+  emit({ ...insight, runId: 'i2', event: 'insightReady', insightId: 'new' });
+  await settle();
+  reply(calls('insight')[1], { result: { ...options, insightId: 'new', target: null, elapsedMs: 150,
+    scenes: analysis.scenes, recap: [{ text: 'Другой пересказ', sceneIds: [1] }], threads: [phase], plan: [phase], links: [] } });
+  await settle();
+  expect(field('app-insights').textContent).toContain('Другой пересказ');
+  expect(field('.story').textContent).not.toContain('Другой пересказ');
+  expect(calls('saveScenes')).toHaveLength(0);
+  await click('[data-kind=facts]');
+  await click('.sources button:last-child');
+  reply(calls('insight')[2], { result: memory });
+  await settle();
+  expect(root.querySelector('app-insights article')).toBeNull();
+  expect(root.textContent).not.toContain('Другой пересказ');
 });

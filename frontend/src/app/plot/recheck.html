@@ -55,13 +55,45 @@
     <div class="row">
       <label><input #frames type="checkbox" [checked]="visual()" [disabled]="locked() || reading()"
         (change)="visual.set(frames.checked)"> Уточнить с кадрами из MKV</label>
+      <label><input #challenge class="independent" type="checkbox" [checked]="independent()" [disabled]="locked() || reading()"
+        (change)="independent.set(challenge.checked)"> Независимая проверка альтернатив</label>
+      @if (independent() && assigned()) {
+        <label>Рассуждение только для этого запроса
+          <select #reason class="reasoning" [value]="target()?.reasoning" [disabled]="locked() || reading()"
+            (change)="reasoning.set($any(reason.value))">
+            <option value="default">По умолчанию на сервере</option>
+            <option value="off">Без рассуждения (off)</option>
+            <option value="low">Низкое (low)</option>
+            <option value="high">Высокое (high)</option>
+          </select>
+        </label>
+      }
+      @if (visual()) {
+        <label><input #crop class="detail" type="checkbox" [checked]="detail()" [disabled]="locked() || reading()"
+          (change)="detail.set(crop.checked)"> Увеличить деталь и прочитать надпись</label>
+        @if (detail()) {
+          <label><input #area class="manual" type="checkbox" [checked]="manual()" [disabled]="locked() || reading()"
+            (change)="manual.set(area.checked)"> Указать область вручную вместо автовыбора</label>
+          @if (manual()) {
+            @for (c of coordinates; track c.key) {
+              <label>{{ c.title }}, %
+                <input #value type="number" [attr.name]="c.key" min="0" max="100" step="any"
+                  [disabled]="locked() || reading()" [value]="region()[c.key] * 100"
+                  (input)="coordinate(c.key, value.valueAsNumber)">
+              </label>
+            }
+            @if (invalid()) { <p role="alert">Укажите непустую область внутри кадра.</p> }
+          }
+        }
+      }
+      <small>Для нового вопроса · Память: {{ inputs().memoryId || 'без памяти' }} · Голоса: {{ inputs().speakersId || 'без голосов' }}</small>
       <small>{{ visual() ? 'События' : 'Проверка хронологии' }} · {{ describe(target()) }}</small>
       @if (active()) {
         @if (runId()) {
           <button class="stop" [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
         }
       } @else {
-        <button class="primary" [disabled]="locked() || reading() || listing() || !question().trim()" (click)="generate()">
+        <button class="primary" [disabled]="locked() || reading() || listing() || invalid() || !question().trim()" (click)="generate()">
           {{ visual() ? 'Проверить с кадрами' : 'Проверить по тексту' }}
         </button>
       }
@@ -75,6 +107,25 @@
       <p><small>{{ time(result.startMs) }} — {{ time(result.endMs) }} · {{ result.visual ? 'С кадрами' : 'По тексту' }}
         · {{ describe(result.target ?? undefined) }} · {{ result.elapsedMs / 1000 }} с</small></p>
       <p>{{ result.answer }}</p>
+      @if (result.memoryId) { <small>Память: {{ result.memoryId }}</small> }
+      @if (result.speakersId) { <small>Голоса: {{ result.speakersId }}</small> }
+      <!-- @requirement REQ-FACT-002 -->
+      @for (diff of result.differences; track $index) {
+        <p>{{ roles[diff.role] }} · По источнику: {{ diff.expected || 'неизвестно' }} · В утверждении: {{ diff.actual || 'неизвестно' }}</p>
+      }
+      @if (result.challenge) { <p>Независимая проверка: {{ result.challenge }}</p> }
+      @if (result.detail; as detail) {
+        <h3>Деталь кадра</h3>
+        <p>{{ ocr[detail.ocrStatus] }}: {{ detail.ocrText }}</p>
+        <div class="frames">
+          @for (crop of detail.crops; track $index) {
+            <figure>
+              <img [src]="'data:image/png;base64,' + crop.png" [alt]="'Деталь ' + crop.frameId">
+              <figcaption>{{ crop.frameId }} · {{ time(crop.timeMs) }} @if (crop.ocr) { · Попытка чтения: {{ crop.ocr }} }</figcaption>
+            </figure>
+          }
+        </div>
+      }
       @if (result.speaker) { <p>Говорит: {{ result.speaker }}</p> }
       @if (result.addressee) { <p>Адресат: {{ result.addressee }}</p> }
       @if (result.subject) { <p>О ком или о чём речь: {{ result.subject }}</p> }
@@ -111,6 +162,10 @@
   @for (item of items(); track item.recheckId) {
     <button class="saved" [disabled]="locked() || listing()" (click)="open(item)" [attr.aria-pressed]="answer()?.recheckId === item.recheckId">
       {{ item.eventId }} · {{ item.question }}
+      @if (item.independent) { · Независимая проверка }
+      @if (item.withDetail) { · С деталью }
+      @if (item.memoryId) { · Память: {{ item.memoryId }} }
+      @if (item.speakersId) { · Голоса: {{ item.speakersId }} }
       <small>{{ item.visual ? 'С кадрами' : 'По тексту' }} · {{ describe(item.target ?? undefined) }} · {{ item.elapsedMs / 1000 }} с</small>
     </button>
   }

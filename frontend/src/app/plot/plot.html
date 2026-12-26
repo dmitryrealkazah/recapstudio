@@ -32,7 +32,7 @@
       @if (!source.originalId && transcript(); as speech) {
         @for (original of [source]; track original.dialogueId) {
           <app-audit [source]="original" [revision]="revision()" [speech]="speech" [events]="events()"
-            [blocked]="sceneActive() || sceneDirty() || readingStory() || !!recheck()?.active()" (updated)="afterAudit($event)" (saved)="saved.emit()" />
+            [blocked]="sceneActive() || sceneDirty() || readingStory() || !!recheck()?.active() || !!insights()?.active()" (updated)="afterAudit($event)" (saved)="saved.emit()" />
         }
       }
       <h2>Варианты разбора</h2>
@@ -127,8 +127,13 @@
 }
 @if (!dirty() && events().size && transcript(); as speech) {
   <section>
+    <app-insights #research [source]="insightSource()" [speech]="speech" [events]="events()" [scenes]="scenes()"
+      [blocked]="active() || readingStory() || !!continuity()?.reading()"
+      (ask)="recheck()?.fromClaim($event)" (scene)="focusScene($event)" (saved)="saved.emit()" />
+  </section>
+  <section>
     <app-recheck [sources]="recheckSources()" [events]="events()" [speech]="speech" [scenes]="scenes()"
-      [blocked]="recheckBlocked()"
+      [blocked]="recheckBlocked()" [inputs]="research.inputs()"
       (scene)="focusScene($event)" (saved)="saved.emit()" />
   </section>
 }

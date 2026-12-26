@@ -6,6 +6,7 @@ import { Profiles, describe, profile, same } from '../models/profiles';
 import { Audit } from './audit';
 import { Continuity } from './continuity';
 import { Recheck } from './recheck';
+import { Insights } from './insights';
 import { timecode } from '../generation/dialogue';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
@@ -38,7 +39,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails, Audit, Continuity, Recheck],
+  imports: [LazyDetails, Audit, Continuity, Recheck, Insights],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })
@@ -69,6 +70,7 @@ export class Plot {
   readonly same = same;
   readonly continuity = viewChild(Continuity);
   readonly recheck = viewChild(Recheck);
+  readonly insights = viewChild(Insights);
   private readonly labels = { scenes: 'Разбор сцен', narrative: 'Создание пересказа', continuity: 'Проверка персонажей и линий' };
   private stage: keyof typeof this.labels = 'scenes';
   private checkNotice = false;
@@ -89,7 +91,8 @@ export class Plot {
   readonly invalid = computed(() => this.scenes().some(s =>
     !s.title.trim() || !s.summary.trim() || s.blocks.some(b => !b.text.trim())));
   readonly sceneActive = signal(false);
-  readonly active = computed(() => this.sceneActive() || !!this.audit()?.active() || !!this.recheck()?.active());
+  readonly active = computed(() => this.sceneActive() || !!this.audit()?.active() ||
+    !!this.recheck()?.active() || !!this.insights()?.active());
   readonly editingBlocked = computed(() => this.active() || !!this.audit()?.dirty());
   readonly loading = signal(false);
   readonly runId = signal('');
@@ -181,8 +184,9 @@ export class Plot {
     }
     return sources;
   });
-  readonly recheckBlocked = computed(() => this.sceneActive() || !!this.audit()?.active() ||
-    this.readingStory() || !!this.continuity()?.reading());
+  readonly insightSource = computed(() => this.story() ? this.continuityKey() : this.sourceKey());
+  readonly recheckBlocked = computed(() => this.sceneActive() || !!this.audit()?.active() || !!this.insights()?.active() ||
+    !!this.insights()?.reading() || this.readingStory() || !!this.continuity()?.reading());
 
   // Пока автор принимал решения, другой экземпляр мог заменить разбор или пересказ.
   afterAudit(sources: SceneSource[]) {

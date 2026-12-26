@@ -123,10 +123,44 @@ type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
 export type ContinuityKey = StoryKey & { narrativeId: string; continuityModels?: ContinuityModels };
 export type RecheckKey = SceneKey & Partial<Pick<ContinuityKey, 'analysisId' | 'storyModels' | 'narrativeId' | 'continuityModels'>> &
   { continuityId?: string };
-export type RecheckSummary = {
+export type Region = { x: number; y: number; width: number; height: number };
+export type InsightInputs = { memoryId?: string; speakersId?: string };
+export type Roles = Record<'speaker' | 'addressee' | 'actor' | 'subject' | 'action' | 'state', string>;
+export type Fact = {
+  id: string; text: string; kind: 'fact' | 'belief' | 'suspicion' | 'knowledge' | 'motive' | 'plan' | 'uncertain';
+  important: boolean; startMs: number; endMs: number; segmentIds: string[]; eventIds: string[];
+  knownBy: string[]; roles: Roles;
+};
+export type ReviewRow = {
+  paragraph: number; sentence: number; text: string; claim: string; reason: string; correction: string;
+  status: 'confirmed' | 'uncertain' | 'conflict' | 'missing';
+  factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
+};
+export type InsightSummary = InsightInputs & {
+  insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
+  target: Target | null; modelsForDraft?: SceneModels & StoryModels;
+};
+export type Insight = InsightSummary & (
+  | { kind: 'speakers'; speakers: {
+    segmentId: string; startMs: number; endMs: number; voice: string; name: string;
+    status: 'candidate' | 'narrator' | 'unknown'; reason: string; frameIds: string[];
+  }[] }
+  | { kind: 'facts'; facts: Fact[] }
+  | { kind: 'review'; rows: ReviewRow[] }
+  | ({ kind: 'draft'; scenes: Scene[] } & Pick<Narrative, 'threads' | 'links' | 'plan' | 'recap'>)
+);
+export type RecheckOptions = InsightInputs & { independent?: boolean; region?: Region };
+export type RecheckSummary = RecheckOptions & {
+  withDetail?: boolean;
   recheckId: string; eventId: string; question: string; visual: boolean; target: Target | null; elapsedMs: number;
 };
 export type RecheckAnswer = RecheckSummary & {
+  differences?: { role: keyof Roles; expected: string; actual: string }[];
+  challenge?: string;
+  detail?: {
+    crops: (Region & { frameId: string; timeMs: number; png: string; ocr: string })[];
+    ocrStatus: 'read' | 'uncertain' | 'unavailable'; ocrText: string;
+  };
   status: 'confirmed' | 'conflict' | 'uncertain';
   answer: string; speaker: string; addressee: string; subject: string; actor: string;
   knowledge: string; level: string; correction: string; alternatives: string[];
@@ -203,7 +237,11 @@ export type Operations = {
   generateContinuity: [ContinuityKey, Attempt];
   rechecks: [RecheckKey, { items: RecheckSummary[] }];
   recheck: [RecheckKey & { recheckId: string }, { result: RecheckAnswer | null }];
-  generateRecheck: [RecheckKey & Pick<RecheckSummary, 'eventId' | 'question' | 'visual'> & { target?: Target }, Attempt];
+  generateRecheck: [RecheckKey & RecheckOptions & Pick<RecheckSummary, 'eventId' | 'question' | 'visual'> &
+    { target?: Target; detail?: boolean }, Attempt];
+  insights: [RecheckKey, { items: InsightSummary[] }];
+  insight: [RecheckKey & { insightId: string }, { result: Insight | null }];
+  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft'> & { target?: Target }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
@@ -241,6 +279,7 @@ export type RunEvent = Attempt & { type: 'event'; stage: string } & (
   | { event: 'narrativeReady'; stage: 'narrative'; narrativeId: string }
   | { event: 'continuityReady'; stage: 'continuity'; continuityId: string }
   | { event: 'recheckReady'; stage: 'recheck'; recheckId: string }
+  | { event: 'insightReady'; stage: 'insight'; insightId: string }
   | { event: 'completed'; buildId: string; timelineFile?: string }
   | { event: 'stopped' }
   | { event: 'failed'; error: Problem }

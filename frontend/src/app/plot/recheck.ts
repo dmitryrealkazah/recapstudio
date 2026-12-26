@@ -1,12 +1,25 @@
 import { Component, computed, ElementRef, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, Problem, RecheckAnswer, RecheckKey, RecheckSummary, RunEvent, Scene, Transcript } from '../../bridge';
+import { BRIDGE, Dialogue, InsightInputs, Problem, RecheckAnswer, RecheckKey, RecheckSummary, Region, RunEvent, Scene, Target, Transcript } from '../../bridge';
+import { roleNames } from './insights';
 import { timecode } from '../generation/dialogue';
 import { describe, Profiles, same } from '../models/profiles';
 
 type Evidence = Dialogue['events'][number] & { start: number; end: number };
 type Notice = { text: string; sceneIds: number[] };
 type Expected = Omit<RecheckSummary, 'elapsedMs'>;
+
+// @requirement REQ-FACT-003
+// @requirement REQ-FACT-004
+export function matchesQuestion(result: RecheckSummary, expected: Expected) {
+  return result.recheckId === expected.recheckId && result.eventId === expected.eventId &&
+    result.question === expected.question && result.visual === expected.visual &&
+    same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }) &&
+    result.memoryId === expected.memoryId && result.speakersId === expected.speakersId &&
+    !!result.independent === !!expected.independent && !!result.withDetail === !!expected.withDetail &&
+    result.region?.x === expected.region?.x && result.region?.y === expected.region?.y &&
+    result.region?.width === expected.region?.width && result.region?.height === expected.region?.height;
+}
 
 @Component({
   selector: 'app-recheck',
@@ -36,7 +49,33 @@ export class Recheck {
   readonly current = computed(() => this.events().get(this.eventId()));
   readonly question = signal('');
   readonly visual = signal(false);
-  readonly target = computed(() => this.profiles.assignments()[this.visual() ? 'events' : 'audit']);
+  readonly inputs = input<InsightInputs>({});
+  readonly roles = roleNames;
+  readonly independent = signal(false);
+  readonly reasoning = signal<Target['reasoning'] | undefined>(undefined);
+  readonly detail = signal(false);
+  readonly manual = signal(false);
+  readonly coordinates = [
+    { key: 'x', title: 'От левого края' }, { key: 'y', title: 'От верха' },
+    { key: 'width', title: 'Ширина' }, { key: 'height', title: 'Высота' },
+  ] as const;
+  readonly region = signal<Region>({ x: 0, y: 0, width: 1, height: 1 });
+  readonly ocr = { read: 'Распознано', uncertain: 'Чтение ненадёжно', unavailable: 'Распознавание недоступно' };
+  // @requirement REQ-FACT-005
+  readonly custom = computed(() => this.visual() && this.detail() && this.manual());
+  readonly invalid = computed(() => {
+    const { x, y, width, height } = this.region();
+    return this.custom() && !(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1);
+  });
+  // @requirement REQ-FACT-004
+  readonly assigned = computed(() => this.profiles.assignments()[this.visual() ? 'events' : 'audit']);
+  readonly target = computed(() => {
+    const target = this.assigned();
+    const reasoning = this.reasoning();
+    return target && this.independent() && reasoning ? { ...target, reasoning } : target;
+  });
+  private pending?: Omit<Expected, 'recheckId'>;
+  private claim = '';
   readonly segments = computed(() => new Map(this.speech().segments.map(s => [s.segmentId, s])));
   readonly items = signal<RecheckSummary[]>([]);
   readonly answer = signal<RecheckAnswer | null>(null);
@@ -78,6 +117,7 @@ export class Recheck {
   }
 
   selectLevel(level: number) {
+    this.claim = '';
     ++this.listRequest;
     this.listing.set(false);
     this.level.set(level);
@@ -96,6 +136,7 @@ export class Recheck {
 
   fromNotice(notice: Notice) {
     if (this.locked()) return;
+    this.claim = '';
     const full = this.sources().length - 1;
     if (this.level() !== full) this.selectLevel(full);
     this.notice.set(notice);
@@ -106,9 +147,25 @@ export class Recheck {
 
   direct(id: string) {
     if (this.locked()) return;
+    this.claim = '';
     this.notice.set(null);
     this.choose(id);
     this.focus();
+  }
+
+  fromClaim({ id, claim }: { id: string; claim: string }) {
+    if (this.locked()) return;
+    const level = Math.min(2, this.sources().length - 1);
+    if (this.level() !== level) this.selectLevel(level);
+    this.direct(id);
+    const question = `Подтверждается ли утверждение: «${claim}»?`;
+    if (!id) this.claim = question;
+    this.question.set(question);
+    this.visual.set(true);
+  }
+
+  coordinate(key: keyof Region, value: number) {
+    this.region.update(region => ({ ...region, [key]: value / 100 }));
   }
 
   private focus() {
@@ -126,8 +183,14 @@ export class Recheck {
     this.reading.set(false);
     this.eventId.set(id);
     this.answer.set(null);
-    this.question.set('');
-    this.visual.set(false);
+    this.question.set(this.claim);
+    this.visual.set(!!this.claim);
+    this.claim = '';
+    this.independent.set(false);
+    this.reasoning.set(undefined);
+    this.detail.set(false);
+    this.manual.set(false);
+    this.region.set({ x: 0, y: 0, width: 1, height: 1 });
     this.status.set('');
     this.error.set('');
   }
@@ -153,6 +216,11 @@ export class Recheck {
     this.direct(item.eventId);
     this.question.set(item.question);
     this.visual.set(item.visual);
+    this.independent.set(!!item.independent);
+    this.reasoning.set(item.independent ? item.target?.reasoning : undefined);
+    this.detail.set(!!item.withDetail);
+    this.manual.set(!!item.region);
+    if (item.region) this.region.set(item.region);
     this.read(item);
   }
 
@@ -162,9 +230,7 @@ export class Recheck {
     try {
       const { result } = await this.bridge.call('recheck', { ...this.source(), recheckId: expected.recheckId });
       if (request !== this.request) return;
-      if (!result || result.recheckId !== expected.recheckId || result.eventId !== expected.eventId ||
-        result.question !== expected.question || result.visual !== expected.visual ||
-        !same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }) ||
+      if (!result || !matchesQuestion(result, expected) ||
         result.segmentIds.some(id => !this.segments().has(id)) || result.eventIds.some(id => !this.events().has(id)) ||
         result.sceneIds.some(id => !this.scenes()[id - 1]) ||
         result.frameIds.some(id => !result.frames.some(f => f.frameId === id))) {
@@ -182,20 +248,32 @@ export class Recheck {
     }
   }
 
+  // @requirement REQ-FACT-003
+  private checks() {
+    return {
+      ...this.inputs(),
+      ...(this.independent() ? { independent: true } : {}),
+      ...(this.custom() ? { region: this.region() } : {}),
+    };
+  }
+
   // @requirement REQ-REV-002
   // @requirement REQ-REV-003
   async generate() {
     const question = this.question().trim();
-    if (!question || !this.current() || this.locked() || this.reading() || this.listing()) return;
+    if (!question || !this.current() || this.locked() || this.reading() || this.listing() || this.invalid()) return;
     const request = ++this.request;
     const target = this.target();
+    const detail = this.visual() && this.detail();
+    const options = { ...this.checks(), eventId: this.eventId(), question, visual: this.visual() };
+    this.pending = { ...options, target: target ?? null, ...(detail ? { withDetail: true } : {}) };
     this.question.set(question);
     this.active.set(true);
     this.error.set('');
     this.status.set('Проверка…');
     try {
       const { runId } = await this.bridge.call('generateRecheck', {
-        ...this.source(), eventId: this.eventId(), question, visual: this.visual(), ...(target ? { target } : {}),
+        ...this.source(), ...options, ...(detail ? { detail } : {}), ...(target ? { target } : {}),
       });
       if (request === this.request) this.runId.set(runId);
     } catch (problem) {
@@ -228,12 +306,12 @@ export class Recheck {
       case 'recheckReady':
         this.runId.set('');
         this.status.set('Чтение ответа…');
-        this.read({ recheckId: event.recheckId, eventId: this.eventId(), question: this.question(),
-          visual: this.visual(), target: this.target() ?? null });
+        this.read({ ...this.pending!, recheckId: event.recheckId });
     }
   }
 
   private finish(status: string, error = '') {
+    this.pending = undefined;
     this.active.set(false);
     this.reading.set(false);
     this.runId.set('');

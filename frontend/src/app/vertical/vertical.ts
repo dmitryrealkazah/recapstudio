@@ -110,6 +110,7 @@ export class Vertical {
       event.event === 'downloaded' || event.event === 'transcribed' ||
       event.event === 'dialogueGenerated' || event.event === 'castReady' ||
       event.event === 'scenesReady' || event.event === 'narrativeReady' ||
+      event.event === 'insightReady' || event.stage === 'insight' ||
       event.event === 'auditReady' || event.event === 'continuityReady' || event.event === 'recheckReady') return;
     if (event.event === 'progress') {
       this.status.set(`${stages[event.stage] ?? event.stage}…`);

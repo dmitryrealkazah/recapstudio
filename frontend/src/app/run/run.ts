@@ -89,6 +89,7 @@ export class BuildRun {
   // @requirement REQ-RUN-002
   private receive(event: RunEvent) {
     if (!this.runId() || event.runId !== this.runId() ||
+      event.event === 'insightReady' || event.stage === 'insight' ||
       event.event === 'downloaded' || event.event === 'transcribed' ||
       event.event === 'dialogueGenerated' || event.event === 'castReady' ||
       event.event === 'scenesReady' || event.event === 'narrativeReady' ||

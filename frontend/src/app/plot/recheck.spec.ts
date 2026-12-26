@@ -1,5 +1,19 @@
 import { expect, it } from 'vitest';
 import { evidence } from './plot';
+import { matchesQuestion } from './recheck';
+
+// @verifies REQ-FACT-003
+// @verifies REQ-FACT-004
+it('не принимает ответ по другим источникам, без независимой проверки или при подмене режима', () => {
+  const target = { baseUrl: 'http://localhost:9000/v1', model: 'model', context: 65536, reasoning: 'low' } as const;
+  const question = { recheckId: 'q', question: 'Кто знал?', eventId: 'e', visual: false, elapsedMs: 1200,
+    target, independent: true, memoryId: 'm', speakersId: 's' };
+  expect(matchesQuestion(question, question)).toBe(true);
+  expect(matchesQuestion({ ...question, memoryId: 'other' }, question)).toBe(false);
+  expect(matchesQuestion({ ...question, speakersId: undefined }, question)).toBe(false);
+  expect(matchesQuestion({ ...question, independent: false }, question)).toBe(false);
+  expect(matchesQuestion({ ...question, target: { ...target, reasoning: 'off' } }, question)).toBe(false);
+});
 
 // @verifies REQ-REV-001
 it('показывает границы выбранного события по фразам и кадрам, без соседних событий', () => {

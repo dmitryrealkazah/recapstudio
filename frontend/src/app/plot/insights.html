@@ -1,0 +1,127 @@
+<button class="toggle" [attr.aria-expanded]="expanded()" [disabled]="locked()" (click)="toggle()">
+  {{ expanded() ? '▾' : '▸' }} Голоса, память серии и проверка пересказа
+</button>
+@if (expanded()) {
+  <p>Выбранные голоса и память используются и в вопросе к событию. Голоса — подсказка, а не установленные имена.</p>
+  <label>Голоса для памяти и вопросов
+    <select #voice class="voices" [disabled]="locked()" (change)="voices.set(voice.value)">
+      <option value="" [selected]="!voices()">Без голосов</option>
+      @for (i of items(); track i.insightId) {
+        @if (i.kind === 'speakers') { <option [value]="i.insightId" [selected]="voices() === i.insightId">{{ i.insightId }}</option> }
+      }
+    </select>
+  </label>
+  <label>Память для вопросов, проверки и отдельного варианта
+    <select #facts class="memory" [disabled]="locked()" (change)="memory.set(facts.value); result.set(null)">
+      <option value="" [selected]="!memory()">Без памяти</option>
+      @for (i of items(); track i.insightId) {
+        @if (i.kind === 'facts') { <option [value]="i.insightId" [selected]="memory() === i.insightId">{{ i.insightId }} · {{ describe(i.target ?? undefined) }}</option> }
+      }
+    </select>
+  </label>
+  <small>Память и проверка: {{ describe(profiles.assignments().audit) }}</small>
+  <small>Отдельный вариант: {{ profile('scenes', models()) }} / {{ profile('story', models()) }}</small>
+  <div class="row">
+    <button class="speakers" [disabled]="locked()" (click)="generate('speakers')">Сопоставить голоса</button>
+    <button class="facts" [disabled]="locked()" (click)="generate('facts')">Создать память</button>
+    <button class="draft" [disabled]="locked() || !memory()" (click)="generate('draft')">Создать отдельный вариант</button>
+    @if (source().narrativeId) {
+      <button class="review" [disabled]="locked() || !memory()" (click)="generate('review')">Проверить предложения</button>
+    } @else { <small>Для проверки предложений откройте готовый пересказ.</small> }
+    @if (runId()) {
+      <button class="stop" [disabled]="stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
+    }
+  </div>
+  @if (status() || reading()) { <p role="status">{{ status() || 'Чтение списка…' }}</p> }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  <h3>Сохранённые анализы · {{ items().length }}</h3>
+  @for (i of items(); track i.insightId) {
+    <button class="saved" [attr.data-kind]="i.kind" [disabled]="locked()" (click)="open(i)"
+      [attr.aria-pressed]="result()?.insightId === i.insightId">
+      {{ labels[i.kind] }} · {{ i.insightId }} · {{ i.elapsedMs / 1000 }} с
+      @if (i.memoryId) { · Память: {{ i.memoryId }} }
+      @if (i.speakersId) { · Голоса: {{ i.speakersId }} }
+      @if (i.kind === 'review' || i.kind === 'facts') { <small>{{ describe(i.target ?? undefined) }}</small> }
+      @if (i.kind === 'draft') { <small>{{ profile('scenes', i.modelsForDraft) }} / {{ profile('story', i.modelsForDraft) }}</small> }
+    </button>
+  }
+  @if (result(); as r) {
+    <h3>{{ labels[r.kind] }} · {{ r.insightId }}</h3>
+    @switch (r.kind) {
+      @case ('speakers') {
+        @for (s of r.speakers; track $index) {
+          <article>
+            <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>
+            <p>{{ segments().get(s.segmentId)?.text }}</p>
+            Группа: {{ s.voice || 'не определена' }} · {{ speaker[s.status] }} {{ s.name }}
+            <p>{{ s.reason }}</p>
+            @if (s.frameIds.length) { <small>Кадры: {{ s.frameIds.join(', ') }}</small> }
+          </article>
+        }
+      }
+      @case ('facts') {
+        @for (f of r.facts; track f.id) {
+          <article>
+            <strong>{{ f.id }} · {{ kinds[f.kind] }} @if (f.important) { · Важно }</strong>
+            <p>{{ f.text }}</p>
+            <small>{{ time(f.startMs) }} — {{ time(f.endMs) }} · Кому известно: {{ f.knownBy.join(', ') || 'не установлено' }}</small>
+            @for (key of roleKeys; track key) { @if (f.roles[key]) { <p>{{ roles[key] }}: {{ f.roles[key] }}</p> } }
+            @for (id of f.segmentIds; track id) {
+              @let phrase = segments().get(id)!;
+              <p>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
+            }
+            @for (id of f.eventIds; track id) {
+              <button class="ask" [disabled]="locked()" (click)="ask.emit({id, claim: f.text})">
+                Спросить о событии {{ id }} · {{ events().get(id)?.text }}
+              </button>
+            }
+          </article>
+        }
+      }
+      @case ('review') {
+        @for (group of groups(); track group.title) {
+          <h3>{{ group.title }} · {{ group.rows.length }}</h3>
+          @for (entry of group.rows; track $index) {
+            @let row = entry.row;
+            <article>
+              @if (row.paragraph) { <p>Абзац {{ row.paragraph }}, предложение {{ row.sentence }} · {{ row.text }}</p> }
+              <strong>{{ verdict[row.status] }} · {{ row.claim }}</strong>
+              <p>{{ row.reason }}</p>
+              @if (row.correction) { <p class="accent">Предложение: {{ row.correction }}</p> }
+              @if (row.factIds.length) { <small>Факты: {{ row.factIds.join(', ') }}</small> }
+              @for (id of row.segmentIds; track id) {
+                @let phrase = segments().get(id)!;
+                <p>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
+              }
+              @for (id of row.sceneIds; track id) {
+                <button (click)="scene.emit(id)">Сцена {{ id }} · {{ scenes()[id - 1].title }}</button>
+              }
+              @for (id of entry.ids; track id) {
+                <button class="ask" [disabled]="locked()" (click)="ask.emit({id, claim: row.claim || row.text})">
+                  Вопрос с кадрами · {{ id }} · {{ events().get(id)?.text }}
+                </button>
+              } @empty {
+                <button class="ask" [disabled]="locked()" (click)="ask.emit({id: '', claim: row.claim || row.text})">Выбрать событие для вопроса</button>
+              }
+            </article>
+          }
+        }
+      }
+      @case ('draft') {
+        <h3>Отдельный пересказ</h3>
+        @for (p of r.recap; track $index) { <p>{{ p.text }} <small>Сцены: {{ p.sceneIds.join(', ') }}</small></p> }
+        <h3>План</h3>
+        @for (p of r.plan; track $index) { <p>{{ p.text }} · Сцены: {{ p.sceneIds.join(', ') }}</p> }
+        <h3>Линии и связи</h3>
+        @for (t of r.threads; track $index) { <p>{{ t.title }} · {{ t.text }} · Сцены: {{ t.sceneIds.join(', ') }}</p> }
+        @for (l of r.links; track $index) { <p>{{ l.fromScene }} → {{ l.toScene }} · {{ l.text }}</p> }
+        <h3>Сцены отдельного варианта</h3>
+        @for (s of r.scenes; track $index) {
+          <article>{{ $index + 1 }} · {{ s.title }} · {{ s.summary }}
+            @for (b of s.blocks; track $index) { <p>{{ b.text }} · {{ b.eventIds.join(', ') }}</p> }
+          </article>
+        }
+      }
+    }
+  }
+}
