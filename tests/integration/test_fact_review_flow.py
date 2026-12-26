@@ -116,28 +116,28 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
                         {
                             "n": 1,
                             "scene": 1,
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": "Иван сообщил Анне.",
                             "roles": {**_ROLES, "speaker": "Иван", "addressee": "Анна"},
                         },
                         {
                             "n": 1,
                             "scene": 1,
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": "Стемнело.",
                             "roles": _ROLES,
                         },
                         {
                             "n": 2,
                             "scene": 1,
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": "Он ушёл.",
                             "roles": _ROLES,
                         },
                         {
                             "n": 3,
                             "scene": 2,
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": "Он вернулся?",
                             "roles": _ROLES,
                         },
@@ -160,8 +160,6 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
                         "n": i,
                         "status": "confirmed" if r else "uncertain",
                         "refs": r,
-                        "reason": "Сверено по словам." if r else "Нет сведений.",
-                        "correction": "",
                     }
                     for i, r in enumerate(refs, 1)
                 ]
@@ -222,7 +220,7 @@ def test_large_review_batches_and_splits_memory_without_losing_tail() -> None:
                         {
                             "n": s["n"],
                             "scene": s["paragraph"],
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": s["text"],
                             "roles": _ROLES,
                         }
@@ -238,8 +236,6 @@ def test_large_review_batches_and_splits_memory_without_losing_tail() -> None:
                         "n": c["n"],
                         "status": "confirmed" if refs else "uncertain",
                         "refs": refs,
-                        "reason": "Проверено.",
-                        "correction": "",
                     }
                     for c in data["claims"]
                 ]
@@ -283,14 +279,14 @@ def test_early_knowledge_and_omitted_confession_in_one_sentence(
                         {
                             "n": 1,
                             "scene": early_scene,
-                            "knowledge": True,
+                            "kind": "knowledge",
                             "claim": "Анна знала о краже.",
                             "roles": _ROLES,
                         },
                         {
                             "n": 1,
                             "scene": 2,
-                            "knowledge": False,
+                            "kind": "fact",
                             "claim": "Они поговорили.",
                             "roles": _ROLES,
                         },
@@ -309,10 +305,6 @@ def test_early_knowledge_and_omitted_confession_in_one_sentence(
                         "n": 1,
                         "refs": [1 if first else 2],
                         "status": "confirmed" if first else "uncertain",
-                        "reason": "Подозревала."
-                        if first
-                        else "Тема разговора опущена.",
-                        "correction": "",
                     }
                 ]
             }
@@ -366,7 +358,7 @@ def test_knowledge_and_coverage_with_two_events_in_one_scene(split: bool) -> Non
                         {
                             "n": s["n"],
                             "scene": 1,
-                            "knowledge": s["n"] == 1,
+                            "kind": "knowledge" if s["n"] == 1 else "fact",
                             "claim": s["text"],
                             "roles": _ROLES,
                         }
@@ -386,8 +378,6 @@ def test_knowledge_and_coverage_with_two_events_in_one_scene(split: bool) -> Non
                         "n": n,
                         "status": "confirmed" if refs else "uncertain",
                         "refs": refs,
-                        "reason": "Есть признание." if refs else "Подозрение.",
-                        "correction": "",
                     }
                     for n in (1, 2)
                 ]
@@ -402,12 +392,143 @@ def test_knowledge_and_coverage_with_two_events_in_one_scene(split: bool) -> Non
     assert [(r["status"], r["factIds"]) for r in rows] == [
         ("uncertain", ["f2", "f3"]),
         ("confirmed", ["f2", "f3"]),
-        ("missing", ["f3"]),
     ]
     assert "момент" in rows[0]["reason"]
+    assert "Не подтверждено: «Возможно, была и вторая кража.»" in rows[1]["reason"]
+    assert memory["facts"][-1]["kind"] == "uncertain"
     assert rows[0]["correction"] == ""
     if not split:
         assert server.chat.call_count == 2
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(("status", "refs"), [("conflict", [1]), ("uncertain", [])])
+def test_literal_claim_is_not_missing_despite_model_verdict(
+    status: str, refs: list[int]
+) -> None:
+    story, speech, analysis, memory = _inputs(1)
+    text = "Анна сообщила Ивану о краже."
+    memory["facts"][0]["text"] = text
+    memory["facts"].append(
+        {**memory["facts"][0], "id": "other", "text": "Иван вызвал полицию."}
+    )
+    narrative = {"recap": [{"sceneIds": [1], "text": text}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {"n": 1, "scene": 1, "kind": "fact", "claim": text, "roles": _ROLES}
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "status": status, "refs": refs}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, missing = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert checked["status"] == "uncertain" and checked["correction"] == ""
+    assert checked["factIds"] == (["f1"] if refs else [])
+    assert missing["status"] == "missing" and missing["factIds"] == ["other"]
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    ("refs", "omitted"), [([2], 1), ([1, 2], 1), ([], 1), ([1], 2)]
+)
+def test_identical_actions_in_different_scenes_are_not_one_occurrence(
+    refs: list[int], omitted: int
+) -> None:
+    story, speech, analysis, memory = _inputs()
+    text = "Анна открыла дверь."
+    for fact in memory["facts"]:
+        fact["text"] = text
+    narrative = {"recap": [{"sceneIds": [1, 2], "text": text}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {"n": 1, "scene": 2, "kind": "fact", "claim": text, "roles": _ROLES}
+                ]
+            }
+        ),
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "status": "confirmed" if refs else "uncertain",
+                        "refs": refs,
+                    }
+                ]
+            }
+        ),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, missing = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert checked["factIds"] == [f"f{i}" for i in refs]
+    assert missing["status"] == "missing"
+    assert missing["factIds"] == [f"f{omitted}"]
+    assert missing["sceneIds"] == [omitted]
+    assert missing["eventIds"] == [f"e{omitted}"]
+
+
+# @verifies REQ-FACT-007
+def test_basalt_local_reference_cannot_turn_belief_into_a_correction() -> None:
+    story, speech, analysis, memory = _inputs(116)
+    analysis["scenes"] = [
+        {"blocks": [{"eventIds": [e["eventId"] for e in story["events"]]}]}
+    ]
+    for fact in memory["facts"]:
+        fact.update(kind="uncertain", important=True)
+    statement = "Говорящий сообщает, что Алла грозилась разрушить их семью и хотела всё рассказать, а он не мог этого допустить."
+    memory["facts"][-1].update(id="fact240", kind="belief", text=statement)
+    before = deepcopy(memory)
+    narrative = {"recap": [{"sceneIds": [1], "text": "Отец грозился разрушить семью."}]}
+
+    def chat(body: Json) -> Json:
+        data = json.loads(body["messages"][1]["content"])
+        if "sentences" in data:
+            return _reply(
+                {
+                    "rows": [
+                        {
+                            "n": 1,
+                            "scene": 1,
+                            "kind": "fact",
+                            "claim": data["sentences"][0]["text"],
+                            "roles": _ROLES,
+                        }
+                    ]
+                }
+            )
+        assert data["facts"][115]["text"] == statement
+        fields = body["response_format"]["json_schema"]["schema"]["properties"]["rows"][
+            "items"
+        ]["properties"]
+        assert fields.keys() == {"n", "status", "refs"}
+        return _reply({"rows": [{"n": 1, "status": "conflict", "refs": [116]}]})
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        review = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )
+    assert memory == before
+    checked, missing = review["rows"]
+    assert checked["status"] == "uncertain"
+    assert missing["status"] == "missing"
+    for row in (checked, missing):
+        assert row["factIds"] == ["fact240"]
+        assert row["segmentIds"] == ["s116"]
+        assert row["correction"] == ""
+        assert "116" not in row["reason"]
+        assert f"Убеждение: «{statement}»" in row["reason"]
 
 
 # @verifies REQ-FACT-008

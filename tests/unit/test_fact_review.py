@@ -28,7 +28,7 @@ def test_incomplete_or_duplicate_extraction_is_rejected() -> None:
             {
                 "n": n,
                 "scene": 0,
-                "knowledge": False,
+                "kind": "fact",
                 "claim": "Факт",
                 "roles": {
                     "speaker": "",
@@ -47,13 +47,11 @@ def test_incomplete_or_duplicate_extraction_is_rejected() -> None:
 
 # @verifies REQ-FACT-007
 def test_unproven_evidence_and_bad_references() -> None:
-    claim = {"roles": {"actor": "Анна"}}
+    claim = {"kind": "fact", "roles": {"actor": "Анна"}}
     fact: Json = {"kind": "uncertain", "roles": {"actor": "Ольга"}}
     row: Json = {
         "n": 1,
         "status": "confirmed",
-        "reason": "Упомянута героиня.",
-        "correction": "",
         "refs": [1],
     }
     assert _match(claim, row, [fact])["status"] == "uncertain"
@@ -67,7 +65,7 @@ def test_unproven_evidence_and_bad_references() -> None:
 @pytest.mark.parametrize("disputed", [False, True])
 def test_role_conflict_does_not_depend_on_context(split: bool, disputed: bool) -> None:
     roles = {"speaker": "Иван", "addressee": "Анна", "action": "сказать"}
-    claim = {"claim": "Иван сказал Анне.", "roles": roles}
+    claim = {"claim": "Иван сказал Анне.", "kind": "fact", "roles": roles}
     pool: list[Json] = [
         {
             "id": "a",
@@ -98,8 +96,6 @@ def test_role_conflict_does_not_depend_on_context(split: bool, disputed: bool) -
                 "n": 1,
                 "refs": [s["n"] for s in evidence],
                 "status": "confirmed" if disputed else "uncertain",
-                "reason": "Разговор.",
-                "correction": "",
             }
         ]
 
@@ -108,3 +104,47 @@ def test_role_conflict_does_not_depend_on_context(split: bool, disputed: bool) -
     assert match["correction"] == ("" if disputed else "Анна сказала Ивану.")
     assert match["sources"] == pool
     assert match["covered"] == ([] if disputed else pool[:1])
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize("kind", ["belief", "plan", "motive", "suspicion", "knowledge"])
+def test_non_factual_source_only_supports_a_matching_claim(kind: str) -> None:
+    statement: Json = {
+        "kind": kind,
+        "roles": {},
+        "text": "Алла намеревалась всё рассказать.",
+    }
+    row: Json = {"n": 1, "status": "confirmed", "refs": [1]}
+    claim: Json = {"kind": "fact", "claim": "Алла всё рассказала.", "roles": {}}
+    assert _match({**claim, "kind": kind}, row, [statement])["status"] == "confirmed"
+    for status in ("confirmed", "conflict"):
+        match = _match(claim, {**row, "status": status}, [statement])
+        assert match["status"] == "uncertain"
+        assert match["correction"] == ""
+        assert not match["covered"]
+
+
+# @verifies REQ-FACT-007
+def test_direct_conflict_uses_only_an_established_source() -> None:
+    claim: Json = {"kind": "fact", "claim": "Угрожал отец.", "roles": {}}
+    fact: Json = {"kind": "fact", "roles": {}, "text": "Угрожала Алла."}
+    row: Json = {"n": 1, "status": "conflict", "refs": [1]}
+    match = _match(claim, row, [fact])
+    assert match["status"] == "conflict"
+    assert "Прямое расхождение" in match["reason"]
+    assert match["correction"] == fact["text"]
+    same = _match({**claim, "claim": fact["text"]}, row, [fact])
+    assert same["status"] == "uncertain" and same["correction"] == ""
+    with pytest.raises(ValueError):
+        _match(
+            claim,
+            {
+                **row,
+                "reason": "116: угрожал отец, не Алла",
+                "correction": "Угрожала Алла.",
+            },
+            [fact],
+        )
+    mixed = _match(claim, {**row, "refs": [1, 2]}, [fact, {**fact, "kind": "belief"}])
+    assert mixed["status"] == "uncertain"
+    assert mixed["correction"] == ""
