@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.generation.dialogue import _Budget, _Stages
 from backend.inference.local_api import (
     StructuredOutputError,
     Target,
@@ -122,6 +123,15 @@ def test_vision_rejects_substituted_result(api: Api, content: str) -> None:
     api.chat = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
     with pytest.raises(ServerError, match="цвет"):
         probe(api.target, True)
+
+
+# @verifies REQ-LLM-002
+def test_stage_context_switch_changes_reply_limit(api: Api) -> None:
+    with _Stages(Event(), Server) as stages:
+        for context in (65536, 131072):
+            budget = _Budget({**api.target, "context": context})
+            assert stages.use(budget).chat(BODY) == OK
+    assert [post["max_tokens"] for post in api.posts] == [8192, 16384]
 
 
 # @verifies REQ-LLM-002

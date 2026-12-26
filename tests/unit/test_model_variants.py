@@ -65,9 +65,11 @@ def test_full_profile(project: ProjectFile) -> None:
                 key(storyModels={"plan": TARGET}),
                 key(storyModels={"plan": dict(TARGET, reasoning="low")}),
                 key(storyModels={"plan": dict(TARGET, context=32768)}),
+                key(storyModels={"plan": dict(TARGET, context=65536)}),
+                key(storyModels={"plan": dict(TARGET, context=131072)}),
             }
         )
-        == 12
+        == 14
     )
 
 

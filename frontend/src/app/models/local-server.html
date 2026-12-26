@@ -24,7 +24,7 @@
     <label>ID модели<input #id [value]="editor().model" (input)="edit({ model: id.value })"></label>
     <label>Контекст
       <select #context [value]="editor().context" (change)="edit({ context: $any(+context.value) })">
-        <option>12288</option><option>32768</option><option>65536</option>
+        <option>12288</option><option>32768</option><option>65536</option><option>131072</option>
       </select>
     </label>
     <label>Рассуждение

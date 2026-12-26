@@ -35,12 +35,17 @@ _TARGET = Target(
 
 # @verifies REQ-PLT-001
 # @verifies REQ-LLM-002
-@pytest.mark.parametrize("context", [None, 12288, 65536])
-def test_episode_context_and_profile_reuse(context: int | None) -> None:
+@pytest.mark.parametrize(
+    ("context", "length"),
+    [(None, 240), (12288, 240), (65536, 240), (65536, 800), (131072, 800)],
+)
+def test_episode_context_and_profile_reuse(context: int | None, length: int) -> None:
     scenes = [
-        _scene("А" * 240 + "Финал" + ("Я" * 20 if i == 46 else "")) for i in range(47)
+        _scene("А" * length + "Финал" + ("Я" * 20 if i == 46 else ""))
+        for i in range(47)
     ]
-    assert sum(len(s["title"] + s["summary"]) for s in scenes) == 11770
+    if length == 240:
+        assert sum(len(s["title"] + s["summary"]) for s in scenes) == 11770
     ids = list(range(1, 48))
     thread = {"title": "Поиск", "text": "Искали выход.", "sceneIds": ids}
     link = {"fromScene": 1, "toScene": 47, "text": "Найденный ключ открыл дверь."}
@@ -88,7 +93,9 @@ def test_episode_context_and_profile_reuse(context: int | None) -> None:
         system, user = [m["content"] for m in body["messages"]]
         rows = json.loads(user)["scenes"]
         assert [r[0] for r in rows] == ids and "Скрытый блок" not in user
-        if context == 65536:
+        if context in (65536, 131072):
+            assert body["max_tokens"] == 8192
+        if context == 131072 or (context == 65536 and length == 240):
             assert [r[2:] for r in rows] == [[s["title"], s["summary"]] for s in scenes]
         else:
             assert all("…" in r[-1] for r in rows)

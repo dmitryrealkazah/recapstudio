@@ -125,15 +125,27 @@ it('проверяет адрес и обе пробы, сохраняет ра�
   await change('Контекст', '65536');
   button('Назначить', root.querySelector('[aria-label="Сцены"]')!).click();
   button('Назначить', root.querySelector('[aria-label="Проверка хронологии"]')!).click();
+  await change('Контекст', '131072');
   button('Назначить', root.querySelector('[aria-label="История персонажей"]')!).click();
   button('Встроенная', root.querySelector('[aria-label="План"]')!).click();
   await ui.settle();
   const restored = new Profiles();
-  expect(restored.pick('states', 'arcs')).toEqual({ states: { ...target, model: 'alpha', context: 65536 }, arcs: target });
+  const large = { ...target, model: 'alpha', context: 131072 };
+  expect(restored.editor()).toEqual(large);
+  expect(restored.pick('states', 'arcs')).toEqual({ states: large, arcs: target });
   expect(restored.pick('audit')).toEqual({ audit: { ...target, model: 'alpha', context: 65536 } });
   expect(restored.pick('blocks', 'scenes')).toEqual({ blocks: target, scenes: { ...target, model: 'alpha', context: 65536 } });
   expect(restored.pick('plan', 'recap')).toEqual({ recap: target });
   expect(ui.commands.slice(3).map(c => c.method)).toEqual(['localModels', 'localModels', 'probeModel', 'probeModel']);
+});
+
+// @verifies REQ-LLM-002
+it('не восстанавливает назначение с неизвестным размером контекста', () => {
+  const editor = { baseUrl: 'http://localhost:8081/v1', model: 'alpha', context: 131073, reasoning: 'off' };
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ editor, assignments: { events: editor } }) });
+  const restored = new Profiles();
+  expect(restored.assignments()).toEqual({});
+  expect(restored.warning()).not.toBe('');
 });
 
 const whisper: SpeechModelEntry = {

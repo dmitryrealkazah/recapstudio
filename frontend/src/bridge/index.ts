@@ -64,7 +64,7 @@ export type CastEdit =
   | { action: 'split'; faceIds: string[] };
 export type DialogueMode = 'dialogue' | 'multimodal' | 'characters';
 export type Target = {
-  baseUrl: string; model: string; context: 12288 | 32768 | 65536;
+  baseUrl: string; model: string; context: 12288 | 32768 | 65536 | 131072;
   reasoning: 'default' | 'off' | 'low' | 'high';
 };
 export type DialogueModels = Partial<Record<'events' | 'draft', Target>>;

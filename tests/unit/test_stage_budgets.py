@@ -24,7 +24,9 @@ def _limits(context: int) -> _Budget:
 
 
 # @verifies REQ-LLM-002
-@pytest.mark.parametrize(("context", "scale"), [(12288, 1), (32768, 2), (65536, 4)])
+@pytest.mark.parametrize(
+    ("context", "scale"), [(12288, 1), (32768, 2), (65536, 4), (131072, 8)]
+)
 @pytest.mark.parametrize("cards", [True, False])
 def test_group_sizes_and_reserved_output(context: int, scale: int, cards: bool) -> None:
     limits = _limits(context)
@@ -45,10 +47,10 @@ def test_group_sizes_and_reserved_output(context: int, scale: int, cards: bool) 
 
     server = Mock()
     server.chat.side_effect = chat
-    items: list[Json] = [{"text": str(i), "speech": []} for i in range(100)]
+    items: list[Json] = [{"text": str(i), "speech": []} for i in range(200)]
     groups = _group(server, Event(), items, cards, Mock(), limits, limits)
     assert sizes[0] == (24 if cards else 20) * scale
-    assert [g.end for g in groups] == list(range(1, 101))
+    assert [g.end for g in groups] == list(range(1, len(items) + 1))
 
 
 # @verifies REQ-LLM-002
@@ -72,8 +74,9 @@ def test_long_input_fits_only_expanded_stage(script: bool) -> None:
 
 
 # @verifies REQ-LLM-002
-def test_exact_context_includes_schema_and_format_retry() -> None:
-    limits = _limits(12288)
+@pytest.mark.parametrize("context", [12288, 131072])
+def test_exact_context_includes_schema_and_format_retry(context: int) -> None:
+    limits = _limits(context)
     server = Mock()
     valid = answer(lines=[{"text": "Вышел.", "eventIds": ["e1"]}])
 
@@ -92,8 +95,8 @@ def test_exact_context_includes_schema_and_format_retry() -> None:
             + limits.reply
         )
 
-    exact = "x" * (12288 - run("x") + 1)
-    assert run(exact) == 12288
+    exact = "x" * (context - run("x") + 1)
+    assert run(exact) == context
     with pytest.raises(ContextOverflow):
         run(exact + "x")
     server.chat.assert_not_called()

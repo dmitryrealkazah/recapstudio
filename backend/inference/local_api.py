@@ -48,7 +48,7 @@ def _target(value: object) -> Target:
     if not _model(value["model"]):
         raise ValueError("Нужен идентификатор модели.")
     context = value["context"]
-    if type(context) is not int or context not in (12288, 32768, 65536):
+    if type(context) is not int or context not in (12288, 32768, 65536, 131072):
         raise ValueError("Неверный размер контекста.")
     if value["reasoning"] not in ("default", "off", "low", "high"):
         raise ValueError("Неверный режим рассуждения.")

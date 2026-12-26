@@ -50,7 +50,9 @@ class _Budget:
 
     @property
     def scale(self) -> int:
-        return {32768: 2, 65536: 4}.get(self.target["context"], 1) if self.target else 1
+        if self.target is None:
+            return 1
+        return {12288: 1, 32768: 2, 65536: 4, 131072: 8}[self.target["context"]]
 
     @property
     def reply(self) -> int:

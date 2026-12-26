@@ -67,6 +67,7 @@ def test_only_loopback(url: object, monkeypatch: pytest.MonkeyPatch) -> None:
                 {"context": 12288.0},
                 {"context": True},
                 {"context": 8192},
+                {"context": 131073},
                 {"extra": "x"},
             )
         ),

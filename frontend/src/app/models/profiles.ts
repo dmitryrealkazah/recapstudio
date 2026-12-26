@@ -20,7 +20,7 @@ export function validUrl(value: string) {
 function valid(target: Target) {
   return typeof target?.baseUrl === 'string' && validUrl(target.baseUrl) &&
     typeof target.model === 'string' && !!target.model.trim() && target.model === target.model.trim() &&
-    [12288, 32768, 65536].includes(target.context) && ['default', 'off', 'low', 'high'].includes(target.reasoning);
+    [12288, 32768, 65536, 131072].includes(target.context) && ['default', 'off', 'low', 'high'].includes(target.reasoning);
 }
 
 export function describe(target?: Target) {
