@@ -104,6 +104,41 @@ def _ordinary() -> list[Json]:
     ]
 
 
+# @verifies REQ-REV-003
+@pytest.mark.parametrize("raw", ["confirmed", "uncertain.", "conflict: ..."])
+def test_status_only_shows_source_without_correction(tmp_path: Path, raw: str) -> None:
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields.update(answer=raw, fact="Не публиковать.")
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [framing, _reply(**fields)]
+        result = _run(tmp_path, Event(), independent=True)
+    assert result["status"] == "uncertain" and not result["correction"]
+    assert result["segmentIds"] == ["s45"] and not result["subject"]
+    assert "s45: «Катя, она беременна.»" in result["answer"]
+    assert "только статус" in result["answer"] and raw not in result["answer"]
+    assert (
+        "Не публиковать" not in str(result) and "не проводилась" in result["challenge"]
+    )
+
+
+# @verifies REQ-REV-003
+def test_invalid_id_then_status_only_remains_error(tmp_path: Path) -> None:
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            framing,
+            _reply(**(fields | {"segmentIds": ["s999"]})),
+            _reply(**(fields | {"answer": "confirmed"})),
+        ]
+        with pytest.raises(ServerError, match="Повторно.*только статус"):
+            _run(tmp_path, Event())
+        assert chat.call_count == 3
+
+
 def _run(
     tmp_path: Path,
     stop: Event,

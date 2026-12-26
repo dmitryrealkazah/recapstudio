@@ -305,6 +305,19 @@ def test_source_number_only_when_unambiguous(
         ({"correction": "Катя беременна."}, True),
         ({"level": ""}, True),
         ({"answer": None}, False),
+        ({"answer": ""}, False),
+        ({"answer": "confirmed", "anchor": "s999"}, False),
+        ({"answer": "confirmed", "segmentIds": ["s999"]}, False),
+        ({"answer": "confirmed", "fact": ""}, False),
+        (
+            {
+                "answer": "uncertain",
+                "status": "uncertain",
+                "anchor": "",
+                "segmentIds": [],
+            },
+            False,
+        ),
         ({"frames": []}, False),
         ({"speaker": "P034"}, False),
         ({"addressee": "s1"}, False),
@@ -317,6 +330,27 @@ def test_reject_unfounded_or_invalid_correction(fields: Json, compare: bool) -> 
     with pytest.raises(ServerError, match="Повторно.*ссылки"):
         _check(fields, Event(), compare=compare, calls=calls)
     assert len(calls) == (3 if compare else 2)
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("confirmed. Речь о Лене.", "Речь о Лене."),
+        ("confirmed. -5 °C", "-5 °C"),
+        ("confirmed -5 °C", "-5 °C"),
+        ("UNCERTAIN: Речь о Лене.", "Речь о Лене."),
+        ("conflict — Речь о Лене.", "Речь о Лене."),
+        ("В тексте confirmed. Далее conflict.", "В тексте confirmed. Далее conflict."),
+        ("confirmedness и uncertainty", "confirmedness и uncertainty"),
+    ],
+)
+def test_only_leading_status_is_removed(raw: str, expected: str) -> None:
+    result = _check(
+        {"answer": raw}, Event(), question="Кто беременна? Верно ли это в пересказе?"
+    )
+    assert result["answer"] == expected
+    assert result["status"] == "uncertain" and not result["correction"]
 
 
 # @verifies REQ-REV-003
