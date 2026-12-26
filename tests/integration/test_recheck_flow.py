@@ -48,6 +48,8 @@ def _reply(*, compare: bool = False, **fields: object) -> Json:
             "status": "uncertain",
             "claimKey": "event:e2",
         }
+    elif "frameIds" not in fields:
+        result["priorEvidence"] = []
     result.update(fields)
     return {
         "choices": [
@@ -180,9 +182,8 @@ def test_silent_short_action_between_anchors(tmp_path: Path) -> None:
         visual, matching = chat.call_args_list[-2:]
         assert "Группа крови" not in visual.args[0]["messages"][1]["content"][0]["text"]
         versions = json.loads(matching.args[0]["messages"][1]["content"])
-        assert versions["speech"] == "s1: Группа крови II." and versions[
-            "targetSegmentIds"
-        ] == ["s1"]
+        assert versions["speech"] == "s1: Группа крови II."
+        assert versions["targetRange"] == {"first": "s1", "last": "s1"}
         assert versions["primary"]["status"] == "uncertain"
         assert widened["status"] == "uncertain"
         assert (
@@ -313,7 +314,8 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             answer="Голос за кадром не опознан.",
             knowledge="Подозрение, не знание до признания.",
             alternatives=["Алла: ждут ребёнка.", "Оля: упомянута перед местоимением."],
-            segmentIds=["s332", "s333", "s345", "s348"],
+            priorEvidence=["s332", "s333"],
+            segmentIds=["s333", "s345", "s348"],
         )
         chat.side_effect = [observation, _reply(compare=True, claimKey="warning:1:1")]
         result = generate_recheck(
@@ -334,12 +336,17 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         initial, matched = chat.call_args_list
         source = json.loads(initial.args[0]["messages"][1]["content"])
         assert "targetSegmentIds" not in source
+        assert source["targetRange"] == {"first": "s345", "last": "s348"}
+        schema = initial.args[0]["response_format"]["json_schema"]["schema"][
+            "properties"
+        ]
+        assert list(schema)[:3] == ["priorEvidence", "fact", "answer"]
+        earlier = schema["priorEvidence"]["items"]["enum"]
+        assert "s332" in earlier and "s344" in earlier and "s345" not in earlier
         continuous = "\n".join(
             f"{s['segmentId']}: {s['text']}" for s in speech["segments"][-18:]
         )
-        assert source["speech"].endswith(
-            continuous.replace("s345:", "→ s345:").replace("s348:", "→ s348:")
-        )
+        assert source["speech"].endswith(continuous) and "→" not in source["speech"]
         assert "startMs" not in source["speech"] and "endMs" not in source["speech"]
         assert not source.keys() & {
             "events",
@@ -370,6 +377,8 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
         assert result["frames"] == [] and result["speaker"] == ""
         assert result["status"] == "uncertain" and len(result["alternatives"]) == 2
         assert result["knowledge"] == "Подозрение, не знание до признания."
+        assert result["segmentIds"] == ["s332", "s333", "s345", "s348"]
+        assert data["primary"]["segmentIds"] == result["segmentIds"]
         invalid = _reply(compare=True, claimKey="summary:4")
         chat.side_effect = [observation, invalid, invalid]
         with pytest.raises(ServerError, match="ссылки"):
@@ -500,7 +509,9 @@ def test_unlinked_previous_phrase_in_epilogue(
             story,
             speech,
             "e2",
-            "Кому помогают? Проверь вывод сюжетной линии.",
+            "Кому помогают? Проверь вывод сюжетной линии."
+            if long_context
+            else "Кому помогают?",
             False,
             None,
             analysis,
@@ -520,14 +531,23 @@ def test_unlinked_previous_phrase_in_epilogue(
             data["speech"] == "s1: Мать и новорождённый дома.\ns2: Им помогают соседи."
         )
         claims = data["claims"]
-        assert claims["recap:1"]["text"] == correct
         thread = claims["thread:2"]
         assert "thread:1" not in claims and "Семья" in thread["label"]
         assert thread["text"].endswith(wrong)
         assert ("…" in thread["text"]) == long_context
-        assert claims["arc:2:development"]["text"] == "Кто помог?"
-        assert claims["arc:2:outcome"]["text"] == "Кому помогают?"
-        assert "arc:2:setup" not in claims
+        if long_context:
+            assert list(claims) == ["thread:2"]
+            assert (
+                json.loads(chat.call_args_list[0].args[0]["messages"][1]["content"])[
+                    "question"
+                ]
+                == "Кому помогают?"
+            )
+        else:
+            assert claims["recap:1"]["text"] == correct
+            assert claims["arc:2:development"]["text"] == "Кто помог?"
+            assert claims["arc:2:outcome"]["text"] == "Кому помогают?"
+            assert "arc:2:setup" not in claims
         assert "Сюжетная линия №2" in result["level"] and wrong in result["level"]
         assert result["correction"] == correct
         assert result["actor"] == "Соседи" and result["segmentIds"] == ["s1", "s2"]
@@ -616,10 +636,12 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
         a = json.loads(good.args[0]["messages"][1]["content"])
         b = json.loads(bad.args[0]["messages"][1]["content"])
         assert a["primary"] == b["primary"] and b["primary"]["actor"] == "Алла"
+        assert list(a["claims"]) == list(b["claims"]) == ["title:1"]
         assert (
-            a["claims"]["recap:1"]["text"] == right
-            and b["claims"]["recap:1"]["text"] == wrong
+            a["claims"]["title:1"]["text"] == right
+            and b["claims"]["title:1"]["text"] == wrong
         )
+        assert "заголовок" not in first.args[0]["messages"][1]["content"]
         assert [r["status"] for r in answers] == ["confirmed", "conflict"]
         assert answers[1]["level"] == f"Заголовок сцены №1: «{wrong}»"
         assert answers[1]["correction"] == "Сын спрашивает мать об угрозах Аллы."
@@ -629,6 +651,231 @@ def test_same_primary_despite_contradictory_titles_and_recap(tmp_path: Path) -> 
                 "Мать",
                 "Алла",
             )
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("check", "allowed", "rejected"),
+    [
+        ("Верно ли это в итоговом пересказе?", "recap:2", "event:e2"),
+        ("Верно ли это в сюжетной линии?", "thread:1", "history:1:1"),
+        ("Верно ли это в сюжетной линии №2?", "thread:2", "thread:1"),
+        ("Верно ли это в сюжетной линии №2?", None, "thread:1"),
+        ("Верно ли названа сцена?", "title:2", "event:e2"),
+        ("Верен ли заголовок сцены №1?", "title:1", "title:2"),
+        ("Верно ли названа сцена №9?", None, "title:2"),
+        ("Верно ли описание сцены?", "summary:2", "summary:1"),
+        ("Верно ли описание сцены №1?", "summary:1", "summary:2"),
+        ("Верно ли описание сцены №9?", None, "summary:2"),
+        ("Верно ли указано в событии?", "event:e2", "event:e1"),
+    ],
+)
+def test_explicit_level_excludes_competing_claims(
+    tmp_path: Path, check: str, allowed: str | None, rejected: str
+) -> None:
+    project = create_project(tmp_path, Draft("Серия", 5))
+    speech = _speech()
+    speech["segments"] = [
+        Segment(segmentId="s1", startMs=100, endMs=200, text="Письмо у меня."),
+        Segment(segmentId="s2", startMs=300, endMs=400, text="Я отдам его завтра."),
+    ]
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {"eventId": "e1", "text": "Получил письмо.", "segmentIds": ["s1"]},
+            {
+                "eventId": "e2",
+                "text": "Отдал письмо."
+                if allowed == "event:e2"
+                else "Обещает отдать письмо.",
+                "segmentIds": ["s2"],
+            },
+        ],
+    )
+    analysis = {
+        "scenes": [
+            {
+                "title": "Письмо",
+                "summary": "Письмо у героя.",
+                "blocks": [{"eventIds": ["e1"]}],
+            },
+            {
+                "title": "Письмо передано",
+                "summary": "Передал письмо.",
+                "blocks": [{"eventIds": ["e2"]}],
+            },
+        ]
+    }
+    narrative = {
+        "recap": [
+            {"sceneIds": [1], "text": "Письмо пришло."},
+            {"sceneIds": [2], "text": "Письмо уже передано."},
+        ],
+        "threads": [{"sceneIds": [2], "title": "Письмо", "text": "Письмо передано."}],
+    }
+    if allowed == "thread:2":
+        narrative["threads"].append(
+            {"sceneIds": [2], "title": "Курьер", "text": "Доставил письмо."}
+        )
+    continuity = {
+        "histories": [
+            {
+                "name": "Курьер",
+                "warnings": [],
+                "changes": [
+                    {"scene": 2, "kind": "plan", "text": "Обещает передать письмо."}
+                ],
+            }
+        ]
+    }
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(
+                status="confirmed",
+                fact="Передача только обещана.",
+                answer="Обещает отдать завтра.",
+                priorEvidence=["s1"],
+                segmentIds=["s2"],
+            ),
+            _reply(compare=True, status="confirmed", claimKey=rejected),
+            _reply(compare=True, status="conflict", claimKey=allowed),
+        ]
+        result = generate_recheck(
+            project,
+            story,
+            speech,
+            "e2",
+            f"Что произошло в этом событии? {check}",
+            False,
+            None,
+            analysis,
+            narrative,
+            continuity,
+            Event(),
+            Mock(),
+        )
+        initial = chat.call_args_list[0]
+        assert (
+            json.loads(initial.args[0]["messages"][1]["content"])["question"]
+            == "Что произошло в этом событии?"
+        )
+        assert result["segmentIds"] == ["s1", "s2"]
+        if allowed is None:
+            chat.assert_called_once()
+            assert (
+                result["status"] == "uncertain"
+                and result["answer"] == "Обещает отдать завтра."
+            )
+            assert not result["level"] and not result["correction"]
+            return
+        match, retry = chat.call_args_list[1:]
+        for call in (match, retry):
+            request = call.args[0]
+            schema = request["response_format"]["json_schema"]["schema"]["properties"]
+            assert schema["claimKey"]["enum"] == ["", allowed]
+            data = json.loads(request["messages"][1]["content"])
+            assert list(data["claims"]) == [allowed]
+            assert data["speech"] == "s1: Письмо у меня.\ns2: Я отдам его завтра."
+        assert result["correction"] == "Передача только обещана."
+        assert data["claims"][allowed]["text"] in result["level"]
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("question", "key", "text"),
+    [
+        ("Верно ли описание сцены №5?", "summary:5", "Уже уехал."),
+        ("Верен ли заголовок сцены №5?", "title:5", "Отъезд"),
+        ("Верно ли это в сюжетной линии №2?", "thread:2", "Герой уехал."),
+    ],
+)
+def test_numbered_source_outside_local_scenes(
+    tmp_path: Path, question: str, key: str, text: str
+) -> None:
+    project = create_project(tmp_path, Draft("Серия", 5))
+    speech = _speech()
+    speech["segments"] = [
+        Segment(
+            segmentId=f"s{i}",
+            startMs=i * 1000,
+            endMs=i * 1000 + 500,
+            text="Собираюсь уехать." if i == 2 else f"Фраза {i}.",
+        )
+        for i in range(1, 16)
+    ]
+    story = Dialogue(
+        dialogueId="d",
+        transcriptId="t",
+        lines=[],
+        events=[
+            {
+                "eventId": f"e{i}",
+                "text": f"Эпизод {i}.",
+                "segmentIds": [f"s{i * 3}" if i > 2 else f"s{i}"],
+            }
+            for i in range(1, 6)
+        ],
+    )
+    story["events"][-1]["frames"] = [{"frameId": "f375", "timeMs": 15000}]
+    analysis = {
+        "scenes": [
+            {
+                "title": "Отъезд" if i == 5 else f"Сцена {i}",
+                "summary": "Уже уехал." if i == 5 else "Разговор.",
+                "blocks": [{"eventIds": [f"e{i}"]}],
+            }
+            for i in range(1, 6)
+        ]
+    }
+    narrative = {
+        "recap": [],
+        "threads": [
+            {"title": "Планы", "text": "Обдумывает поездку.", "sceneIds": [2]},
+            {"title": "Дорога", "text": "Герой уехал.", "sceneIds": [5]},
+        ],
+    }
+    with (
+        patch("backend.generation.recheck.connect") as connect,
+        patch("backend.generation.recheck.extract") as extract,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(
+                status="confirmed",
+                fact="Только планирует отъезд.",
+                answer="Пока только план.",
+                segmentIds=["s2"],
+            ),
+            _reply(compare=True, status="conflict", claimKey=key),
+        ]
+        result = generate_recheck(
+            project,
+            story,
+            speech,
+            "e2",
+            question,
+            False,
+            None,
+            analysis,
+            narrative,
+            None,
+            Event(),
+            Mock(),
+        )
+        extract.assert_not_called()
+        initial, match = chat.call_args_list
+        local = json.loads(initial.args[0]["messages"][1]["content"])
+        data = json.loads(match.args[0]["messages"][1]["content"])
+        assert data["sceneId"] == 2 and list(data["claims"]) == [key]
+        assert data["claims"][key]["text"] == text
+        assert data["speech"] == local["speech"] and "s15:" not in data["speech"]
+        assert data["targetRange"] == {"first": "s2", "last": "s2"}
+        assert result["sceneIds"] == [5] and result["eventIds"] == ["e2"]
+        assert (result["startMs"], result["endMs"]) == (2000, 2500)
+        assert result["status"] == "conflict" and text in result["level"]
 
 
 # @verifies REQ-REV-002
@@ -697,7 +944,9 @@ def test_document_heading_resolution_at_64k(tmp_path: Path) -> None:
             )
             request = chat.call_args_list[0].args[0]
             system, user = request["messages"]
-            assert "дословно прочти заголовок" in system["content"]
+            assert "сначала прочти заголовок" in system["content"]
+            assert "если их явно не спросили" in system["content"]
+            assert "не читается" in system["content"]
             parts = user["content"]
             sources = json.loads(parts[0]["text"])
             index = next(

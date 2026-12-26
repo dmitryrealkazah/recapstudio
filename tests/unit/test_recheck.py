@@ -10,7 +10,12 @@ import pytest
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json
-from backend.generation.recheck import generate_recheck
+from backend.generation.recheck import (
+    _level,
+    _questions,
+    _source_number,
+    generate_recheck,
+)
 from backend.generation.recheck_frames import _positions, previews
 from backend.inference.server import Cancelled, ServerError
 from backend.project import ProjectFile
@@ -25,6 +30,7 @@ def _check(
     cancel: str = "",
     calls: list[Json] | None = None,
     uncertain: bool = False,
+    question: str = "Кто беременна?",
 ) -> Json:
     speech = Transcript(
         transcriptId="t",
@@ -48,6 +54,7 @@ def _check(
         events=[{"eventId": "e1", "segmentIds": ["s1"], "text": "Катя беременна."}],
     )
     answer: Json = {
+        "priorEvidence": [],
         "status": "uncertain" if uncertain else "confirmed",
         "answer": "Беременна Лена, не Катя.",
         "fact": "" if uncertain else "Кате сообщили о беременности Лены.",
@@ -92,7 +99,7 @@ def _check(
             story,
             speech,
             "e1",
-            "Кто беременна?",
+            question,
             False,
             None,
             None,
@@ -109,14 +116,15 @@ def test_addressee_is_not_subject() -> None:
     result = _check({}, Event(), calls=calls)
     first, second = calls
     sources = json.loads(first["messages"][1]["content"])
-    assert (
-        sources["speech"] == "→ s1: Катя, Лена беременна." and "events" not in sources
-    )
+    assert sources["speech"] == "s1: Катя, Лена беременна." and "events" not in sources
+    assert sources["targetRange"] == {"first": "s1", "last": "s1"}
     assert (
         json.loads(second["messages"][1]["content"])["claims"]["event:e1"]["text"]
         == "Катя беременна."
     )
     schema = first["response_format"]["json_schema"]["schema"]["properties"]
+    assert list(schema)[:3] == ["priorEvidence", "fact", "answer"]
+    assert schema["priorEvidence"]["maxItems"] == 0
     assert schema["frameIds"]["maxItems"] == 0
     assert schema["segmentIds"]["items"]["enum"] == ["s1"]
     versions = second["response_format"]["json_schema"]["schema"]["properties"]
@@ -131,7 +139,83 @@ def test_addressee_is_not_subject() -> None:
         "segmentIds"
     ] == ["s1"]
     assert result["correction"] == "Кате сообщили о беременности Лены."
-    assert "fact" not in result and "claimKey" not in result
+    assert not result.keys() & {"fact", "claimKey", "priorEvidence"}
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Верно ли названа сцена?", "title"),
+        ("Сцена правильно названа?", "title"),
+        ("Нет ли ошибки в названии этой сцены?", "title"),
+        ("Что с заголовком сцены?", "title"),
+        ("В описании сцены нет противоречия?", "summary"),
+        ("Верно ли описана эта сцена?", "summary"),
+        ("Сверь с итоговым пересказом", "recap"),
+        ("В сюЖЕТной линии всё верно?", "thread"),
+        ("Правильно ли в этом событии указаны роли?", "event"),
+        ("В истории героини есть ошибка?", "history"),
+        ("Верны ли заголовок и описание сцены?", None),
+        ("Верны ли описание и заголовок сцены?", None),
+        ("Кто в сцене назван свидетелем?", None),
+        ("Что не так в событии или пересказе?", None),
+        ("Какой заголовок документа читается?", None),
+        ("Что произошло в сцене?", None),
+        ("Кто кого спрашивает?", None),
+    ],
+)
+def test_comparison_level(question: str, expected: str | None) -> None:
+    assert _level(question) == expected
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Кто беременна и верно ли это указано в итоговом пересказе?", "Кто беременна"),
+        (
+            "Что произошло в этом событии? Верно ли это в итоговом пересказе?",
+            "Что произошло в этом событии?",
+        ),
+    ],
+)
+def test_missing_requested_source_keeps_independent_fact(
+    question: str, expected: str
+) -> None:
+    calls: list[Json] = []
+    result = _check({}, Event(), calls=calls, question=question)
+    assert len(calls) == 1
+    assert json.loads(calls[0]["messages"][1]["content"])["question"] == expected
+    assert (
+        result["status"] == "uncertain"
+        and result["answer"] == "Беременна Лена, не Катя."
+    )
+    assert result["segmentIds"] == ["s1"] and not result["eventIds"]
+    assert not result["level"] and not result["correction"]
+    single = "Верна ли подпись в пересказе?"
+    assert _questions(single) == (single, single)
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Верно ли это в сюжетной линии №2?", "2"),
+        ("Верно ли названа сцена № 12?", "12"),
+        ("Сцена №2 правильно описана?", "2"),
+        ("Верно ли описание сцены 3?", "3"),
+        ("Что в сюжетной линии сказано про 12 дней?", None),
+        ("В сюжетной линии 3 персонажа?", None),
+        ("Что в сюжетных линиях №1 и №2?", None),
+        ("Сравни описания сцены №1 и сцены №2", None),
+        ("В итоговом пересказе №2", None),
+    ],
+)
+def test_source_number_only_when_unambiguous(
+    question: str, expected: str | None
+) -> None:
+    assert _source_number(question, _level(question)) == expected
 
 
 # @verifies REQ-REV-003
@@ -140,6 +224,7 @@ def test_addressee_is_not_subject() -> None:
     [
         ({"segmentIds": []}, False),
         ({"segmentIds": ["s2"]}, False),
+        ({"priorEvidence": ["s1"]}, False),
         ({"frameIds": ["f1"]}, False),
         ({"eventIds": ["e2"]}, True),
         ({"claimKey": ""}, True),
