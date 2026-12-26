@@ -25,8 +25,9 @@ class Voice:
     active_ms: frozenset[int]
     reason: str
 
-    def active(self, time_ms: int, start_ms: int) -> bool:
-        return (time_ms - start_ms) // 20 * 20 in self.active_ms
+    def sounding(self, left: int, right: int, start_ms: int) -> bool:
+        windows = range((left - start_ms + 19) // 20 * 20, right - start_ms + 1, 20)
+        return sum(t in self.active_ms for t in windows) > len(windows) // 2
 
 
 def _pitch_step(pitch: Vector) -> bool:

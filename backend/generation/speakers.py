@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import batched
+from itertools import batched, pairwise
 from threading import Event
 from typing import Any
 
@@ -33,11 +33,13 @@ class _Evidence:
     frames: list[str] = field(default_factory=list)
     moving: dict[str, str] = field(default_factory=dict)
     unstable: bool = False
+    partial: set[str] = field(default_factory=set)
+    competing: bool = False
 
 
 # @requirement REQ-FACT-006
-def _mouth(anchor: Image, other: Image, face: Face) -> bool | None:
-    """None — малое лицо, смена плана или не удалось совместить голову."""
+def _align(anchor: Image, other: Image, face: Face) -> Image | None:
+    """Каждый сосед привязывается к проверенному лицу, без дрейфа рамки."""
     height, width = anchor.shape
     left, top, wide, tall = face["box"]
     x, y = round(left * width), round(top * height)
@@ -50,6 +52,8 @@ def _mouth(anchor: Image, other: Image, face: Face) -> bool | None:
     head = ref[: h // 2]
     if head.std() < 7:
         return None
+    if other is anchor:
+        return ref
     x0, y0 = max(0, x - w // 4), max(0, y - h // 4)
     region = other[y0 : y + h // 2 + h // 4, x0 : x + w + w // 4]
     match = cv2.matchTemplate(region, head, cv2.TM_CCOEFF_NORMED)
@@ -57,26 +61,64 @@ def _mouth(anchor: Image, other: Image, face: Face) -> bool | None:
     aligned = other[y0 + dy : y0 + dy + h, x0 + dx : x0 + dx + w]
     if score < 0.85 or aligned.shape != ref.shape:
         return None
-    delta = cv2.absdiff(ref, aligned)
+    if cv2.absdiff(head, aligned[: h // 2]).mean() > 12:
+        return None
+    return aligned
+
+
+def _mouth(first: Image, second: Image) -> bool | None:
+    """Изменение области рта относительно остальной части совмещённого лица."""
+    h, w = first.shape
+    delta = cv2.absdiff(first, second)
     mask = np.zeros_like(delta, dtype=bool)
     mask[3 * h // 5 : 9 * h // 10, w // 4 : 3 * w // 4] = True
     background = float(delta[~mask].mean())
     if background > 12:
         return None
-    return bool(delta[mask].mean() > 8 + 2 * background)
+    # При небольшом открытии рта меняется лишь часть прямоугольника.
+    mouth = delta[mask]
+    return bool(mouth.mean() > 5 + 1.6 * background and (mouth > 22).mean() > 0.06)
+
+
+def _track(
+    images: dict[int, Image], anchor: int, positions: list[int], face: Face
+) -> dict[int, bool]:
+    """Пары с ключом правого кадра; после потери лица не продолжаем трек."""
+    reference = images[anchor]
+    origin = _align(reference, reference, face)
+    changes: dict[int, bool] = {}
+    if origin is None:
+        return changes
+    middle = positions.index(anchor)
+    for side in (positions[:middle][::-1], positions[middle + 1 :]):
+        previous, prev_index = origin, anchor
+        for i in side:
+            before, after = (
+                cv2.resize(images[j], (32, 18), interpolation=cv2.INTER_AREA)
+                for j in (prev_index, i)
+            )
+            if cv2.absdiff(before, after).mean() > 35:
+                break
+            current = _align(reference, images[i], face)
+            if current is None:
+                break
+            moved = _mouth(previous, current)
+            if moved is None:
+                break
+            changes[max(prev_index, i)] = moved
+            previous, prev_index = current, i
+    return changes
 
 
 def _inspect(
     video: AdmittedVideo,
-    project: ProjectFile,
+    faces: dict[int, list[Face]],
     story: Dialogue,
     segments: list[Segment],
     groups: list[Voice],
     check: Callable[[], None],
     advance: Callable[[], None],
 ) -> list[_Evidence]:
-    faces = catalogue(project, story)
-    refs: set[int] = set()
     for event in story["events"]:
         for ref in event.get("frames", []):
             key = ref["frameId"]
@@ -87,27 +129,45 @@ def _inspect(
                 or _time_ms(video, i) != ref["timeMs"]
             ):
                 raise ValueError("Опорный кадр не соответствует времени MKV.")
-            if faces.get(i):
-                refs.add(i)
-    ordered = sorted(refs)
-    times = [_time_ms(video, i) for i in ordered]
+    # Событие может ссылаться лишь на один из кадров каталога. Номера
+    # остальных проверяем по сетке MKV; decode также сверяет PTS при чтении.
+    if any(not 0 <= i < len(video.pts) for i in faces):
+        raise ValueError("Кадр каталога вне видео.")
     step = max(1, round(video.film.source.fps / 12))
     results = [_Evidence() for _ in segments]
-    pending: list[tuple[int, _Evidence]] = []
-    for segment, group, result in zip(segments, groups, results, strict=True):
+    ends = [s["endMs"] for s in segments]
+    pending: list[tuple[int, list[int], dict[int, list[int]]]] = []
+    for i in sorted(faces):
         check()
-        start, end = segment["startMs"], segment["endMs"]
-        for i in ordered[bisect_left(times, start) : bisect_left(times, end)]:
-            if i < step or i + step >= len(video.pts):
-                continue
-            if all(
-                group.active(_time_ms(video, j), start) for j in (i - step, i, i + step)
-            ):
-                pending.append((i, result))
+        window = [
+            j
+            for j in range(i - 4 * step, i + 4 * step + 1, step)
+            if 0 <= j < len(video.pts)
+        ]
+        times = [_time_ms(video, j) for j in window]
+        targets: dict[int, list[int]] = {}
+        # Опора может приходиться на паузу. Сами пары должны целиком
+        # принадлежать одной фразе, с голосом на большей части интервала.
+        for k in range(bisect_left(ends, times[0]), len(segments)):
+            start, end = segments[k]["startMs"], ends[k]
+            if start >= times[-1]:
+                break
+            pairs = [
+                j
+                for j, (left, right) in zip(window[1:], pairwise(times), strict=True)
+                if start <= left < right < end
+                and groups[k].sounding(left, right, start)
+            ]
+            if len(pairs) >= 2:
+                targets[k] = pairs
+        if targets:
+            pending.append((i, window, targets))
+        else:
+            advance()
     # Один проход по каждой пачке соседних опор, а не по фильму на фразу.
-    for batch in batched(pending, 64):
+    for batch in batched(pending, 24):
         check()
-        positions = sorted({j for i, _ in batch for j in (i - step, i, i + step)})
+        positions = sorted({j for _, window, _ in batch for j in window})
         images: dict[int, Image] = {}
         with closing(decode(video, positions, 512, checkpoint=check)) as decoded:
             for j, png in decoded:
@@ -116,17 +176,29 @@ def _inspect(
                 if image is None:
                     raise ValueError("Не удалось прочитать кадр для проверки губ.")
                 images[j] = np.asarray(image, dtype=np.uint8)
-        for i, result in batch:
+        for i, window, targets in batch:
             check()
-            result.frames.append(f"f{i}")
-            for face in faces[i]:
-                changes = [
-                    _mouth(images[i], images[j], face) for j in (i - step, i + step)
-                ]
-                if None in changes:
+            for k in targets:
+                results[k].frames.append(f"f{i}")
+            tracks = [(_track(images, i, window, face), face) for face in faces[i]]
+            for k, pairs in targets.items():
+                result = results[k]
+                # Пропажу второго лица нельзя принять за его молчание.
+                shared = [j for j in pairs if all(j in track for track, _ in tracks)]
+                if len(shared) < 2:
                     result.unstable = True
-                elif all(changes):
-                    result.moving[face["id"]] = face["name"]
+                # Считаем рамки одной опоры до объединения по ID персонажа.
+                active_boxes = 0
+                for track, face in tracks:
+                    if not any(track.get(j) for j in pairs):
+                        continue
+                    active_boxes += 1
+                    if sum(track[j] for j in shared) >= 2:
+                        result.moving[face["id"]] = face["name"]
+                    else:
+                        result.partial.add(face["id"])
+                if active_boxes > 1:
+                    result.competing = True
             advance()
     return results
 
@@ -136,6 +208,24 @@ _NARRATION = re.compile(
     r"ранее в сериале|вскоре|позже|наш герой|наша героиня)\b",
     re.IGNORECASE,
 )
+_DIRECT = re.compile(
+    r'[?!«»":]|^\s*[-—–]|\b(?:я|мы|ты|вы|мне|меня|нас|нам|тебе|тебя|вам|вас|мой|твой|ваш)\b',
+    re.IGNORECASE,
+)
+_THIRD_PERSON = re.compile(
+    r"^(?:(?i:но|и|а|тогда|затем|однако|после этого)\s+)?"
+    r"(?:(?i:он|она|они|мужчина|женщина|девушка|парень|мать|отец|сын|дочь|герой|героиня)"
+    r"|[А-ЯЁ][а-яё]{2,})\s+"
+    r"(?:(?i:не|уже|всё же|снова|наконец|так и|сразу|вдруг)\s+){0,3}"
+    r"(?i:(?:[а-яё]{2,}[аяеёиоуыю]|бы|жи|да)л[аио]?(?:ся|сь)?|[а-яё]*ш[её]л|[а-яё]*шл[аио])\b"
+)
+
+
+def _narrative(text: str) -> bool:
+    text = text.strip()
+    return not _DIRECT.search(text) and bool(
+        _NARRATION.search(text) or _THIRD_PERSON.match(text)
+    )
 
 
 def _summaries(
@@ -145,7 +235,12 @@ def _summaries(
     narration: dict[str, int] = defaultdict(int)
     for segment, group, item in zip(segments, groups, evidence, strict=True):
         matches[group.label].update(item.moving)
-        if group.label and not item.unstable and _NARRATION.search(segment["text"]):
+        if (
+            group.label
+            and not item.unstable
+            and not item.partial
+            and _narrative(segment["text"])
+        ):
             narration[group.label] += 1
     result: list[Json] = []
     for segment, group, item in zip(segments, groups, evidence, strict=True):
@@ -154,8 +249,14 @@ def _summaries(
             reason = group.reason
         elif item.unstable:
             reason = "Не удалось устойчиво совместить лицо; возможна смена плана."
+        elif item.competing:
+            reason = "На одной опоре меняется область рта у разных лиц."
         elif len(matches[group.label]) > 1:
             reason = "В этой группе голоса движение губ у разных лиц."
+        elif item.partial - item.moving.keys():
+            reason = (
+                "Есть отдельное изменение области рта, но нет однозначной артикуляции."
+            )
         elif item.moving:
             name = next(iter(item.moving.values()))
             reason = (
@@ -168,10 +269,10 @@ def _summaries(
         elif (
             not matches[group.label]
             and narration[group.label] >= 3
-            and _NARRATION.search(segment["text"])
+            and _narrative(segment["text"])
         ):
             status = "narrator"
-            reason = "Повторяющийся голос в повествовательных переходах без подтверждения по губам."
+            reason = "Повторяющийся голос в нескольких повествовательных фразах без подтверждения по губам."
         elif item.frames:
             reason = "Движение губ относительно головы не подтверждено."
         else:
@@ -210,7 +311,8 @@ def generate_speakers(
     film = project.draft.film
     assert film is not None
     segments = speech["segments"]
-    total = len(segments) + sum(len(e.get("frames", [])) for e in story["events"]) + 1
+    faces = catalogue(project, story)
+    total = len(segments) + len(faces) + 1
     done = 0
 
     def advance() -> None:
@@ -220,7 +322,7 @@ def generate_speakers(
         check()
 
     groups = voices(film, speech, stop, advance)
-    evidence = _inspect(video, project, story, segments, groups, check, advance)
+    evidence = _inspect(video, faces, story, segments, groups, check, advance)
     result = _summaries(segments, groups, evidence)
     _check_film(film, video)
     progress(total, total)

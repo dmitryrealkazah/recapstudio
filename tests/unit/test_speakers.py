@@ -1,7 +1,7 @@
 import numpy as np
 
 from backend.contracts.generation import Segment
-from backend.generation.speakers import _Evidence, _mouth, _summaries
+from backend.generation.speakers import _Evidence, _summaries, _track
 from backend.generation.speakers_audio import Vector, Voice, _cluster, _features
 
 
@@ -56,10 +56,37 @@ def test_compensate_head_motion_and_reject_cut() -> None:
     image = rng.integers(0, 256, (128, 128), dtype=np.uint8)
     face = {"box": [0.25, 0.25, 0.5, 0.5]}
     moved = np.roll(image, (3, 5), axis=(0, 1))
-    assert _mouth(image, moved, face) is False
+    assert _track({0: image, 1: moved}, 0, [0, 1], face) == {1: False}
     moved[78:86, 56:80] = 0
-    assert _mouth(image, moved, face) is True
-    assert _mouth(image, np.flipud(image), face) is None
+    assert _track({0: image, 1: moved}, 0, [0, 1], face) == {1: True}
+    # Даже если лицо снова совпало, через смену плана трек не продолжается.
+    assert not _track(
+        {0: image, 1: np.flipud(image), 2: moved, 3: image}, 0, [0, 1, 2, 3], face
+    )
+
+
+# @verifies REQ-FACT-006
+def test_offscreen_past_tense_and_partial_motion() -> None:
+    texts = [
+        "Девушка решила уйти.",
+        "Она не вернулась домой.",
+        "Илья отправился на поиски.",
+        "Он сказал тебе об этом?",
+        "Я отправился домой.",
+        "Она ждёт автобус.",
+        "Он вернулся домой.",
+    ]
+    segments = [
+        Segment(segmentId=f"s{i}", startMs=i * 1000, endMs=(i + 1) * 1000, text=text)
+        for i, text in enumerate(texts)
+    ]
+    groups = [Voice("v1", frozenset(), "")] * len(texts)
+    evidence = [_Evidence() for _ in texts]
+    evidence[-1].partial.add("p2")
+    rows = _summaries(segments, groups, evidence)
+    assert [r["status"] for r in rows] == ["narrator"] * 3 + ["unknown"] * 4
+    evidence[-1].moving["p1"] = "Анна"
+    assert all(r["status"] == "unknown" for r in _summaries(segments, groups, evidence))
 
 
 # @verifies REQ-FACT-006
