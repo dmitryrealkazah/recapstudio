@@ -109,6 +109,11 @@ class ContinuityReady(RunEvent):
     continuityId: str
 
 
+class RecheckReady(RunEvent):
+    event: Literal["recheckReady"]
+    recheckId: str
+
+
 class Completed(RunEvent):
     event: Literal["completed"]
     buildId: str
@@ -134,6 +139,7 @@ type Event = (
     | ScenesReady
     | NarrativeReady
     | ContinuityReady
+    | RecheckReady
     | Transcribed
     | DialogueGenerated
     | Stopped

@@ -23,6 +23,7 @@ from backend.ipc import (
     model_commands,
     narrative_commands,
     project_commands,
+    recheck_commands,
     scene_commands,
     transcription_commands,
 )
@@ -39,6 +40,7 @@ type Experiment = (
     | scene_commands.Selection
     | narrative_commands.Selection
     | continuity_commands.Selection
+    | recheck_commands.Selection
 )
 type Build = Callable[
     [dict[str, object], str, Event, Callable[[ipc.Progress], None]], Terminal
@@ -140,6 +142,7 @@ def serve(
                             audit_commands.Selection,
                             narrative_commands.Selection,
                             continuity_commands.Selection,
+                            recheck_commands.Selection,
                         ),
                     ):
                         projects.snapshot({"inputRevision": params["inputRevision"]})
@@ -147,7 +150,10 @@ def serve(
                         attempt.experiment.check()
                     if isinstance(attempt.experiment, narrative_commands.Selection):
                         attempt.experiment.analysis.check()
-                    if isinstance(attempt.experiment, continuity_commands.Selection):
+                    if isinstance(
+                        attempt.experiment,
+                        (continuity_commands.Selection, recheck_commands.Selection),
+                    ):
                         attempt.experiment.check_film()
                     if isinstance(attempt.experiment, scene_commands.Selection):
                         attempt.experiment.publish(pending, final)
@@ -160,7 +166,15 @@ def serve(
             def publish_first(pending: Path, final: Path) -> None:
                 publish_result(pending, final, replace=False)
 
-            if isinstance(attempt.experiment, continuity_commands.Selection):
+            if isinstance(attempt.experiment, recheck_commands.Selection):
+                result = recheck_commands.run(
+                    attempt.experiment,
+                    attempt.run_id,
+                    attempt.stop,
+                    progress,
+                    publish_first,
+                )
+            elif isinstance(attempt.experiment, continuity_commands.Selection):
                 result = continuity_commands.run(
                     attempt.experiment,
                     attempt.run_id,
@@ -414,6 +428,9 @@ def serve(
             "generateNarrative",
             "continuity",
             "generateContinuity",
+            "rechecks",
+            "recheck",
+            "generateRecheck",
             "recognizeCast",
             "cast",
             "castFaces",
@@ -468,6 +485,8 @@ def serve(
                         experiment = narrative_commands.selection(saved, fields)
                     elif method in ("continuity", "generateContinuity"):
                         experiment = continuity_commands.selection(saved, fields)
+                    elif method in ("rechecks", "recheck", "generateRecheck"):
+                        experiment = recheck_commands.selection(saved, fields, method)
                     elif method == "recognizeCast":
                         experiment = cast_commands.selection(saved, fields)
                     elif method in ("generateDialogue", "dialogue"):
@@ -498,6 +517,8 @@ def serve(
                     "scenes",
                     "narrative",
                     "continuity",
+                    "rechecks",
+                    "recheck",
                 ):
                     epoch = transcript_epoch
                     catalog_epoch = cast_epoch
@@ -509,6 +530,8 @@ def serve(
                         "sceneSources",
                         "narrative",
                         "continuity",
+                        "rechecks",
+                        "recheck",
                     )
                     depends_on_cast = (
                         reads_cast
@@ -521,6 +544,8 @@ def serve(
                                 "scenes",
                                 "narrative",
                                 "continuity",
+                                "rechecks",
+                                "recheck",
                             )
                             and params.get("mode") == "characters"
                         )
@@ -545,6 +570,8 @@ def serve(
                                 response = success(
                                     result=continuity_commands.read(experiment)
                                 )
+                            elif isinstance(experiment, recheck_commands.Selection):
+                                response = success(**recheck_commands.read(experiment))
                             elif isinstance(experiment, scene_commands.Selection):
                                 response = success(
                                     analysis=scene_commands.read(experiment)
