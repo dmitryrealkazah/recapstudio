@@ -1,6 +1,17 @@
 import pytest
 
-from backend.generation.facts import differences, relevant
+from backend.generation.facts import _ground, differences, relevant
+
+
+# @verifies REQ-FACT-001
+def test_known_voice_in_text_cannot_mask_unissued_id_in_role() -> None:
+    with pytest.raises(ValueError, match="неизвестная метка голоса"):
+        _ground(
+            {"text": "Говорит v2.", "roles": {"speaker": "v20"}, "knownBy": []},
+            "Жду внуков.",
+            set(),
+            {"v2"},
+        )
 
 
 # @verifies REQ-FACT-001

@@ -297,4 +297,85 @@ def test_split_window_cannot_republish_previous_sources_alone() -> None:
         ]
         memory = generate_facts(*_sources(2), None, Event(), Mock())
     assert chat.call_count == 4
+    before, last = [call.args[0] for call in chat.call_args_list[-2:]]
+    assert json.loads(before["messages"][1]["content"])["previous"]
+    assert json.loads(last["messages"][1]["content"])["previous"] == []
+    fields = last["response_format"]["json_schema"]["schema"]["properties"]
+    ids = fields["facts"]["items"]["properties"]["segmentIds"]
+    assert ids["items"]["enum"] == ["s1"]
     assert [row["segmentIds"] for row in memory["facts"]] == [["s0"]]
+
+
+# @verifies REQ-FACT-001
+def test_voice_labels_in_second_64k_window_do_not_restart_extraction() -> None:
+    story, speech = _sources(33)
+    speech["segments"][-1]["segmentId"] = "s33"
+    speech["segments"][-1]["text"] = "Ира, отец хочет дождаться внуков."
+    target = Target(
+        baseUrl="http://127.0.0.1:8080/v1", model="test", context=65536, reasoning="off"
+    )
+    hints = {
+        "speakers": [
+            {"segmentId": "s33", "voice": "v2", "status": "unknown", "name": ""},
+            {"segmentId": "s31", "voice": "v3", "status": "unknown", "name": ""},
+        ]
+    }
+    fact = _fact(
+        text="Отец хочет дождаться внуков.",
+        segmentIds=["s33"],
+        kind="plan",
+        knownBy=["v2", "Ира", "v3"],
+        roles={
+            "speaker": "v2",
+            "addressee": "",
+            "actor": "отец",
+            "subject": "отец",
+            "action": "дождаться внуков",
+            "state": "голос V3",
+        },
+    )
+    with patch("backend.generation.facts.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(),
+            _reply(fact, {**fact, "text": "Отец (v2) говорит."}),
+        ]
+        memory = generate_facts(story, speech, target, Event(), Mock(), hints)
+    assert chat.call_count == 2
+    normal, fallback = memory["facts"]
+    assert normal["kind"] == "plan" and normal["knownBy"] == ["Ира"]
+    assert normal["roles"] == {**fact["roles"], "speaker": "", "state": ""}
+    assert fallback["kind"] == "uncertain"
+    assert fallback["text"] == speech["segments"][-1]["text"]
+    assert not any(fallback["roles"].values()) and not fallback["knownBy"]
+    assert "v2" not in str(memory).casefold() and "v3" not in str(memory).casefold()
+
+
+# @verifies REQ-FACT-001
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        ({"knownBy": ["v2"]}, "неизвестная метка голоса"),
+        ({"text": "Говорящий v2."}, "неизвестная метка голоса"),
+        ({"segmentIds": ["s7"]}, "неверные ссылки segmentIds"),
+    ],
+)
+def test_last_attempt_excludes_previous_hints_and_reports_only_range_and_reason(
+    bad: Json, reason: str
+) -> None:
+    story, speech = _sources(9)
+    hints = {
+        "speakers": [
+            {"segmentId": "s7", "voice": "v2", "status": "candidate", "name": "Ира"},
+        ]
+    }
+    current = {**_fact(segmentIds=["s8"]), **bad}
+    with patch("backend.generation.facts.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [_reply(), _reply(_fact(segmentIds=["s7"])), _reply(current)]
+        with pytest.raises(ServerError) as error:
+            generate_facts(story, speech, None, Event(), Mock(), hints)
+    assert (
+        str(error.value)
+        == f"Неверный ответ модели при извлечении фактов, фразы 9–9: {reason}."
+    )

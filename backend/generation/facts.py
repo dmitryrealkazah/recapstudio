@@ -33,6 +33,7 @@ _SYSTEM = """Извлеки проверяемые утверждения из s
 В roles: speaker — кто говорит, addressee — к кому, actor — исполнитель, subject — о ком или чём,
 action — действие в инфинитиве, state — состояние. Различай рассказчика и участника. Обращение
 не называет говорящего. voice и narrator — гипотезы о голосе и рассказчике, не доказательство личности.
+Не копируй значения voice в ответ. Если известен только номер голоса, оставь speaker пустым.
 Имена только по прямому свидетельству из указанных фраз, без меток и догадок. Начинай text
 со слова из источника или нейтрально («Говорящий», «Собеседник», «Рассказчик»). В roles и knownBy
 копируй имена дословно из источников, описания пиши со строчной буквы. Неизвестная роль — ""."""
@@ -147,7 +148,14 @@ _NEUTRAL_START = re.compile(
 )
 
 
-def _ground(row: Json, quote: str, candidates: set[str]) -> None:
+class _InvalidFact(ValueError):
+    """Причина для диагностики, без содержимого ответа или расшифровки."""
+
+
+_VOICE = re.compile(r"\bv\d+\b", re.IGNORECASE)
+
+
+def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) -> None:
     """Локальное сомнение в имени не требует повторять всё окно."""
     words = set(_norm(quote).split())
 
@@ -183,17 +191,25 @@ def _ground(row: Json, quote: str, candidates: set[str]) -> None:
                 return True
         return False
 
+    # Проверяем все поля до очистки: известная метка не должна скрыть чужую.
+    for value in (row["text"], *row["roles"].values(), *row["knownBy"]):
+        if any(label.casefold() not in voice_ids for label in _VOICE.findall(value)):
+            raise _InvalidFact("неизвестная метка голоса")
     # Не превращаем догадку в утверждение, даже если модель оставила роли пустыми.
-    if ungrounded(row["text"], prose=True):
+    if _VOICE.search(row["text"]) or ungrounded(row["text"], prose=True):
         row["text"] = quote
         row["kind"] = "uncertain"
         row["knownBy"] = []
         row["roles"] = dict.fromkeys(_ROLES, "")
         return
-    row["knownBy"] = [name for name in row["knownBy"] if supported(name)]
+    row["knownBy"] = [
+        name for name in row["knownBy"] if not _VOICE.search(name) and supported(name)
+    ]
     for key, value in row["roles"].items():
-        if ungrounded(value) or (
-            key in ("speaker", "addressee", "actor") and not supported(value)
+        if (
+            _VOICE.search(value)
+            or ungrounded(value)
+            or (key in ("speaker", "addressee", "actor") and not supported(value))
         ):
             row["roles"][key] = ""
 
@@ -204,6 +220,7 @@ def _parse(
     current: set[str],
     events: dict[str, list[str]],
     candidates: set[str],
+    voice_ids: set[str],
 ) -> list[Json]:
     choices = reply["choices"]
     if not isinstance(choices, list) or len(choices) != 1:
@@ -233,20 +250,26 @@ def _parse(
             "roles",
             "knownBy",
         }:
-            raise ValueError
+            raise _InvalidFact("неверный набор полей факта")
         ids, roles, known = row["segmentIds"], row["roles"], row["knownBy"]
         if (
             not isinstance(ids, list)
+            or not ids
+            or not all(isinstance(key, str) for key in ids)
             or len(set(ids)) != len(ids)
             or not set(ids) <= sources.keys()
-            or current.isdisjoint(ids)
-            or row["kind"] not in _KINDS
+        ):
+            raise _InvalidFact("неверные ссылки segmentIds")
+        if current.isdisjoint(ids):
+            raise _InvalidFact("ссылки только на предыдущие фразы")
+        if (
+            row["kind"] not in _KINDS
             or not isinstance(row["important"], bool)
             or not isinstance(roles, dict)
             or roles.keys() != set(_ROLES)
             or not isinstance(known, list)
         ):
-            raise ValueError
+            raise _InvalidFact("неверный тип или значение полей факта")
         row["text"] = _text(row["text"])
         row["knownBy"] = [_text(name) for name in known]
         for key, value in roles.items():
@@ -254,12 +277,17 @@ def _parse(
                 raise TypeError
             roles[key] = _text(value) if value.strip() else ""
         if any(has_label(value) for value in (row["text"], *roles.values(), *known)):
-            raise ValueError
+            raise _InvalidFact("метка лица вместо имени")
         ordered = [key for key in sources if key in ids]
         for person in (*known, *(roles[key] for key in _PEOPLE)):
-            if re.fullmatch(r"[sefvpр]\d+", person.strip(), re.IGNORECASE):
-                raise ValueError
-        _ground(row, " ".join(sources[key]["text"] for key in ordered), candidates)
+            if re.fullmatch(r"[sefpр]\d+", person.strip(), re.IGNORECASE):
+                raise _InvalidFact("идентификатор вместо имени")
+        _ground(
+            row,
+            " ".join(sources[key]["text"] for key in ordered),
+            candidates,
+            voice_ids,
+        )
         facts.append(
             {
                 **row,
@@ -336,12 +364,18 @@ def generate_facts(
                         {s["segmentId"] for s in part},
                         events,
                         candidates,
+                        {
+                            voices[key]["voice"].casefold()
+                            for key in sources
+                            if key in voices
+                        },
                     )
                     break
                 except ContextOverflow:
                     _check(stop)
                     if len(part) > 1:
                         part = part[: len(part) // 2]
+                        retry = ""
                     elif previous:
                         previous = previous[1:]
                     else:
@@ -352,16 +386,24 @@ def generate_facts(
                     TypeError,
                     KeyError,
                     RecursionError,
-                ):
+                ) as error:
                     _check(stop)
                     if not retry:
                         retry = "\nПовтори по схеме, проверь ссылки. Имена без прямой опоры убери."
+                        if len(part) == 1:
+                            previous = []
                     elif len(part) > 1:
                         part = part[: len(part) // 2]
                         retry = ""
                     else:
+                        reason = (
+                            str(error)
+                            if isinstance(error, _InvalidFact)
+                            else "нарушена структура JSON"
+                        )
                         raise ServerError(
-                            "Неверный ответ модели при извлечении фактов."
+                            f"Неверный ответ модели при извлечении фактов, "
+                            f"фразы {start + 1}–{start + len(part)}: {reason}."
                         ) from None
             facts.extend(batch)
             start += len(part)
