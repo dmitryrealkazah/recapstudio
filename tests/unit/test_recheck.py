@@ -11,8 +11,9 @@ import pytest
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json
 from backend.generation.recheck import (
-    _level,
+    _levels,
     _questions,
+    _schema,
     _source_number,
     generate_recheck,
 )
@@ -55,7 +56,7 @@ def _check(
     )
     answer: Json = {
         "priorEvidence": [],
-        "anchor": "Лена беременна",
+        "anchor": "s1",
         "status": "uncertain" if uncertain else "confirmed",
         "answer": "Беременна Лена, не Катя.",
         "fact": "" if uncertain else "Кате сообщили о беременности Лены.",
@@ -145,13 +146,14 @@ def test_addressee_is_not_subject() -> None:
     sources = json.loads(first["messages"][1]["content"])
     assert sources["speech"] == "s1: Катя, Лена беременна." and "events" not in sources
     assert sources["targetRange"] == {"first": "s1", "last": "s1"}
-    assert sources["targetQuotes"] == {"s1": "Катя, Лена беременна."}
+    assert "targetQuotes" not in sources
     assert (
         json.loads(second["messages"][1]["content"])["claims"]["event:e1"]["text"]
         == "Катя беременна."
     )
     schema = first["response_format"]["json_schema"]["schema"]["properties"]
     assert list(schema)[:2] == ["priorEvidence", "anchor"]
+    assert schema["anchor"]["enum"] == ["", "s1"]
     assert list(schema).index("subject") < list(schema).index("fact")
     assert schema["priorEvidence"]["maxItems"] == 0
     assert schema["frameIds"]["maxItems"] == 0
@@ -185,17 +187,41 @@ def test_addressee_is_not_subject() -> None:
         ("В сюЖЕТной линии всё верно?", "thread"),
         ("Правильно ли в этом событии указаны роли?", "event"),
         ("В истории героини есть ошибка?", "history"),
-        ("Верны ли заголовок и описание сцены?", None),
-        ("Верны ли описание и заголовок сцены?", None),
+        ("Верны ли заголовок и описание сцены?", {"title", "summary"}),
+        ("Верны ли описание и заголовок сцены?", {"title", "summary"}),
         ("Кто в сцене назван свидетелем?", None),
-        ("Что не так в событии или пересказе?", None),
+        ("Что не так в событии или пересказе?", {"event", "recap"}),
         ("Какой заголовок документа читается?", None),
         ("Что произошло в сцене?", None),
         ("Кто кого спрашивает?", None),
     ],
 )
-def test_comparison_level(question: str, expected: str | None) -> None:
-    assert _level(question) == expected
+def test_comparison_level(question: str, expected: str | set[str] | None) -> None:
+    assert _levels(question) == (
+        {expected} if isinstance(expected, str) else expected or set()
+    )
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    "question",
+    ["Кому адресован вопрос „О ком идёт речь?“", "Кому рассказали о чьём-то визите?"],
+)
+def test_quoted_question_does_not_force_subject(question: str) -> None:
+    roles = _schema({"question": question})["properties"]["role"]["enum"]
+    assert "addressee" in roles
+    for compound in ("Кому и о ком говорят?", "Кому и о чьём отъезде сообщили?"):
+        assert _schema({"question": compound})["properties"]["role"]["enum"] == [
+            "subject"
+        ]
+
+
+def test_comparison_tail_requires_a_version_but_not_necessarily_one_level() -> None:
+    observation = "Кому и о чьей награде сообщает ведущий"
+    tail = "не перепутаны ли роли в событии и пересказе?"
+    assert _questions(f"{observation} и {tail}") == (observation, tail)
+    single = "Кто выдал диплом и не перепутал ли ведущий фамилии?"
+    assert _questions(single) == (single, single)
 
 
 # @verifies REQ-REV-003
@@ -203,6 +229,11 @@ def test_comparison_level(question: str, expected: str | None) -> None:
     ("question", "expected"),
     [
         ("Кто беременна и верно ли это указано в итоговом пересказе?", "Кто беременна"),
+        (
+            "Кто сменил маршрут, и не перепутан ли водитель в пересказе?",
+            "Кто сменил маршрут",
+        ),
+        ("Кто выиграл? А не перепутаны ли команды в пересказе?", "Кто выиграл?"),
         (
             "Что произошло в этом событии? Верно ли это в итоговом пересказе?",
             "Что произошло в этом событии?",
@@ -244,7 +275,7 @@ def test_missing_requested_source_keeps_independent_fact(
 def test_source_number_only_when_unambiguous(
     question: str, expected: str | None
 ) -> None:
-    assert _source_number(question, _level(question)) == expected
+    assert _source_number(question, next(iter(_levels(question)), None)) == expected
 
 
 # @verifies REQ-REV-003

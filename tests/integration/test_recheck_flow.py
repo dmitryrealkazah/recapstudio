@@ -371,6 +371,7 @@ def test_text_context_across_scene_boundary_without_video(tmp_path: Path) -> Non
             "properties"
         ]
         assert list(schema)[:2] == ["priorEvidence", "anchor"]
+        assert schema["anchor"]["enum"] == ["", "s345", "s348"]
         assert list(schema).index("subject") < list(schema).index("fact")
         earlier = schema["priorEvidence"]["items"]["enum"]
         assert "s332" in earlier and "s344" in earlier and "s345" not in earlier
@@ -528,7 +529,7 @@ def test_unlinked_previous_phrase_in_epilogue(
                 answer="Им — матери и новорождённому.",
                 fact=correct,
                 actor="Соседи",
-                anchor="Им помогают соседи",
+                anchor="s2",
                 action="помогать",
                 addressee="Мать и новорождённый",
                 segmentIds=["s1", "s2"],
@@ -624,7 +625,7 @@ def test_same_primary_despite_contradictory_titles_and_recap(
         speaker=speaker,
         addressee=addressee,
         actor="Алла",
-        anchor="Алла грозилась",
+        anchor="s2",
         action="угрожать",
         segmentIds=["s1", "s2"],
     )
@@ -718,11 +719,39 @@ def test_same_primary_despite_contradictory_titles_and_recap(
         ("Верно ли описание сцены №1?", "summary:1", "summary:2"),
         ("Верно ли описание сцены №9?", None, "summary:2"),
         ("Верно ли указано в событии?", "event:e2", "event:e1"),
+        *[
+            (
+                "Не перепутаны ли роли в событии и пересказе?",
+                ("event:e2", "recap:2"),
+                key,
+            )
+            for key in ("event:e1", "title:2", "history:1:1", "thread:1")
+        ],
+        ("Сверь заголовок и описание сцены №1.", ("title:1", "summary:1"), "title:2"),
+        (
+            "Сверь заголовок сцены №1 и описание сцены №2.",
+            ("title:1", "summary:2"),
+            "summary:1",
+        ),
+        (
+            "Сверь сюжетную линию №2 и заголовок сцены №1.",
+            ("thread:2", "title:1"),
+            "thread:1",
+        ),
+        (
+            "Сверь сюжетную линию 2 и заголовок сцены 1",
+            ("thread:2", "title:1"),
+            "thread:1",
+        ),
+        ("Сверь заголовок сцены 1 и пересказ", ("recap:2", "title:1"), "title:2"),
+        ("Проверь, в сюжетной линии 2 и более героев?", "thread:1", "thread:2"),
     ],
 )
 def test_explicit_level_excludes_competing_claims(
-    tmp_path: Path, check: str, allowed: str | None, rejected: str
+    tmp_path: Path, check: str, allowed: str | tuple[str, str] | None, rejected: str
 ) -> None:
+    eligible = list(allowed) if isinstance(allowed, tuple) else [allowed]
+    allowed = eligible[0]
     project = create_project(tmp_path, Draft("Серия", 5))
     speech = _speech()
     speech["segments"] = [
@@ -787,7 +816,7 @@ def test_explicit_level_excludes_competing_claims(
             _reply(
                 status="confirmed",
                 fact="Передача только обещана.",
-                anchor="Я отдам его завтра.",
+                anchor="s2",
                 action="передать",
                 state="план",
                 answer="Обещает отдать завтра.",
@@ -839,9 +868,9 @@ def test_explicit_level_excludes_competing_claims(
         for call in (match, retry):
             request = call.args[0]
             schema = request["response_format"]["json_schema"]["schema"]["properties"]
-            assert schema["claimKey"]["enum"] == ["", allowed]
+            assert schema["claimKey"]["enum"] == ["", *eligible]
             data = json.loads(request["messages"][1]["content"])
-            assert list(data["claims"]) == [allowed]
+            assert list(data["claims"]) == eligible
             assert data["speech"] == "s1: Письмо у меня.\ns2: Я отдам его завтра."
         assert result["correction"] == "Состояние: план"
         assert data["claims"][allowed]["text"] in result["level"]
@@ -911,7 +940,7 @@ def test_numbered_source_outside_local_scenes(
             _reply(
                 status="confirmed",
                 fact="Только планирует отъезд.",
-                anchor="Собираюсь уехать.",
+                anchor="s2",
                 action="уехать",
                 state="план",
                 answer="Пока только план.",
