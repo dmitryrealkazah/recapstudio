@@ -457,6 +457,203 @@ def test_retry_invented_participant_or_prior_phrase_as_anchor(
     assert result["subject"] == "Лена" and "незнакомец" not in str(result)
 
 
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "support", ["unique", "ambiguous", "later", "outside", "absent"]
+)
+def test_missing_speaker_link_is_not_authorship(tmp_path: Path, support: str) -> None:
+    story, speech, analysis = _materials()
+    speech["segments"][44]["text"] = "Ключи нашлись!"
+    speech["segments"][45]["text"] = "Они на полке."
+    story["events"][2]["segmentIds"] = ["s45", "s46"]
+    for i in {
+        "unique": [44],
+        "ambiguous": [43, 44],
+        "later": [47],
+        "outside": [2],
+        "absent": [],
+    }[support]:
+        speech["segments"][i - 1]["text"] = "Рядом с Дарьей лежала книга."
+    guess = _reply(
+        status="confirmed",
+        speaker="Дарья",
+        actor="",
+        subject="",
+        addressee="",
+        action="сказать",
+        state="",
+        anchor="Ключи нашлись!",
+        priorEvidence=[],
+        segmentIds=["s45"],
+        frameIds=[],
+        fact="Домысел.",
+        answer="Дарья это произнесла.",
+        knowledge="Догадка.",
+        alternatives=[],
+    )
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(kind="speech", role="speaker", lemma="сказать"),
+            guess,
+            guess,
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Кто сказал про ключи?",
+            False,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+            independent=True,
+        )
+        assert chat.call_count == 3
+        source = json.loads(chat.call_args_list[1].args[0]["messages"][1]["content"])
+        assert source["targetQuotes"] == {
+            "s45": "Ключи нашлись!",
+            "s46": "Они на полке.",
+        }
+    assert (
+        result["status"] == "uncertain"
+        and not result["speaker"]
+        and not result["correction"]
+    )
+    assert "Участник" in result["answer"] and "«Ключи нашлись!»" in result["answer"]
+    assert "Независимая проверка не проводилась" in result["challenge"]
+    assert "«Они на полке.»" in result["answer"] and "Дарья это произнесла" not in str(
+        result
+    )
+    assert result["segmentIds"] == (
+        ["s45", "s46", "s44"] if support == "unique" else ["s45", "s46"]
+    )
+    assert ("не доказательство роли" in result["answer"]) == (support == "unique")
+    assert ("Дарьей" in result["answer"]) == (support == "unique")
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("attribution", [False, True])
+@pytest.mark.parametrize("mentions", [0, 1, 2])
+def test_lexical_note_not_input_to_role_comparison(
+    tmp_path: Path, attribution: bool, mentions: int
+) -> None:
+    story, speech, analysis = _materials()
+    for i in range(mentions):
+        speech["segments"][43 - i]["text"] = "Гриша вернул книгу."
+    speech["segments"][44]["text"] = "Катя, Лена беременна."
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields.update(
+        speaker="Гриша", anchor="Лена беременна", priorEvidence=[], status="uncertain"
+    )
+    if attribution:
+        fields["answer"] = "Гриша произнёс эти слова."
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            framing,
+            _reply(**fields),
+            _reply(**fields)
+            if attribution
+            else _reply(status="uncertain", claimKey="", distinct=[]),
+        ]
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Кто беременна?",
+            False,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+        )
+        selection = json.loads(
+            chat.call_args_list[-1].args[0]["messages"][1]["content"]
+        )
+    if attribution:
+        assert "primary" not in selection and "Гриша произнёс" not in str(result)
+        assert "Авторство реплики не подтверждено" in result["answer"]
+    else:
+        assert (
+            selection["primary"]["segmentIds"] == ["s45"]
+            and not selection["primary"]["speaker"]
+        )
+    assert result["status"] == "uncertain" and not result["speaker"]
+    assert ("s44: «Гриша вернул книгу.»" in result["answer"]) == (mentions == 1)
+    assert result["segmentIds"] == (["s45", "s44"] if mentions == 1 else ["s45"])
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    "invalid", ["syntax", "id", "structure", "anchor", "no_sources"]
+)
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_semantic_retry_never_masks_invalid_answer(
+    tmp_path: Path, invalid: str, invalid_first: bool
+) -> None:
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields["answer"] = "Неверная цитата «Придуманный текст»."
+    semantic = _reply(**fields)
+    if invalid == "syntax":
+        bad = {"choices": [{"finish_reason": "stop", "message": {"content": "{"}}]}
+    else:
+        changes = {
+            "id": {"segmentIds": ["s999"]},
+            "structure": {"extra": "ошибка"},
+            "anchor": {"anchor": "Не было"},
+            "no_sources": {"segmentIds": [], "priorEvidence": []},
+        }
+        bad = _reply(**(fields | changes[invalid]))
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = (
+            [framing, bad, semantic] if invalid_first else [framing, semantic, bad]
+        )
+        with pytest.raises(ServerError, match="Повторно"):
+            _run(tmp_path, Event())
+
+
+# @verifies REQ-FACT-002
+# @verifies REQ-FACT-004
+@pytest.mark.parametrize("independent", [False, True])
+def test_repeated_bad_claim_role_cannot_publish_the_claim(
+    tmp_path: Path, independent: bool
+) -> None:
+    framing, observation, selection, claim = _ordinary()
+    fields = json.loads(claim["choices"][0]["message"]["content"])
+    fields["subject"] = "Постороннее лицо"
+    bad = _reply(**fields)
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [framing, observation, selection, bad, bad]
+        result = _run(tmp_path, Event(), independent=independent)
+        assert chat.call_count == 5
+    if independent:
+        assert "не проводилась" in result["challenge"]
+        assert "нет обоснованного вывода" in result["challenge"]
+    else:
+        assert "challenge" not in result
+    assert (
+        result["status"] == "uncertain"
+        and not result["correction"]
+        and not result["level"]
+    )
+    assert (
+        result["segmentIds"] == ["s45"] and "Катя, она беременна." in result["answer"]
+    )
+    assert "Постороннее лицо" not in str(result)
+
+
 def test_cancel_after_question_before_sources(tmp_path: Path) -> None:
     stop = Event()
 

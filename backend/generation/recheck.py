@@ -42,7 +42,12 @@ _SPEECH = (
     _PRIMARY
     + """\nОпирайся только на речь speech. speakers — гипотезы о голосах, не доказательства.
 memorySegmentIds — подсказки для поиска в речи. omittedPhrases — число пропущенных фраз.
-anchor — дословная непрерывная выдержка из одной целевой фразы без ID и кавычек.
+Цитаты давай отдельно: anchor — дословная непрерывная выдержка из одной целевой фразы
+без ID и кавычек. Бери её из targetQuotes, если они переданы. Укажи каждую другую цитату
+отдельным ID в segmentIds или priorEvidence: программа подставит подлинный текст.
+Не склеивай реплики. В fact, answer, knowledge и alternatives пиши без цитат и кавычек.
+Для каждого названного лица сошлись на фразу с его именем. Упоминание имени само по себе
+не устанавливает роль. Нет прямой опоры на роль — не называй лицо, ответь uncertain.
 Если заданы targetAnchors, возьми выдержку из одной из этих опор диапазона.
 Обязательно сошлись на неё в segmentIds. Вне цели ищи лишь пояснения к этой фразе.
 Не расширяй состав группы по догадке: местоимение во множественном числе отсылает
@@ -440,6 +445,14 @@ class _InvalidAnswer(ValueError):
     """Причина для уточнения запроса, без цитирования данных модели."""
 
 
+class _Ungrounded(_InvalidAnswer):
+    """Структура, ссылки и целевая цитата проверены, но вывод не следует из них."""
+
+    def __init__(self, reason: str, refs: list[Segment]) -> None:
+        super().__init__(reason)
+        self.refs = refs
+
+
 def _answer(reply: Json, schema: Json) -> Json:
     choices = reply["choices"]
     if not isinstance(choices, list) or len(choices) != 1:
@@ -562,32 +575,52 @@ def _ground_answer(data: Json, answer: Json) -> None:
         cited = [s for s in data["speech"] if s["segmentId"] in answer["segmentIds"]]
         mentions = [s["text"] for s in cited]
         texts = [s["text"] for s in cited if s["segmentId"] in targets]
-        for field in (
-            answer["fact"],
-            answer["answer"],
-            answer["knowledge"],
-            *answer["alternatives"],
-        ):
-            for quote in re.findall(r'[«"]([^»"]+)[»"]', field):
-                if not any(quote in s["text"] for s in cited):
-                    raise _InvalidAnswer(
-                        "Не сочиняй цитаты, используй только дословный текст по ссылкам."
-                    )
+    # Отсутствие действительной опоры нельзя маскировать ошибкой в пояснениях.
     if (anchor and not any(anchor in text for text in texts)) or (
         answer["status"] == "confirmed" and not re.search(r"\w", anchor)
     ):
         raise _InvalidAnswer(
             "anchor — точная выдержка из claim или из указанной целевой фразы."
         )
+
+    def reject(reason: str) -> None:
+        if not re.search(r"\w", anchor):
+            raise _InvalidAnswer(reason)
+        refs = (
+            []
+            if "claim" in data
+            else evidence.lexical_refs(data["speech"], targets, answer)
+        )
+        raise _Ungrounded(reason, refs)
+
     role = data["focus"]["role"]
+    if "claim" not in data:
+        prose = (
+            answer["fact"],
+            answer["answer"],
+            answer["knowledge"],
+            *answer["alternatives"],
+        )
+        for field in prose:
+            for quote in re.findall(r'[«"“„]([^»"”“]+)[»"”“]', field):
+                if not any(quote in text for text in mentions):
+                    reject("Цитата в пояснении не совпадает с указанными фразами.")
+        # Авторство в пояснении тоже требует опоры по ссылкам независимо
+        # от того, сколько раз имя встречается в остальном контексте.
+        speaker = answer["speaker"]
+        if (
+            role != "speaker"
+            and speaker
+            and not evidence.has_mention(speaker, mentions)
+            and evidence.has_mention(speaker, list(prose))
+        ):
+            reject("Авторство реплики не подтверждено указанными фразами.")
     if (
         role not in ("open", "state")
         and answer[role]
         and not evidence.has_mention(answer[role], mentions)
     ):
-        raise _InvalidAnswer(
-            "Для целевой роли возьми обозначение из anchor или фраз по ссылкам. Нет опоры — пустая роль и uncertain."
-        )
+        reject("Участник не назван в указанной опоре для целевой роли.")
 
 
 def _claim_text(data: Json, claim: Json) -> str:
@@ -598,7 +631,7 @@ def _claim_text(data: Json, claim: Json) -> str:
     return text
 
 
-def _wire(data: Json) -> str:
+def _wire(data: Json, *, repeat_targets: bool = True) -> str:
     if "claim" in data or data.keys() == {"question"}:
         return _input_json(data)
     # Время и полные тексты храним локально. Не склеиваем цель из обрывков речи.
@@ -607,6 +640,12 @@ def _wire(data: Json) -> str:
     bounds = [s["segmentId"] for s in data["speech"] if s["segmentId"] in targets]
     if bounds:
         payload["targetRange"] = {"first": bounds[0], "last": bounds[-1]}
+        if repeat_targets and "frames" in data and "challengeStage" not in data:
+            payload["targetQuotes"] = {
+                s["segmentId"]: s["text"]
+                for s in data["speech"]
+                if s["segmentId"] in targets
+            }
         if len(bounds) > 1:
             payload["targetAnchors"] = bounds
     lines = []
@@ -668,12 +707,15 @@ def _ask(
         # Резерв на уточнение, подписи к PNG и шаблон сообщения.
         # T76 готовит фрагменты с длинной стороной 1024 и для встроенной модели.
         side = 1024 if data.get("crops") else _long_side(budget.target)
-        estimate = (
-            len((system + _RETRY + user).encode())
+        overhead = (
+            len((system + _RETRY).encode())
             + 768
             + (32 + (side // 32) ** 2) * len(frames)
         )
-        if estimate <= budget.input_budget("recheck", schema):
+        available = budget.input_budget("recheck", schema) - overhead
+        if len(user.encode()) > available and data.get("targetSegmentIds"):
+            user = _wire(data, repeat_targets=False)
+        if len(user.encode()) <= available:
             break
     else:
         raise ContextOverflow(
@@ -696,6 +738,7 @@ def _ask(
             )
         user = parts
     retry = ""
+    semantic_retry = False
     while True:
         _check(stop)
         request = _request_body(system + retry, user, "recheck", schema)
@@ -720,13 +763,18 @@ def _ask(
                 else "Нарушена структура JSON."
             )
             if retry:
+                if semantic_retry and isinstance(error, _Ungrounded):
+                    raise
                 stage = (
                     "сверка версий" if "primary" in data else "проверка первоисточников"
                 )
                 raise ServerError(
                     f"Повторно неверный ответ или ссылки на источники: {stage}. {reason}"
                 ) from None
+            semantic_retry = isinstance(error, _Ungrounded)
             retry = f"{_RETRY} {reason}"
+            if semantic_retry:
+                retry += " Не копируй цитаты в пояснения. Проверь имена по ссылкам, неизвестную роль оставь пустой."
     if "claims" not in data:
         return answer
     parsed = None
@@ -843,10 +891,10 @@ def generate_recheck(
     requested = f"{level}:{number}" if number is not None else None
     targets = event["segmentIds"]
 
-    omitted = 0
+    shown: list[Segment] = []
 
     def sources(required: list[str] | None = None) -> Iterator[Json]:
-        nonlocal omitted
+        nonlocal shown
         if visual:
             yield {
                 **window,
@@ -859,7 +907,7 @@ def generate_recheck(
             return
         for divisor in (1, 2, 4, 8, 16, 32):
             phrases = conversation.select(budget.available // divisor, required)
-            omitted = len(speech["segments"]) - len(phrases)
+            shown = phrases
             yield {
                 "question": fact_question,
                 "focus": focus,
@@ -928,27 +976,46 @@ def generate_recheck(
         )
         _check(stop)
         system = _DETAIL if detail else _VISUAL if visual else _SPEECH
-        primary = _ask(server, stop, budget, system, sources(), images)
-        source_omitted = omitted
-        if detail_result:
-            primary = evidence.checked_reading(primary, detail_result)
-        progress(1 + int(visual), total)
-        _check(stop)
-        # Наблюдение сохраняем, но сверка и поиск перестановок не получают
-        # неподкреплённые текстом вспомогательные роли как установленные значения.
-        supported = primary
-        if not visual:
-            supported = evidence.grounded_roles(
-                primary, [by_id[k]["text"] for k in primary["segmentIds"]]
+        try:
+            primary = _ask(server, stop, budget, system, sources(), images)
+            source_omitted = 0 if visual else len(speech["segments"]) - len(shown)
+            if detail_result:
+                primary = evidence.checked_reading(primary, detail_result)
+            progress(1 + int(visual), total)
+            _check(stop)
+            supported = primary
+            lexical = []
+            if not visual:
+                lexical = evidence.lexical_refs(shown, set(targets), primary)
+                supported = evidence.grounded_roles(
+                    primary, [by_id[k]["text"] for k in primary["segmentIds"]]
+                )
+            comparison = _ask(
+                server,
+                stop,
+                budget,
+                _COMPARE + (_SPOKEN if visual else ""),
+                versions(supported),
+                [],
             )
-        comparison = _ask(
-            server,
-            stop,
-            budget,
-            _COMPARE + (_SPOKEN if visual else ""),
-            versions(supported),
-            [],
-        )
+        except _Ungrounded as error:
+            _check(stop)
+            if visual or not targets:
+                raise ServerError(
+                    f"Повторно неверный ответ или ссылки на источники: {error}"
+                ) from None
+            result = evidence.unresolved_answer(
+                [by_id[key] for key in targets], str(error), start, end
+            )
+            evidence.append_mentions(result, error.refs)
+            if independent:
+                result["challenge"] = (
+                    "Независимая проверка не проводилась: нет обоснованного вывода "
+                    "для сравнения с альтернативой."
+                )
+            progress(total, total)
+            _check(stop)
+            return result
         if primary != supported and comparison["status"] == "confirmed":
             comparison["status"] = "uncertain"
         _check(stop)
@@ -1000,6 +1067,7 @@ def generate_recheck(
             _check(stop)
     # Сверка не переписывает ответ, роли, альтернативы и ссылки наблюдения.
     result = {**supported, **comparison}
+    evidence.append_mentions(result, lexical)
     if source_omitted:
         result["answer"] += (
             f"\nКонтекст ограничен: за пределами выборки фраз — {source_omitted}."

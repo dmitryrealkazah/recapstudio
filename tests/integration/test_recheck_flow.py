@@ -619,8 +619,8 @@ def test_same_primary_despite_contradictory_titles_and_recap(
     )
     primary = _reply(
         status="confirmed",
-        answer="Сын спрашивает мать. По её словам, угрожала Алла.",
-        fact="Сын спрашивает мать об угрозах Аллы.",
+        answer="В ответе на вопрос об угрозах названа Алла.",
+        fact="Угрожала Алла.",
         speaker=speaker,
         addressee=addressee,
         actor="Алла",

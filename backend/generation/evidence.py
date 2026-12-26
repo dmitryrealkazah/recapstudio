@@ -225,6 +225,82 @@ def grounded_roles(row: Json, texts: list[str]) -> Json:
     return grounded
 
 
+# @requirement REQ-FACT-003
+def lexical_refs(
+    shown: list[Segment], targets: set[str], answer: Json
+) -> list[Segment]:
+    """Справка о написании имени, не свидетельство роли или авторства."""
+    first = next((i for i, s in enumerate(shown) if s["segmentId"] in targets), None)
+    cited = set(answer["segmentIds"])
+    if first is None or not answer["anchor"] or not cited.intersection(targets):
+        return []
+    quotes = [s["text"] for s in shown if s["segmentId"] in cited]
+    start = previous = shown[first]["startMs"]
+    nearby: list[Segment] = []
+    for row in reversed(shown[max(0, first - 16) : first]):
+        if previous - row["endMs"] > 3000:
+            break
+        previous = row["startMs"]
+        if row["endMs"] <= start:
+            nearby.append(row)
+
+    refs: set[str] = set()
+    for role in ("speaker", "addressee", "actor", "subject"):
+        name = answer[role]
+        if not re.fullmatch(r"[А-ЯЁA-Z][а-яёa-z]+", name) or has_mention(name, quotes):
+            continue
+        matches = [
+            row["segmentId"]
+            for row in nearby
+            for word in re.findall(r"\b[А-ЯЁA-Z][а-яёa-z]+\b", row["text"])
+            if has_mention(name, [word])
+        ]
+        if len(matches) == 1 and matches[0] not in cited:
+            refs.add(matches[0])
+    return [s for s in reversed(nearby) if s["segmentId"] in refs]
+
+
+def append_mentions(result: Json, refs: list[Segment]) -> None:
+    # Добавляем только после всех сверок. В модель эти ссылки как опоры не уходят.
+    if refs:
+        result["answer"] += "\nУпоминание имени (не доказательство роли или авторства):"
+        for row in refs:
+            result["answer"] += f"\n{row['segmentId']}: «{row['text']}»"
+        result["segmentIds"] = [*result["segmentIds"], *(r["segmentId"] for r in refs)]
+
+
+def unresolved_answer(
+    targets: list[Segment], reason: str, start: int, end: int
+) -> Json:
+    """Не переносим в результат ни одного поля отвергнутого ответа модели."""
+    quotes = "\n".join(f"{s['segmentId']}: «{s['text']}»" for s in targets)
+    return {
+        "status": "uncertain",
+        "answer": f"Вывод не подтверждён: {reason}\nЦелевые фразы:\n{quotes}",
+        **dict.fromkeys(
+            (
+                "speaker",
+                "addressee",
+                "subject",
+                "actor",
+                "knowledge",
+                "level",
+                "correction",
+            ),
+            "",
+        ),
+        "startMs": start,
+        "endMs": end,
+        "segmentIds": [s["segmentId"] for s in targets],
+        "frameIds": [],
+        "frames": [],
+        "eventIds": [],
+        "sceneIds": [],
+        "alternatives": [],
+        "differences": [],
+    }
+
+
 # @requirement REQ-FACT-002
 def compare_roles(
     primary: Json, claim: Json, verdict: str, distinct: list[str], role: str = "open"

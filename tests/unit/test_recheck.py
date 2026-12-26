@@ -145,6 +145,7 @@ def test_addressee_is_not_subject() -> None:
     sources = json.loads(first["messages"][1]["content"])
     assert sources["speech"] == "s1: Катя, Лена беременна." and "events" not in sources
     assert sources["targetRange"] == {"first": "s1", "last": "s1"}
+    assert sources["targetQuotes"] == {"s1": "Катя, Лена беременна."}
     assert (
         json.loads(second["messages"][1]["content"])["claims"]["event:e1"]["text"]
         == "Катя беременна."
@@ -262,7 +263,14 @@ def test_source_number_only_when_unambiguous(
         ({"fact": ""}, False),
         ({"fact": "primary.actor"}, False),
         ({"anchor": "Домысел"}, False),
-        ({"answer": "Она говорит: «Выдуманная цитата»."}, False),
+        (
+            {
+                "answer": "Она говорит: «Выдуманная цитата».",
+                "anchor": "нет такой фразы",
+            },
+            False,
+        ),
+        ({"answer": "Она говорит: «Выдуманная цитата».", "segmentIds": []}, False),
         ({"correction": "Катя беременна."}, True),
         ({"level": ""}, True),
         ({"answer": None}, False),
@@ -278,6 +286,44 @@ def test_reject_unfounded_or_invalid_correction(fields: Json, compare: bool) -> 
     with pytest.raises(ServerError, match="Повторно.*ссылки"):
         _check(fields, Event(), compare=compare, calls=calls)
     assert len(calls) == (3 if compare else 2)
+
+
+# @verifies REQ-REV-003
+@pytest.mark.parametrize(
+    "quote", ["«Выдуманная цитата»", "“Слова модели”", '"Ложная реплика"']
+)
+def test_repeated_bad_quotation_uses_target_verbatim(quote: str) -> None:
+    calls: list[Json] = []
+    result = _check(
+        {
+            "answer": f"Она говорит: {quote}.",
+            "knowledge": "недостоверно",
+            "alternatives": ["догадка"],
+        },
+        Event(),
+        calls=calls,
+    )
+    assert len(calls) == 2
+    assert result["status"] == "uncertain" and result["segmentIds"] == ["s1"]
+    assert (
+        "Цитата" in result["answer"]
+        and "s1: «Катя, Лена беременна.»" in result["answer"]
+    )
+    assert not any(
+        result[k]
+        for k in (
+            "correction",
+            "speaker",
+            "addressee",
+            "subject",
+            "actor",
+            "alternatives",
+            "differences",
+            "knowledge",
+            "level",
+        )
+    )
+    assert quote not in str(result) and quote not in str(calls[1])
 
 
 # @verifies REQ-REV-003
