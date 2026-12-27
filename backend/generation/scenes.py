@@ -234,15 +234,51 @@ reported — сообщение, admission — признание, uncertain —
 """
 
 
+def _technical_attribution(value: str) -> bool:
+    # В реплике герой может сам объяснять, как узнал собеседника.
+    # Метки проверяем отдельно по полному тексту, включая цитаты.
+    narration = re.sub(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"', "…", value)
+    method = (
+        r"(?:движени\w*|шевелени\w*|синхронизаци\w*|чтени\w*)\s+(?:его |её |ее |по )?губ\w*"
+        r"|детекци\w*|липсинк\w*|lip[- ]?sync|распознавани\w* лиц\w*"
+    )
+    basis = (
+        rf"\b(?:по|на основании|с помощью)\s+(?:данным |результатам )?(?:{method})\b"
+    )
+    speaker = r"\b(?:говорящ\w*|спикер\w*|автор\w* реплики|реплик\w*)\b"
+    binding = (
+        r"(?:определ[её]н|установлен|распознан|привязан|приписан|идентифицирован)[аоы]?"
+    )
+    speech = r"\b(?:обратил(?:ся|ась|ись)|обраща\w*|сказал\w*|заговорил\w*|говорит|произн[её]с\w*)\b"
+    # Ищем саму привязку, а не просто упоминание метода рядом с речью.
+    attribution = (
+        rf"{speaker}\s+(?:был[аи]?\s+)?{binding}\s+{basis}"
+        rf"|{basis}\s+{binding}\s+{speaker}"
+        rf"|{basis}\s*[,—:]?\s*{speech}"
+        rf"|(?:{speaker}|{speech})\s*\({basis}"
+        rf"|\({basis}[^().!?]*\)\s*{speech}"
+    )
+    return bool(
+        re.search(
+            attribution,
+            narration,
+            re.IGNORECASE,
+        )
+    )
+
+
 def _draft_text(value: str, memory_id: str) -> None:
     if (
         re.search(
             r"\b(?:fact\d+|[efspр]\d+|memoryId|factIds?|throughMs|knownBy|sinceMs|"
-            r"revealedMs|segmentIds?|eventIds?|sceneIds?|blockIds?|characterId|participants|visualNote)\b",
+            r"revealedMs|segmentIds?|eventIds?|sceneIds?|blockIds?|characterId|participants|visualNote|"
+            r"faceId|frameIds?|speaker|addressee|roles|basis|direct|speech|facts)\b|"
+            r"#\s*\d+|\b[pр]\s*[-№]?\s*\d+\b",
             value,
             re.IGNORECASE,
         )
         or memory_id in value
+        or _technical_attribution(value)
     ):
         raise ValueError("Служебная метка в тексте.")
 

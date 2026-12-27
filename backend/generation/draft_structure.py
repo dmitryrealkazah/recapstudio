@@ -5,7 +5,7 @@ from itertools import batched, combinations, groupby, pairwise
 from threading import Event
 
 from backend.generation.dialogue import Json, _Budget, _check
-from backend.generation.narrative import _draft_request, _russian
+from backend.generation.narrative import _draft_request, _InvalidDraftReply, _russian
 from backend.generation.scenes import _EVIDENCE, _draft_text, _input_json, _object
 from backend.inference.server import ContextOverflow, Server
 
@@ -98,6 +98,10 @@ def _pack(
     return _input_json({**data, **details})
 
 
+class _RepeatedEnd(ValueError):
+    """Модель повторила допустимую границу блока."""
+
+
 def _pages(
     count: int, maximum: int, stop: Event, request: Callable[[int, int], Json]
 ) -> Iterator[tuple[int, int, Json]]:
@@ -109,7 +113,11 @@ def _pages(
             try:
                 answer = request(start, start + size)
                 break
-            except ContextOverflow:
+            except (ContextOverflow, _InvalidDraftReply) as exc:
+                if isinstance(exc, _InvalidDraftReply) and not isinstance(
+                    exc.__cause__, _RepeatedEnd
+                ):
+                    raise
                 if size == 1:
                     raise
                 size //= 2
@@ -117,15 +125,20 @@ def _pages(
         start += size
 
 
-def _ends(result: Json, start: int, end: int) -> None:
+def _ends(result: Json, start: int, end: int, *, blocks: bool = False) -> None:
     ids = result["ends"]
     if (
         not isinstance(ids, list)
         or not ids
         or ids[-1] != end
         or any(type(i) is not int for i in ids)
-        or any(a >= b for a, b in pairwise([start, *ids]))
+        or ids[0] <= start
+        or any(a > b for a, b in pairwise(ids))
     ):
+        raise ValueError
+    if len(set(ids)) != len(ids):
+        if blocks:
+            raise _RepeatedEnd
         raise ValueError
 
 
@@ -201,7 +214,7 @@ def draft_blocks(
             task + f"Последний номер {len(rows)}.",
             _object({"ends": _ENDS}),
             render,
-            lambda r: _ends(r, 0, len(rows)),
+            lambda r: _ends(r, 0, len(rows), blocks=True),
         )
 
     blocks = []
@@ -686,15 +699,6 @@ scenes: [номер, значимость, название, описание]. 
 links объясни в text связь двух сцен без догадок о причинах.
 Верни ровно столько же элементов в каждом массиве в исходном порядке, без номеров."""
     )
-    schema = _object(
-        {
-            "threads": {
-                "type": "array",
-                "items": _object({"title": _TEXT, "text": _TEXT}),
-            },
-            "links": {"type": "array", "items": _object({"text": _TEXT})},
-        }
-    )
     entries = [(t["sceneIds"][-1], "threads", t) for t in page["threads"]]
     entries.extend((l["toScene"], "links", l) for l in page["links"])
 
@@ -703,6 +707,22 @@ links объясни в text связь двух сцен без догадок 
             key: [row for _, k, row in group if k == key]
             for key in ("threads", "links")
         }
+        counts = f"\nЧисло строк: threads — {len(targets['threads'])}, links — {len(targets['links'])}. Для нуля верни []."
+        schema = _object(
+            {
+                key: {
+                    "type": "array",
+                    "minItems": len(rows),
+                    "maxItems": len(rows),
+                    "items": _object(
+                        {"title": _TEXT, "text": _TEXT}
+                        if key == "threads"
+                        else {"text": _TEXT}
+                    ),
+                }
+                for key, rows in targets.items()
+            }
+        )
         ids = sorted(
             {
                 i
@@ -738,8 +758,21 @@ links объясни в text связь двух сцен без догадок 
 
         try:
             texts = _draft_request(
-                server, stop, "threadText", limits, task, schema, render, validate
+                server,
+                stop,
+                "threadText",
+                limits,
+                task + counts,
+                schema,
+                render,
+                validate,
             )
+        except _InvalidDraftReply:
+            if len(group) == 1:
+                raise
+            for entry in group:
+                write([entry])
+            return
         except ContextOverflow:
             if len(group) == 1:
                 raise

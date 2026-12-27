@@ -10,7 +10,7 @@ import pytest
 from backend.cache.files import Files, publish_new
 from backend.generation.dialogue import Json
 from backend.generation.fact_draft import generate_draft, validate_draft
-from backend.inference.server import ServerError
+from backend.inference.server import Cancelled, ServerError
 from backend.ipc import insight_commands, recheck_commands
 from backend.project import Draft, create_project
 from tests.integration.test_fact_review_flow import _TARGET, _inputs, _reply
@@ -232,6 +232,245 @@ def test_foreign_references_and_technical_text_are_not_published(
         pytest.raises(ServerError),
     ):
         generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize("stage", ["sceneText", "threadText", "plan", "recap"])
+def test_prose_retry_hides_faces_but_keeps_same_evidence(stage: str) -> None:
+    story, speech, _, memory = _inputs(6)
+    speech["segments"][4]["text"] = "Макс, останься."
+    memory["facts"][4].update(
+        kind="suspicion",
+        roles={"speaker": "", "addressee": "Макс"},
+        participants={
+            "speaker": {"characterId": "P004", "basis": "direct", "segmentId": "s5"},
+            "addressee": {"characterId": "P009", "basis": "phrase", "segmentId": "s5"},
+        },
+    )
+    memory["facts"][5].update(kind="knowledge", text="Позднее подтверждение.")
+    original = deepcopy(memory)
+    requests = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        reply = _answer(name, data)
+        if name == "scenes":
+            reply["ends"] = [2, 3]
+        if name == "threads":
+            reply["threads"] = [{"sceneIds": [1]}, {"sceneIds": [2]}]
+        if name == stage and data["throughMs"] == 580:
+            requests.append(data)
+            raw = body["messages"][1]["content"]
+            assert "Позднее подтверждение" not in raw and "Макс, останься." in raw
+            row = reply["threads"][0] if stage == "threadText" else reply
+            key = "summary" if stage == "sceneText" else "text"
+            if len(requests) == 1:
+                assert "P004" in raw
+                row[key] = (
+                    "Затем кто-то (по движению губ — персонаж P004) обратился к Максу."
+                )
+            else:
+                assert "P004" not in raw and "P009" not in raw
+                assert "без определения пола" in body["messages"][0]["content"]
+                restored = deepcopy(data)
+                roles = next(f for f in restored["facts"] if f["id"] == "f5")[
+                    "participants"
+                ]
+                assert (
+                    roles["speaker"]["characterId"] != roles["addressee"]["characterId"]
+                )
+                roles["speaker"]["characterId"] = "P004"
+                roles["addressee"]["characterId"] = "P009"
+                assert restored == requests[0]
+                row[key] = "Макса попросили остаться."
+        return _reply(reply)
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        result = generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+    assert len(requests) == 2 and memory == original
+    assert result["facts"] == original["facts"]
+    collection = {"sceneText": "scenes", "threadText": "threads"}.get(stage, stage)
+    assert (
+        result[collection][0]["summary" if stage == "sceneText" else "text"]
+        == "Макса попросили остаться."
+    )
+
+
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Полиция нашла подозреваемого благодаря системе распознавания лиц.",
+        "Она освоила чтение по губам.",
+        "Она сказала, что по движению губ узнала пароль.",
+        "Анна объяснила, что по движению губ определила говорящего.",
+        "Анна объяснила: «По движению губ я поняла, кто говорит».",
+    ],
+)
+def test_story_about_recognition_is_not_a_technical_attribution(text: str) -> None:
+    story, speech, _, memory = _inputs(1)
+    speech["segments"][0]["text"] = text
+    memory["facts"][0]["text"] = text
+    written = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        row = _answer(name, data)
+        if name in ("sceneText", "threadText", "plan", "recap"):
+            assert data["facts"][0]["text"] == data["speech"][0]["text"] == text
+            written.append(name)
+            target = row["threads"][0] if name == "threadText" else row
+            target["summary" if name == "sceneText" else "text"] = text
+        return _reply(row)
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        result = generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+    assert written == ["sceneText", "threadText", "plan", "recap"]
+    assert result["recap"][0]["text"] == text
+
+
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize(
+    "second",
+    [
+        "Женщина (P004) обращается к Максу.",
+        "По движению губ обратились к Максу.",
+        "Говорящий определён по результатам детекции.",
+        "Кто-то (по движению губ — персонаж справа) обратился к Максу.",
+        "Он сказал: «Это P004».",
+        "Говорящий #1 обратился к Максу.",
+        "Отмена",
+    ],
+)
+def test_prose_retry_never_publishes_invalid_or_cancelled_text(second: str) -> None:
+    story, speech, _, memory = _inputs()
+    stop = Event()
+    calls = 0
+
+    def chat(body: Json) -> Json:
+        nonlocal calls
+        name, data = _request(body)
+        row = _answer(name, data)
+        if name == "sceneText":
+            calls += 1
+            row["summary"] = (
+                "По движению губ персонаж P004 заговорил." if calls == 1 else second
+            )
+            if calls == 2 and second == "Отмена":
+                stop.set()
+        return _reply(row)
+
+    with (
+        patch(
+            "backend.generation.dialogue.connect",
+            return_value=nullcontext(Mock(chat=chat)),
+        ),
+        pytest.raises(Cancelled if second == "Отмена" else ServerError),
+    ):
+        generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+    assert calls == 2
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize(
+    "fault", ["count", "foreign", "permanent", "cancel", "transport"]
+)
+def test_retry_thread_group_by_row_preserves_links(fault: str) -> None:
+    story, speech, _, memory = _inputs()
+    stop = Event()
+    calls = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        row = _answer(name, data)
+        if name in ("blocks", "scenes"):
+            row["ends"] = [1, 2]
+        if name == "threads":
+            row["links"] = [{"fromScene": 1, "toScene": 2}]
+        if name == "threadText":
+            counts = (len(data["threads"]), len(data["links"]))
+            calls.append(counts)
+            if fault == "transport":
+                raise ServerError("Нет соединения")
+            if counts == (1, 1) or fault == "permanent":
+                row["threads"] = []
+                if fault == "cancel" and len(calls) == 2:
+                    stop.set()
+            elif fault == "foreign":
+                row["threads"][0]["sceneIds"] = [999]
+        return _reply(row)
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        if fault == "count":
+            result = generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+            assert result["threads"][0]["factIds"] == ["f1", "f2"]
+            assert result["links"] == [
+                {"fromScene": 1, "toScene": 2, "text": "Продолжение встречи."}
+            ]
+            assert calls == [(1, 1), (1, 1), (1, 0), (0, 1)]
+        else:
+            with pytest.raises(Cancelled if fault == "cancel" else ServerError):
+                generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+            assert (
+                len(calls)
+                == {"cancel": 2, "transport": 1, "foreign": 4, "permanent": 4}[fault]
+            )
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("fault", ["duplicate", "foreign", "permanent", "cancel"])
+def test_duplicate_block_ends_require_new_valid_ranges(fault: str) -> None:
+    story, speech, _, memory = _inputs(5)
+    stop = Event()
+    calls = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        row = _answer(name, data)
+        if name == "blocks":
+            size = len(data["items"])
+            calls.append(size)
+            assert [r["n"] for r in data["items"]] == list(range(1, size + 1))
+            if size == 5:
+                row["ends"] = [2, 3, 4, 5, 5]
+                if len(calls) == 2:
+                    assert "Без повторов" in body["messages"][0]["content"]
+                    if fault == "cancel":
+                        stop.set()
+            elif fault == "foreign":
+                row["ends"] = [999, size]
+            elif fault == "permanent":
+                row["ends"] = [size, size]
+        return _reply(row)
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        if fault == "duplicate":
+            result = generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+            assert calls == [5, 5, 2, 3]
+            blocks = result["scenes"][0]["blocks"]
+            assert [b["eventIds"] for b in blocks] == [["e1", "e2"], ["e3", "e4", "e5"]]
+            assert [b["factIds"] for b in blocks] == [["f1", "f2"], ["f3", "f4", "f5"]]
+            assert result["recap"][0]["factIds"] == [f"f{i}" for i in range(1, 6)]
+        else:
+            with pytest.raises(Cancelled if fault == "cancel" else ServerError):
+                generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+            assert (
+                calls
+                == {
+                    "cancel": [5, 5],
+                    "foreign": [5, 5, 2, 2],
+                    "permanent": [5, 5, 2, 2, 1, 1],
+                }[fault]
+            )
 
 
 # @verifies REQ-FACT-008

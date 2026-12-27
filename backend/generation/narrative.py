@@ -258,6 +258,33 @@ def _check(stop: Event) -> None:
         raise Cancelled("Создание пересказа остановлено.")
 
 
+class _InvalidDraftReply(ServerError):
+    """Повтор исчерпан именно для ответа модели, а не для ошибки сервера."""
+
+
+_PROSE = """
+Не переноси в текст номера лиц, названия полей, слова о детекции, движении губ
+и источниках. Если имя неизвестно — передай суть без автора, без определения пола.
+"""
+_REWRITE = """
+Напиши заново, кратко и без пояснений. Обозначения с # лишь различают участников,
+это не имена. Не упоминай их даже в скобках. Проверь состав и число строк ответа.
+"""
+
+
+def _local_faces(user: str) -> str:
+    # Только уже отобранный срез. Одна замена для всех упоминаний одного лица
+    # в ролях, основаниях и знании; исходный снимок и ответ не редактируем.
+    aliases: dict[str, str] = {}
+
+    def alias(match: re.Match[str]) -> str:
+        key = match[0].lower()
+        return aliases.setdefault(key, f"#{len(aliases) + 1}")
+
+    return re.sub(r"\b[pр]\d+\b", alias, user, flags=re.IGNORECASE)
+
+
+# @requirement REQ-FACT-008
 def _draft_request(
     server: Server,
     stop: Event,
@@ -269,15 +296,23 @@ def _draft_request(
     validate: Callable[[Json], None],
 ) -> Json:
     _check(stop)
-    budget = limits.input_budget(stage, schema) - len((task + _RETRY).encode()) - 512
+    prose = stage in ("sceneText", "threadText", "plan", "recap")
+    if prose:
+        task += _PROSE
+    retry = _REWRITE if prose else _RETRY
+    if stage == "blocks":
+        retry = "\nСоставь ends заново. Без повторов: каждый номер только один раз, строго по возрастанию, включая последний номер."
+    budget = limits.input_budget(stage, schema) - len((task + retry).encode()) - 512
     user = render(budget)
-    if len(user.encode()) > budget:
-        raise ContextOverflow("Свидетельства не помещаются в контекст пересказа.")
     for attempt in range(2):
         _check(stop)
+        if attempt and prose:
+            user = _local_faces(user)
+        if len(user.encode()) > budget:
+            raise ContextOverflow("Свидетельства не помещаются в контекст пересказа.")
         try:
             reply = server.chat(
-                _request_body(task + (_RETRY if attempt else ""), user, stage, schema)
+                _request_body(task + (retry if attempt else ""), user, stage, schema)
             )
             _check(stop)
             if not isinstance(reply["choices"], list):
@@ -298,9 +333,18 @@ def _draft_request(
                 raise ValueError
             validate(answer)
             return answer
-        except (ValueError, KeyError, TypeError, RecursionError, StructuredOutputError):
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            RecursionError,
+            StructuredOutputError,
+        ) as exc:
             _check(stop)
-    raise ServerError(f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}.")
+            failure = exc
+    raise _InvalidDraftReply(
+        f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}."
+    ) from failure
 
 
 # @requirement REQ-GEN-011
