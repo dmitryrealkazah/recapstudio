@@ -3,7 +3,7 @@
 from copy import deepcopy
 from typing import Literal, NotRequired, TypedDict, cast, get_args
 
-from backend.contracts.generation import Dialogue, StoryEvent, Transcript
+from backend.contracts.generation import Dialogue, SpeechSource, StoryEvent, Transcript
 from backend.generation.visual_story import _event_time
 
 Status = Literal[
@@ -148,6 +148,8 @@ def apply(
     rows: list[Finding],
     decisions: object,
     dialogue_id: str,
+    *,
+    sources: dict[str, SpeechSource] | None = None,
 ) -> Dialogue:
     validate(rows, story, speech)
     accepted = _accepted(rows, decisions)
@@ -162,8 +164,8 @@ def apply(
         if row["status"] == "conflict":
             target = originals[row["eventIds"][0]]
             target["text"] = accepted[index]
-            sources = set(target["segmentIds"]).union(row["segmentIds"])
-            target["segmentIds"] = sorted(sources, key=positions.__getitem__)
+            merged = set(target["segmentIds"]).union(row["segmentIds"])
+            target["segmentIds"] = sorted(merged, key=positions.__getitem__)
         else:
             event_id = f"audit-{index}"
             while event_id in originals:
@@ -175,6 +177,12 @@ def apply(
                     text=accepted[index],
                 )
             )
+    # @requirement REQ-CAST-006
+    if story.get("mode") == "characters" and "voiceModel" in story:
+        if sources is None:
+            raise ValueError("Для правок нужны исходные основания речи.")
+        for event in events:
+            event["speakers"] = [sources[sid] for sid in event["segmentIds"]]
     starts = {s["segmentId"]: s["startMs"] for s in speech["segments"]}
     events.sort(key=lambda event: _event_time(event, starts))
     return result

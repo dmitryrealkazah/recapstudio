@@ -14,14 +14,16 @@ from unittest.mock import patch
 import pytest
 
 from backend.cache.files import Files
+from backend.cast import store
 from backend.inference.server import Server, ServerError
 from backend.models.catalog import QWEN_8B
 from backend.project import open_project
 from tests.fixtures.vertical import ffmpeg
+from tests.integration.test_cast_store_flow import _faces, _save
 from tests.integration.test_dialogue_flow import answer
 from tests.integration.test_dialogue_ipc import STORY, chat, dialogue_client, generate
 from tests.integration.test_model_ipc import Client
-from tests.integration.test_transcription_ipc import wait_for
+from tests.integration.test_transcription_ipc import EXAMPLE, wait_for
 
 
 def visual_chat(server: Server, payload: dict[str, Any]) -> dict[str, object]:
@@ -129,6 +131,57 @@ def test_visual_sources(client: Client, visual: dict[str, str]) -> None:
     assert silent["segmentIds"] == []
     assert silent["frames"] == [{"frameId": "f75", "timeMs": 3000}]
     assert story["lines"][0]["eventIds"] == [speech["eventId"], silent["eventId"]]
+
+
+# @verifies REQ-FACT-013
+# @verifies REQ-CAST-006
+def test_saved_narrator_only_in_characters(
+    client: Client, visual: dict[str, str], tmp_path: Path
+) -> None:
+    project = open_project(tmp_path / "Проект")
+    _save(project, _faces())
+    version = store.cast_id(project)
+    assert version
+    # Старый журнал без streamIndex: t1 однозначно задаёт дорожку.
+    rows = [
+        dict(
+            s,
+            status="narrator",
+            basis="narrator",
+            reason="Повествование",
+            frameIds=[],
+            faceId="",
+            voice="raw",
+        )
+        for s in EXAMPLE[5]["result"]["transcript"]["segments"]
+    ]
+    store.automate(
+        project,
+        version,
+        os.replace,
+        names={},
+        dialogues={
+            "voiceModel": "tracks",
+            "transcriptId": "t1",
+            "speakers": rows,
+        },
+    )
+    for mode in ("characters", "multimodal", "dialogue"):
+        params = dict(visual, mode=mode)
+        run = generate(client, params)
+        result = client.call("dialogue", **params, dialogueId=run["dialogueId"])[
+            "result"
+        ]["dialogue"]
+        if mode == "characters":
+            assert result["castId"] == store.cast_id(project)
+            assert result["voiceModel"] == "tracks" and result["streamIndex"] == 2
+            (source,) = result["events"][0]["speakers"]
+            assert source["basis"] == "narrator" and source["segmentId"] == "s1"
+            assert not source["faceId"] and not source["name"] and "voice" not in source
+            assert result["events"][1]["speakers"] == []
+        else:
+            assert "voiceModel" not in result
+            assert all("speakers" not in e for e in result["events"])
 
 
 # @verifies REQ-GEN-002

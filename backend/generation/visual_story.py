@@ -6,7 +6,14 @@ from collections.abc import Callable
 from threading import Event
 from uuid import uuid4
 
-from backend.contracts.generation import Dialogue, FrameRef, StoryEvent, Transcript
+from backend.cast.store import StorySpeech
+from backend.contracts.generation import (
+    Dialogue,
+    FrameRef,
+    Speaker,
+    StoryEvent,
+    Transcript,
+)
 from backend.generation import characters
 from backend.generation.dialogue import (
     _DEFAULT,
@@ -61,6 +68,10 @@ class _UnsupportedName(_Correction):
     reason = "имя персонажа не подтверждается кадрами или речью."
 
 
+class _VoiceLeak(_LabelLeak):
+    reason = "модель указала метку голосовой группы."
+
+
 def _scene_error(
     batch: StoryBatch, reason: str, error_type: type[ServerError] = ServerError
 ) -> ServerError:
@@ -72,6 +83,7 @@ def _neutral_user(user: str) -> str:
     # Меняем только копию запроса, а не опоры проверки и метаданные.
     data = json.loads(user)
     data.pop("previous")
+    data.pop("speakers", None)
     for labels in data["faces"].values():
         for key in labels:
             labels[key] = ""
@@ -174,6 +186,7 @@ def _request(
     annotations: characters.Annotations | None,
     name_frames: dict[str, set[str]],
     limits: _Budget,
+    speakers: bool = False,
 ) -> list[tuple[str, list[str]]] | None:
     """None требует дробления группы, [] означает отсутствие событий."""
     schema = _schema("events", "sourceIds", ids)
@@ -217,6 +230,9 @@ def _request(
         except Cancelled:
             raise
         except ServerError as exc:
+            if speakers and isinstance(exc, ContextOverflow) and len(batch.frames) > 1:
+                _check(stop)
+                return None
             if not neutral:
                 raise
             _check(stop)
@@ -226,6 +242,19 @@ def _request(
             rows = _read(reply, ids)
             if neutral and not rows:
                 raise ValueError
+            if speakers and any(
+                characters.has_voice_label(
+                    text,
+                    [
+                        batch.segments[int(key[1:]) - 1]["text"]
+                        for key in refs
+                        if key.startswith("S")
+                    ],
+                    visual=any(key.startswith("F") for key in refs),
+                )
+                for text, refs in rows
+            ):
+                raise _VoiceLeak("Не выводи метки голосовых групп.")
             # @requirement REQ-CAST-006
             if annotations is not None and any(
                 characters.has_label(text) for text, _ in rows
@@ -236,7 +265,9 @@ def _request(
                     "например: «Женщина в пальто открыла дверь»."
                 )
             if name_frames and any(
-                characters.unsupported_name(text, refs, name_frames, batch.segments)
+                characters.unsupported_name(
+                    text, refs, name_frames, batch.segments, speakers=speakers
+                )
                 for text, refs in rows
             ):
                 raise _UnsupportedName(
@@ -259,7 +290,7 @@ def _request(
             ):
                 return None
             if isinstance(exc, (_LabelLeak, _UnsupportedName)) and correction:
-                if previous_error not in (_LabelLeak, _UnsupportedName):
+                if previous_error not in (_LabelLeak, _VoiceLeak, _UnsupportedName):
                     raise _scene_error(batch, exc.reason) from None
                 if len(batch.frames) > 1:
                     return None
@@ -306,6 +337,7 @@ def _analyse(
     annotations: characters.Annotations | None = None,
     group_names: frozenset[str] = frozenset(),
     limits: _Budget = _DEFAULT,
+    voices: StorySpeech | None = None,
 ) -> None:
     _check(stop)
     frames = {f"F{i}": f for i, f in enumerate(batch.frames, 1)}
@@ -330,8 +362,31 @@ def _analyse(
             for name in labels.values():
                 if name:
                     name_frames.setdefault(name, set()).add(key)
-        if name_frames:
+        # @requirement REQ-FACT-006
+        # @requirement REQ-CAST-006
+        if voices and speech:
+            task += characters.SPEAKER_GUIDE
+            hints = {}
+            for key, segment in speech.items():
+                source = voices.sources[segment["segmentId"]]
+                hints[key] = Speaker(
+                    basis=source["basis"],
+                    faceId=source["faceId"],
+                    name=source["name"],
+                    reason=source["reason"],
+                )
+                if source["name"]:
+                    name_frames.setdefault(source["name"], set()).add(key)
+            context["speakers"] = hints
+        elif name_frames:
             task += characters.NAMED_GUIDE
+        if voices and events:
+            for person in (
+                *events[-1].get("speakers", []),
+                *events[-1].get("characters", []),
+            ):
+                if person["name"]:
+                    name_frames.setdefault(person["name"], set())
         # Имя из previous может относиться к соседней части исходной группы.
         # Наследуем только проверку, не кадры-опоры и не данные запроса.
         for name in group_names:
@@ -339,7 +394,16 @@ def _analyse(
     user = json.dumps(context, ensure_ascii=False).replace("<", "\\u003c")
     ids = [*frames, *speech]
     rows = _request(
-        server, stop, batch, user, ids, task, annotations, name_frames, limits
+        server,
+        stop,
+        batch,
+        user,
+        ids,
+        task,
+        annotations,
+        name_frames,
+        limits,
+        speakers=voices is not None,
     )
     if rows is None:
         _check(stop)
@@ -353,8 +417,8 @@ def _analyse(
         left = StoryBatch(batch.frames[:mid], batch.segments[:j], batch.start_ms, cut)
         right = StoryBatch(batch.frames[mid:], batch.segments[j:], cut, batch.end_ms)
         names = frozenset(name_frames)
-        _analyse(server, stop, left, events, annotations, names, limits)
-        _analyse(server, stop, right, events, annotations, names, limits)
+        _analyse(server, stop, left, events, annotations, names, limits, voices)
+        _analyse(server, stop, right, events, annotations, names, limits, voices)
         return
 
     starts = {s["segmentId"]: s["startMs"] for s in batch.segments}
@@ -376,6 +440,8 @@ def _analyse(
             event["characters"] = characters.visible(
                 annotations, [f["frameId"] for f in event["frames"]]
             )
+            if voices:
+                event["speakers"] = [voices.sources[sid] for sid in event["segmentIds"]]
         scene.append(event)
     events.extend(sorted(scene, key=lambda event: _event_time(event, starts)))
 
@@ -390,6 +456,7 @@ def generate_visual_story(
     catalog: tuple[str, characters.Annotations] | None = None,
     *,
     models: dict[str, Target] | None = None,
+    voices: StorySpeech | None = None,
 ) -> Dialogue:
     _check(stop)
     starts = {s["segmentId"]: s["startMs"] for s in transcript["segments"]}
@@ -410,6 +477,7 @@ def generate_visual_story(
                     events,
                     catalog[1] if catalog else None,
                     limits=extraction,
+                    voices=voices,
                 )
                 progress(index, 2 * count)
                 _check(stop)
@@ -427,6 +495,15 @@ def generate_visual_story(
             raise ServerError(
                 "Пересказ: сценарий содержит ID рамки вместо описания персонажа."
             )
+        if catalog and voices:
+            texts = {event["eventId"]: event["text"] for event in events}
+            if any(
+                characters.has_voice_label(
+                    line["text"], [texts[key] for key in line["eventIds"]]
+                )
+                for line in lines
+            ):
+                raise ServerError("Пересказ: сценарий содержит метку голосовой группы.")
         if not events:
             progress(2 * count, 2 * count)
     _check(stop)
@@ -439,4 +516,7 @@ def generate_visual_story(
     )
     if catalog:
         result["castId"] = catalog[0]
+        if voices:
+            result["voiceModel"] = voices.model
+            result["streamIndex"] = transcript["streamIndex"]
     return result

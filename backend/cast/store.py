@@ -12,6 +12,7 @@ from threading import Event
 from typing import Any
 
 from backend.cache.files import Files, _header, _owned, project_lock
+from backend.contracts.generation import Segment, SpeechSource, Transcript
 from backend.generation.transcription import _film_info
 from backend.project import ProjectFile
 
@@ -534,7 +535,10 @@ def automate(
 
 # @requirement REQ-CAST-006
 def annotations(project: ProjectFile) -> tuple[str, dict[int, list[Face]]]:
-    result = _load(project)
+    return _annotations(_load(project))
+
+
+def _annotations(result: _Cast | None) -> tuple[str, dict[int, list[Face]]]:
     if not result:
         raise ValueError("Сначала распознайте персонажей")
     frames: dict[int, list[Face]] = {}
@@ -547,3 +551,105 @@ def annotations(project: ProjectFile) -> tuple[str, dict[int, list[Face]]]:
     if not frames:
         raise ValueError("Нет персонажей для пересказа")
     return result.version, frames
+
+
+@dataclass(frozen=True)
+class StorySpeech:
+    model: str
+    sources: dict[str, SpeechSource]
+
+
+# @requirement REQ-FACT-012
+# @requirement REQ-FACT-013
+def _source(
+    result: _Cast, segment: Segment, row: Face, frame_groups: dict[str, set[str]]
+) -> SpeechSource | None:
+    if any(row.get(k) != v for k, v in segment.items()):
+        return None
+    reason = row.get("reason")
+    frames = row.get("frameIds")
+    if (
+        not isinstance(reason, str)
+        or not isinstance(frames, list)
+        or not all(isinstance(key, str) for key in frames)
+    ):
+        return None
+    basis = row.get("basis")
+    gid = row.get("faceId")
+    name = ""
+    if basis in ("direct", "profile"):
+        group = result.groups.get(gid) if isinstance(gid, str) else None
+        if not group or group.excluded or row.get("status") != "candidate":
+            return None
+        if basis == "direct" and (
+            row.get("observedFaceId", gid) != gid
+            or not any(gid in frame_groups.get(key, set()) for key in frames)
+        ):
+            return None
+        name = group.name
+    elif basis not in ("unknown", "narrator") or gid or row.get("status") != basis:
+        return None
+    return SpeechSource(
+        **segment,
+        basis=basis,
+        faceId=gid or "",
+        name=name,
+        reason=reason,
+        frameIds=frames,
+    )
+
+
+# @requirement REQ-CAST-010
+# @requirement REQ-FACT-010
+def story_sources(
+    project: ProjectFile, speech: Transcript
+) -> tuple[tuple[str, dict[int, list[Face]]], StorySpeech | None]:
+    # Один снимок лиц и журнала: замена MKV или состава обнаружений меняет путь
+    # журнала, правки групп отзывают dialogues, а переименование меняет только имя.
+    result = _load(project)
+    catalog = _annotations(result)
+    saved = result.dialogues if result else None
+    # У старых записей дорожка задана UUID расшифровки: read_transcript_by_id
+    # проверяет ключ MKV, дорожки и модели перед передачей speech.
+    if (
+        not result
+        or not saved
+        or type(speech.get("streamIndex")) is not int
+        or saved.get("transcriptId") != speech["transcriptId"]
+        or saved.get("streamIndex", speech["streamIndex"]) != speech["streamIndex"]
+        or saved.get("voiceModel") not in ("tracks", "community")
+    ):
+        return catalog, None
+    rows = saved.get("speakers")
+    if not isinstance(rows, list) or len(rows) != len(speech["segments"]):
+        return catalog, None
+    sources = {}
+    direct: dict[tuple[str, str], list[Face]] = {}
+    profiles: set[tuple[str, str]] = set()
+    frame_groups = {
+        f"f{i}": {face["id"] for face in faces} for i, faces in catalog[1].items()
+    }
+    for segment, row in zip(speech["segments"], rows, strict=True):
+        # Профиль опирается на другие фразы, нельзя смешивать версии по частям.
+        if not isinstance(row, dict) or not (
+            source := _source(result, segment, row, frame_groups)
+        ):
+            return catalog, None
+        sources[segment["segmentId"]] = source
+        voice = row.get("voice")
+        if source["basis"] == "profile" and (not isinstance(voice, str) or not voice):
+            return catalog, None
+        if isinstance(voice, str) and voice:
+            pair = (voice, source["faceId"])
+            if source["basis"] == "direct":
+                direct.setdefault(pair, []).append(row)
+            elif source["basis"] == "profile":
+                profiles.add(pair)
+    if profiles:
+        from backend.generation.voice_profiles import repeated
+
+        # Проверяем только опоры уже принятого переноса. Выбросы с observedFaceId
+        # и basis=unknown не подтверждают и не отменяют решение всей дорожки.
+        if any(not repeated(direct.get(pair, [])) for pair in profiles):
+            return catalog, None
+    return catalog, StorySpeech(saved["voiceModel"], sources)

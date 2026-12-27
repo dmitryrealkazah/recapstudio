@@ -13,7 +13,8 @@ from unittest.mock import patch
 import pytest
 
 from backend.cache.files import Files
-from backend.contracts.generation import Dialogue, Transcript
+from backend.cast import store
+from backend.contracts.generation import Dialogue, SpeechSource, Transcript
 from backend.generation.audit import Finding, apply
 from backend.generation.scenes import Scene
 from backend.ipc import (
@@ -23,6 +24,7 @@ from backend.ipc import (
     scene_commands,
 )
 from backend.project import open_project
+from tests.integration.test_cast_store_flow import _faces, _save
 from tests.integration.test_dialogue_ipc import STORY, dialogue_client
 from tests.integration.test_model_ipc import Client
 from tests.integration.test_scenes_ipc import CARD, SPEECH, run, seed
@@ -145,6 +147,76 @@ def save(
     )["result"]["report"]
     assert report["auditId"] != version and report["decisions"] == decisions
     return report
+
+
+# @verifies REQ-CAST-006
+# @verifies REQ-AUDIT-004
+@pytest.mark.parametrize("legacy", [False, True])
+def test_corrected_character_sources(
+    client: Client, source: dict[str, Any], tmp_path: Path, legacy: bool
+) -> None:
+    project = open_project(tmp_path / "Проект")
+    _save(project, _faces())
+    version = store.cast_id(project)
+    assert version
+    expected = [
+        dict(s, faceId="", name="", basis=basis, reason="Проверка", frameIds=[])
+        for s, basis in zip(SPEECH["segments"], ("narrator", "unknown"), strict=True)
+    ]
+    store.automate(
+        project,
+        version,
+        os.replace,
+        names={},
+        dialogues={
+            "voiceModel": "tracks",
+            "transcriptId": "t1",
+            "speakers": [dict(s, status=s["basis"], voice="v1") for s in expected],
+        },
+    )
+    params = dict(source, mode="characters")
+    selected = dialogue_commands.Selection(project, "t1", "d1", "characters")
+    event = dict(ORIGINAL["events"][0], segmentIds=["s2"])
+    story = dict(
+        ORIGINAL, mode="characters", castId=store.cast_id(project), events=[event]
+    )
+    if not legacy:
+        story.update(voiceModel="tracks", streamIndex=2)
+        event["speakers"] = expected[1:]
+    files = Files(project)
+    files.put(selected.key, json.dumps(story).encode())
+    audit = audit_commands.Selection(selected, {})
+    report = audit_commands.Report(
+        auditId="a1",
+        dialogueId="d1",
+        rows=ROWS,
+        elapsedMs=1,
+        decisions=[],
+        correctedId=None,
+    )
+    files.put(
+        audit.key,
+        json.dumps({"auditModels": {}, "report": report, "copies": {}}).encode(),
+    )
+    accepted = [{"index": i, "action": "accept"} for i in range(2)]
+    saved = save(client, params, "a1", accepted)
+    copy = dict(params, dialogueId=saved["correctedId"])
+    corrected = client.call("dialogue", **copy)["result"]["dialogue"]
+    conflict, missing = corrected["events"]
+    assert conflict["segmentIds"] == ["s1", "s2"] and missing["segmentIds"] == ["s2"]
+    if legacy:
+        assert "speakers" not in conflict and "speakers" not in missing
+    else:
+        assert conflict["speakers"] == expected and missing["speakers"] == expected[1:]
+        for change in (
+            {"voiceModel": "community"},
+            {"streamIndex": 3},
+            {"castId": "other"},
+        ):
+            files.put(selected.key, json.dumps({**story, **change}).encode())
+            assert client.call("dialogue", **copy)["result"]["dialogue"] is None
+        files.put(selected.key, json.dumps(story).encode())
+    assert client.call("dialogue", **params)["result"]["dialogue"] == story
 
 
 # @verifies REQ-AUDIT-001
@@ -283,11 +355,13 @@ def restore(
     rows: list[Finding],
     decisions: object,
     dialogue_id: str,
+    *,
+    sources: dict[str, SpeechSource] | None = None,
 ) -> Dialogue:
     root = Path(os.environ["XDG_DATA_HOME"])
     if (root / "replace-film").exists():
         (root / "Серия.mkv").write_bytes(b"replacement")
-    return apply(story, speech, rows, decisions, dialogue_id)
+    return apply(story, speech, rows, decisions, dialogue_id, sources=sources)
 
 
 # @verifies REQ-AUDIT-004

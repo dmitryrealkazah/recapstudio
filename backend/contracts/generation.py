@@ -104,11 +104,23 @@ class Character(TypedDict):
     name: str
 
 
+class Speaker(TypedDict):
+    basis: Literal["direct", "profile", "narrator", "unknown"]
+    faceId: str
+    name: str
+    reason: str
+
+
+class SpeechSource(Segment, Speaker):
+    frameIds: list[str]
+
+
 class StoryEvent(TypedDict):
     eventId: str
     segmentIds: list[str]
     frames: NotRequired[list[FrameRef]]
     characters: NotRequired[list[Character]]
+    speakers: NotRequired[list[SpeechSource]]
     text: str
 
 
@@ -120,6 +132,8 @@ class ScriptLine(TypedDict):
 class Dialogue(TypedDict):
     mode: NotRequired[DialogueMode]
     castId: NotRequired[str]
+    streamIndex: NotRequired[int]
+    voiceModel: NotRequired[str]
     elapsedMs: NotRequired[int]
     dialogueId: str
     transcriptId: str

@@ -89,6 +89,38 @@ def records(files: Files) -> Iterator[tuple[str, Record]]:
             yield key, json.loads(data)
 
 
+# @requirement REQ-CAST-006
+# @requirement REQ-AUDIT-004
+def _apply(
+    project: ProjectFile,
+    story: generation.Dialogue,
+    speech: generation.Transcript,
+    rows: list["Finding"],
+    decisions: object,
+    identity: str,
+) -> generation.Dialogue | None:
+    from backend.generation.audit import apply
+
+    sources = None
+    if story.get("mode") == "characters" and "voiceModel" in story:
+        catalog, voices = store.story_sources(project, speech)
+        if (
+            catalog[0] != story.get("castId")
+            or not voices
+            or voices.model != story["voiceModel"]
+            or speech["streamIndex"] != story.get("streamIndex")
+            or speech["transcriptId"] != story["transcriptId"]
+        ):
+            return None
+        sources = voices.sources
+        for event in story["events"]:
+            if event.get("speakers") != [
+                sources.get(sid) for sid in event["segmentIds"]
+            ]:
+                return None
+    return apply(story, speech, rows, decisions, identity, sources=sources)
+
+
 # @requirement REQ-AUDIT-004
 def corrected(
     files: Files,
@@ -105,12 +137,11 @@ def corrected(
             continue
         snapshot = record["copies"].get(corrected_id)
         if snapshot:
-            from backend.generation.audit import apply
-
             speech = read_transcript_by_id(source.project, source.transcript_id)
             if speech is None:
                 return None
-            return apply(
+            return _apply(
+                source.project,
                 story,
                 cast(generation.Transcript, speech),
                 report["rows"],
@@ -135,8 +166,6 @@ def read(choice: Selection) -> dict[str, object]:
 # @requirement REQ-AUDIT-003
 # @requirement REQ-AUDIT-004
 def save(choice: Selection, version: object, decisions: object) -> Report:
-    from backend.generation.audit import apply
-
     project = choice.source.project
     with store._edit_lock(project):
         files = Files(project)
@@ -147,7 +176,9 @@ def save(choice: Selection, version: object, decisions: object) -> Report:
         report = record["report"]
         story, speech = choice.inputs()
         candidate = uuid4().hex
-        copy = apply(story, speech, report["rows"], decisions, candidate)
+        copy = _apply(project, story, speech, report["rows"], decisions, candidate)
+        if copy is None:
+            raise ValueError("Исходное сопоставление голосов недоступно.")
         report["decisions"] = cast(list["Decision"], decisions)
         accepted = [d for d in report["decisions"] if d["action"] == "accept"]
         accepted.sort(key=lambda d: d["index"])

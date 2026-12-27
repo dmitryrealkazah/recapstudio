@@ -63,10 +63,10 @@ def original(choice: Selection) -> generation.Dialogue | None:
     files = Files(choice.project)
     files.index()
     data = files.get(choice.key)
-    if (
-        data is None
-        or read_transcript_by_id(choice.project, choice.transcript_id) is None
-    ):
+    if data is None:
+        return None
+    transcript = read_transcript_by_id(choice.project, choice.transcript_id)
+    if transcript is None:
         return None
     record = json.loads(data)
     if record.pop("models", {}) != choice.models:
@@ -82,6 +82,19 @@ def original(choice: Selection) -> generation.Dialogue | None:
         not result.get("castId") or result["castId"] != store.cast_id(choice.project)
     ):
         return None
+    if choice.mode == "characters" and "voiceModel" in result:
+        speech = cast(generation.Transcript, transcript)
+        if result.get("streamIndex") != speech["streamIndex"]:
+            return None
+        segments = {s["segmentId"]: s for s in speech["segments"]}
+        for event in result["events"]:
+            rows = event.get("speakers", [])
+            if [r["segmentId"] for r in rows] != event["segmentIds"]:
+                return None
+            for row in rows:
+                segment = segments.get(row["segmentId"])
+                if not segment or any(row.get(k) != v for k, v in segment.items()):
+                    return None
     return result
 
 
@@ -158,13 +171,13 @@ def run(
             from backend.generation.visual_story import generate_visual_story
 
             try:
-                catalog = store.annotations(project)
+                catalog, voices = store.story_sources(project, speech)
             except ValueError as exc:
                 raise ValueError(
                     f"{exc}. На вкладке «Персонажи» распознайте лица и оставьте хотя бы одну группу включённой."
                 ) from exc
             result = generate_visual_story(
-                project, speech, stop, progress, catalog, **options
+                project, speech, stop, progress, catalog, voices=voices, **options
             )
         elif choice.mode == "multimodal":
             from backend.generation.visual_story import generate_visual_story
@@ -212,6 +225,8 @@ def run(
                 raise ValueError(
                     "Каталог персонажей изменился. Повторите восстановление сюжета."
                 )
+            if stop.is_set():
+                raise InterruptedError
             if previous is None and publish_first is not None:
                 publish_first(pending, final)
             else:

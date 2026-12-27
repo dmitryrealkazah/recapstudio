@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -6,10 +7,17 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.contracts.generation import Segment, StoryEvent
+from backend.cast.store import StorySpeech
+from backend.contracts.generation import Segment, SpeechSource, StoryEvent, Transcript
 from backend.generation import characters, visual_story
 from backend.generation.story_frames import StoryBatch, StoryFrame
-from backend.inference.server import Cancelled, ContextOverflow, OutOfVRAM, ServerError
+from backend.inference.server import (
+    Cancelled,
+    ContextOverflow,
+    OutOfVRAM,
+    Server,
+    ServerError,
+)
 from tests.integration.test_dialogue_flow import answer
 
 
@@ -480,3 +488,118 @@ def test_split_rebuilds_local_frame_numbers_and_names() -> None:
     with pytest.raises(ContextOverflow):
         visual_story._analyse(server, Event(), batch, [], annotations)
     assert server.chat.call_count == 2
+
+
+# @verifies REQ-CAST-006
+@pytest.mark.parametrize("with_map", [False, True])
+@pytest.mark.parametrize("ref", ["F1", "S1"])
+def test_literal_v2_in_event_and_draft(with_map: bool, ref: str) -> None:
+    segment = Segment(segmentId="s1", startMs=10, endMs=50, text="Это V2.")
+    speech = Transcript(
+        transcriptId="t",
+        streamIndex=2,
+        title="ASR",
+        bundleId="b",
+        revision="r",
+        segments=[segment],
+    )
+    batch = StoryBatch((_frame(1),), (segment,) if ref == "S1" else (), 0, 100)
+    voices = (
+        StorySpeech(
+            "tracks",
+            {
+                "s1": SpeechSource(
+                    **segment,
+                    basis="unknown",
+                    name="",
+                    faceId="",
+                    frameIds=[],
+                    reason="Шум",
+                )
+            },
+        )
+        if with_map
+        else None
+    )
+    text = "На табличке видна надпись «V2»." if ref == "F1" else "Упоминалась V2."
+    scene = answer(events=[{"sourceIds": [ref], "text": text}])
+    draft = answer(lines=[{"eventIds": ["e1"], "text": text}])
+    with (
+        patch.object(
+            visual_story, "story_batches", return_value=nullcontext((1, [batch]))
+        ),
+        patch.object(Server, "_start"),
+        patch.object(Server, "close"),
+        patch.object(Server, "chat") as chat,
+    ):
+        chat.side_effect = [scene, draft]
+        result = visual_story.generate_visual_story(
+            Mock(), speech, Event(), Mock(), ("cast", {}), voices=voices
+        )
+        assert result["events"][0]["text"] == result["lines"][0]["text"] == text
+        if with_map:
+            leak = "V2 сообщил о поездке."
+            chat.side_effect = [
+                answer(events=[{"sourceIds": [ref], "text": leak}]),
+                scene,
+                answer(lines=[{"eventIds": ["e1"], "text": leak}]),
+            ]
+            with pytest.raises(ServerError, match="сценарий содержит метку"):
+                visual_story.generate_visual_story(
+                    Mock(), speech, Event(), Mock(), ("cast", {}), voices=voices
+                )
+            assert chat.call_count == 5
+
+
+# @verifies REQ-CAST-006
+# @verifies REQ-FACT-010
+@pytest.mark.parametrize("overflow", ["budget", "server"])
+def test_speaker_hints_rebind_on_split(overflow: str) -> None:
+    segments = (
+        Segment(segmentId="s551", startMs=20, endMs=50, text="Пора."),
+        Segment(segmentId="s552", startMs=70, endMs=90, text="Вернусь."),
+    )
+    batch = StoryBatch((_frame(1), _frame(2)), segments, 0, 100)
+    reason = "я" * 2000 if overflow == "budget" else "Проверка"
+    voices = StorySpeech(
+        "tracks",
+        {
+            s["segmentId"]: SpeechSource(
+                **s,
+                faceId=f"P00{i}",
+                name=name,
+                basis="profile",
+                reason=reason,
+                frameIds=[],
+            )
+            for i, (s, name) in enumerate(
+                zip(segments, ("Илья", "Егор"), strict=True), 1
+            )
+        },
+    )
+    server = Mock()
+    first = answer(events=[{"sourceIds": ["S1"], "text": "Возможно, Илья попрощался."}])
+    server.chat.side_effect = [
+        *([ContextOverflow("лимит")] if overflow == "server" else []),
+        first,
+        first,  # имя предыдущей S1 не подтверждает новую S1
+        answer(
+            events=[{"sourceIds": ["S1"], "text": "Возможно, Егор обещал вернуться."}]
+        ),
+    ]
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, {}, voices=voices)
+    assert server.chat.call_count == (4 if overflow == "server" else 3)
+    for event, segment, call in zip(
+        events, segments, server.chat.call_args_list[-3::2], strict=True
+    ):
+        source = voices.sources[segment["segmentId"]]
+        assert event["speakers"] == [source] and event["characters"] == []
+        data = json.loads(call.args[0]["messages"][1]["content"][0]["text"])
+        assert list(data["speakers"]) == ["S1"]
+        assert data["speakers"]["S1"]["name"] == source["name"]
+        assert data["speech"]["S1"]["text"] == segment["text"]
+    assert "Егор" in events[-1]["text"]
+    voices.sources["s551"]["reason"] = "я" * 10000
+    with pytest.raises(ContextOverflow):
+        visual_story._analyse(server, Event(), batch, [], {}, voices=voices)
