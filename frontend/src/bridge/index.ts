@@ -190,12 +190,13 @@ export type Transcript = Model & {
   segments: { segmentId: string; startMs: number; endMs: number; text: string }[];
 };
 export type ModelFile = { filename: string; sizeBytes: number };
-export type SpeechModelEntry = Model & {
+type LocatedModel = Model & { directory?: string; defaultDirectory?: string };
+export type SpeechModelEntry = LocatedModel & {
   title: string;
   files: ModelFile[];
   state: ModelEntry['state'];
 };
-export type ModelEntry = Model & {
+export type ModelEntry = LocatedModel & {
   state: 'available' | 'downloaded' | 'damaged';
   language: ModelFile;
   mmproj: ModelFile;
@@ -251,13 +252,13 @@ export type Operations = {
   report: [Build, Build & { issues: Issue[] }];
   cache: [Revision, CacheReport];
   clearCache: [Revision, CacheReport];
-  models: [Empty, {
+  models: [{ locations?: true }, {
     models: ModelEntry[];
     speechModels?: SpeechModelEntry[];
     faceModels?: SpeechModelEntry[];
     activeDownload?: Attempt & Model;
   }];
-  download: [Model, Attempt];
+  download: [Model & ({ destination?: string; existing?: never } | { existing: string; destination?: never }), Attempt];
 };
 
 export type Problem = { code: string; stage: string; message: string; phraseId?: string };

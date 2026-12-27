@@ -163,6 +163,135 @@ const giga: SpeechModelEntry = {
 };
 const all = { ...catalog.result, speechModels: [whisper, giga] };
 
+// @verifies REQ-MDL-010
+it('показывает папку ревизии, сохраняет выбор при отмене диалога и передаёт только родителя', async () => {
+  const destination = 'D:\\Мои модели';
+  const invoke = vi.fn().mockResolvedValueOnce(destination).mockResolvedValueOnce(null);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  vi.stubGlobal('navigator', { userAgent: 'Windows' });
+  const ui = await open();
+  const defaultDirectory = `C:\\models\\${whisper.revision}`;
+  ui.reply({ ...all, speechModels: [{ ...whisper, defaultDirectory }, giga] });
+  await ui.settle();
+  const card = ui.card(whisper.title);
+  expect(card.textContent).toContain(defaultDirectory);
+  for (let i = 0; i < 2; i++) {
+    ui.action('Выбрать папку скачивания', whisper.title).click();
+    await ui.settle();
+    expect(invoke.mock.calls[i].slice(0, 2)).toEqual(['pick_path', { kind: 'directory' }]);
+    expect(card.textContent).toContain(`${destination}\\${whisper.revision}`);
+    expect(ui.card(giga.title).textContent).not.toContain(destination);
+    expect(ui.commands).toHaveLength(3);
+  }
+  ui.action('Скачать', whisper.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ bundleId: whisper.bundleId, revision: whisper.revision, destination });
+});
+
+// @verifies REQ-MDL-011
+// @verifies REQ-MDL-012
+it('проверяет новый путь установленной модели, сохраняет ошибку и старую папку до успешной замены', async () => {
+  const ui = await open();
+  const directory = 'D:\\Прежняя';
+  const installed = (directory: string) => ({ ...all, models: [{ ...model, state: 'downloaded', directory }] });
+  ui.reply(installed(directory));
+  await ui.settle();
+  const card = ui.card(title);
+  expect(card.textContent).toContain(directory);
+  expect(ui.action('Подключить').disabled).toBe(true);
+  const connect = async (existing: string) => {
+    const input = card.querySelector<HTMLInputElement>('.existing input')!;
+    input.value = existing;
+    input.dispatchEvent(new Event('input'));
+    await ui.settle();
+    ui.action('Подключить').click();
+    await ui.settle();
+    expect(ui.commands.at(-1)?.params).toEqual({ ...download.params, existing });
+  };
+  await connect('D:\\Неполная');
+  ui.reply(receipt.result);
+  ui.emit(verify);
+  await ui.settle();
+  expect(card.textContent).toContain('Проверка');
+  expect(card.textContent).toContain('100%');
+  ui.emit({ ...downloaded, event: 'failed', error: failure });
+  await ui.settle();
+  ui.reply(installed(directory));
+  await ui.settle();
+  expect(card.querySelector('[role=alert]')!.textContent).toContain(failure.message);
+  expect(card.textContent).toContain(directory);
+  expect(ui.card(giga.title).textContent).not.toContain(failure.message);
+  const next = 'E:\\Полная';
+  await connect(next);
+  ui.reply({ runId: 'again' });
+  ui.emit({ ...downloaded, runId: 'again' });
+  await ui.settle();
+  ui.reply(installed(next));
+  await ui.settle();
+  expect(card.textContent).toContain(next);
+  expect(card.textContent).not.toContain(directory);
+  expect(card.textContent).not.toContain(failure.message);
+});
+
+// @verifies REQ-MDL-012
+it('после отмены восстановленной проверки показывает прежнюю папку и предлагает исправить недоступный путь', async () => {
+  const ui = await open();
+  const directory = 'E:\\Комплект';
+  const entry = { ...model, directory, defaultDirectory: `C:\\models\\${model.revision}` };
+  const installed = { models: [{ ...entry, state: 'downloaded' }] };
+  ui.reply({ ...installed, activeDownload: { ...download.params, ...receipt.result } });
+  ui.emit(verify);
+  await ui.settle();
+  expect(ui.card(title).textContent).toContain('Проверка');
+  ui.action('Отменить').click();
+  await ui.settle();
+  ui.reply({ ...receipt.result, accepted: true });
+  ui.emit({ ...verify, event: 'stopped' });
+  await ui.settle();
+  ui.reply(installed);
+  await ui.settle();
+  expect(ui.card(title).textContent).toContain('Подключение отменено');
+  expect(ui.card(title).textContent).toContain(directory);
+  ui.tab('Тестовый режим');
+  await ui.settle();
+  ui.tab('Модели');
+  await ui.settle();
+  ui.reply({ models: [{ ...entry, state: 'damaged' }] });
+  await ui.settle();
+  expect(ui.card(title).textContent).toContain(directory);
+  expect(ui.card(title).textContent).toContain('укажите путь к файлам заново');
+  expect(ui.commands.map(c => c.method)).toEqual(['hello', 'recent', 'models', 'stop', 'models', 'models']);
+});
+
+// @verifies REQ-MDL-011
+it.each(['available', 'damaged'])('не предлагает повторить проверку через сеть после восстановления: %s', async state => {
+  const ui = await open();
+  const result = { models: [{ ...model, state }] };
+  const action = state === 'damaged' ? 'Скачать заново' : 'Скачать';
+  for (const event of ['stopped', 'failed']) {
+    const runId = `restored-${event}`;
+    ui.reply({ ...result, activeDownload: { ...download.params, runId } });
+    ui.emit({ ...verify, runId });
+    await ui.settle();
+    expect(ui.card(title).textContent).toContain('Проверка');
+    ui.emit({ ...downloaded, runId, event, error: failure });
+    await ui.settle();
+    ui.reply(result);
+    await ui.settle();
+    expect(ui.card(title).textContent).toContain(event === 'stopped' ? 'Операция отменена' : failure.message);
+    expect(ui.card(title).textContent).not.toContain('Загрузка отменена');
+    expect(ui.action('Повторить')).toBeNull();
+    expect(ui.action(action).disabled).toBe(false);
+    expect(ui.commands.some(command => command.method === 'download')).toBe(false);
+    if (event === 'stopped') {
+      ui.tab('Тестовый режим');
+      await ui.settle();
+      ui.tab('Модели');
+      await ui.settle();
+    }
+  }
+});
+
 // @verifies REQ-CAST-001
 it('показывает состав комплекта лиц, прогресс и отмену отдельно от речи и монтажа', async () => {
   const ui = await open();
@@ -270,6 +399,7 @@ it('после восстановления отменяет загрузку, �
   const params = { bundleId: giga.bundleId, revision: giga.revision };
   const damaged = { ...all, speechModels: [whisper, { ...giga, state: 'damaged' }] };
   ui.reply({ ...damaged, activeDownload: { ...params, ...receipt.result } });
+  ui.emit(progress);
   await ui.settle();
   ui.action('Отменить', giga.title).click();
   await ui.settle();
@@ -320,7 +450,7 @@ it('при открытии из проекта читает общую уста
   };
   const original = structuredClone(project.analysis);
   const ui = await open(project);
-  expect(ui.commands.at(-1)!.params).toEqual({});
+  expect(ui.commands.at(-1)!.params).toEqual({ locations: true });
   const installed = { ...whisper, state: 'downloaded' };
   ui.reply({ ...all, speechModels: [installed, giga] });
   await ui.settle();

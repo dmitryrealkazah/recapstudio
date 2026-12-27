@@ -24,6 +24,14 @@ summary, .accent { color: #93dcff; }
 summary:hover { color: #d3f3ff; }
 summary:focus-visible, button:focus-visible { outline: 2px solid #93dcff; outline-offset: 3px; }
 .actions { flex-direction: column; }
+.folder { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin: .5rem 0; }
+.existing { grid-column: 1 / -1; }
+.folder label { flex: 1 1 14rem; min-width: 0; }
+.folder input {
+  display: block; box-sizing: border-box; width: 100%; margin-top: .25rem;
+  padding: .5rem; border: 1px solid #607890; border-radius: .55rem;
+  font: inherit; background: #101721; color: #eef3fa;
+}
 .success { color: #91e5c4; }
 .warning, [role=alert] { color: #ffb1ab; }
 article p { margin: 0; grid-column: 1 / -1; }

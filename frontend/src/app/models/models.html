@@ -14,8 +14,10 @@
     <p>{{ group.hint }}</p>
     @for (model of group.cards; track model.key) {
       @let run = active(model);
+      @let pathsForCard = paths()[model.key] ?? {};
+      @let locked = !!attempt() || choosing() || loading() || !!catalogError() || !!disconnected();
       @let outcome = outcomes()[model.key];
-      @let failure = outcome === 'cancelled' ? '' : outcome?.error;
+      @let failure = outcome?.error;
       <article [class.active]="run" [attr.aria-label]="model.title">
         <div>
           <h3>{{ model.title }}</h3>
@@ -30,6 +32,25 @@
               <div class="file"><code>{{ file.filename }}</code><span>{{ size(file.sizeBytes) }}</span></div>
             }
           </details>
+          @if (model.directory && (model.state === 'downloaded' || model.directory !== target(model))) {
+            <div>Папка комплекта: <code>{{ model.directory }}</code></div>
+          }
+          @if (model.state !== 'downloaded') {
+            @if (model.directory && model.directory !== model.defaultDirectory) {
+              <span class="warning">Проверьте доступ к папке или укажите путь к файлам заново.</span>
+            }
+            <div class="folder">
+              <label>Папка скачивания
+                <input #destination [value]="pathsForCard.destination ?? ''" placeholder="По умолчанию"
+                  [disabled]="locked" (input)="edit(model.key, 'destination', destination.value)" />
+              </label>
+              @if (picker) {
+                <button class="secondary" [disabled]="locked" (click)="pick(model.key, 'destination')"
+                  [attr.aria-label]="'Выбрать папку скачивания ' + model.title">Выбрать…</button>
+              }
+            </div>
+            <div>Скачать в: <code>{{ target(model) }}</code></div>
+          }
         </div>
         <div class="actions">
           @if (run) {
@@ -44,20 +65,36 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>
               Файлы проверены
             </span>
+            @if (outcome && !failure) { <span role="status">Подключение отменено</span> }
           } @else if (!disconnected()) {
             @let damaged = model.state === 'damaged';
-            @let action = failure ? 'Повторить' : damaged ? 'Скачать заново' : 'Скачать';
+            @let action = failure && outcome?.operation === 'destination' ? 'Повторить' :
+              damaged ? 'Скачать заново' : 'Скачать';
             <span role="status" [class.warning]="damaged || failure">
-              {{ failure ? 'Ошибка' : outcome === 'cancelled' ? 'Загрузка отменена' :
+              {{ failure ? 'Ошибка' : outcome ? (outcome.operation === 'existing' ? 'Подключение отменено' :
+                outcome.operation === 'destination' ? 'Загрузка отменена' : 'Операция отменена') :
                 damaged ? 'Файлы повреждены' : 'Не скачано' }}
             </span>
-            <button [disabled]="!!attempt() || loading() || !!catalogError()"
+            <button [disabled]="locked"
               [attr.aria-label]="action + ' ' + model.title" (click)="download(model)">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
               {{ action }}
             </button>
           }
         </div>
+        <div class="folder existing">
+          <label>Папка с готовыми файлами
+            <input #existing placeholder="Полный путь" [value]="pathsForCard.existing ?? ''"
+              [disabled]="locked" (input)="edit(model.key, 'existing', existing.value)" />
+          </label>
+          @if (picker) {
+            <button class="secondary" [disabled]="locked" (click)="pick(model.key, 'existing')"
+              [attr.aria-label]="'Выбрать готовый комплект ' + model.title">Выбрать…</button>
+          }
+          <button [disabled]="locked || !pathsForCard.existing?.trim()"
+            [attr.aria-label]="'Подключить ' + model.title" (click)="download(model, 'existing')">Подключить</button>
+        </div>
+        @if (pathsForCard.error) { <p role="alert">{{ pathsForCard.error }}</p> }
         @if (run?.progress; as step) {
           @if (step.total && step.current !== undefined) {
             <div class="progress">
@@ -77,6 +114,6 @@
   }
   <footer>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h8l2 2h10v13H2ZM2 10h20"/></svg>
-    Общая папка для всех проектов: <code>%LOCALAPPDATA%\RecapStudio\models</code>
+    Папка по умолчанию: <code>%LOCALAPPDATA%\RecapStudio\models</code>
   </footer>
 </section>
