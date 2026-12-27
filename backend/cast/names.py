@@ -236,6 +236,48 @@ def _resolve(
     return result
 
 
+# @requirement REQ-CAST-009
+def _review_exchanges(
+    result: dict[str, Json],
+    segments: list[Segment],
+    exchanges: dict[int, list[Json]],
+    seen: dict[int, dict[str, tuple[str, str]]],
+) -> None:
+    """Добавляем подсказки после разрешения конфликтов, не как назначения."""
+    attributed = {
+        row["segmentId"] for group in result.values() for row in group["evidence"]
+    }
+    for start, rows in exchanges.items():
+        scene = range(start, start + 4)
+        people = {p for j in scene for p in seen.get(j, {})}
+        if len(people) != 2:
+            continue
+        for i, row in enumerate(rows, start + 1):
+            if row["segmentId"] in attributed:
+                continue
+            for p in people:
+                nearest = min(
+                    (j for j in scene if p in seen.get(j, {})), key=lambda j: abs(j - i)
+                )
+                frame, jpeg = seen[nearest][p]
+                result[p]["evidence"].append(
+                    {
+                        "name": row["name"],
+                        "segmentId": row["segmentId"],
+                        "text": segments[i]["text"],
+                        "timeMs": segments[i]["startMs"],
+                        "frameId": frame,
+                        "jpeg": jpeg,
+                        "speaker": "",
+                        "addressee": "",
+                        "subject": "",
+                        "reason": "Знакомство двух участников. Неизвестно, кому "
+                        "принадлежит имя. Кадр из сцены для ручной проверки.",
+                        "conflict": False,
+                    }
+                )
+
+
 def identify(
     project: ProjectFile,
     speech: Transcript,
@@ -279,6 +321,20 @@ def identify(
             for row in name_model.select(server, stop, segments, start, start + batch):
                 candidates[index[row["segmentId"]]].append(row)
             advance()
+        exchanges = {}
+        for start in range(len(segments) - 3):
+            rows = name_model.exchange(segments[start : start + 4])
+            if not rows or any(
+                j + 1 not in _near(segments, j) for j in range(start, start + 3)
+            ):
+                continue
+            exchanges[start] = rows
+            for i, row in enumerate(rows, start + 1):
+                if not any(
+                    c["name"].casefold() == row["name"].casefold()
+                    for c in candidates[i]
+                ):
+                    candidates[i].append(row)
         if candidates:
             video = admit(project, stop)
             film = project.draft.film
@@ -304,6 +360,9 @@ def identify(
                     thumbs.setdefault(f, {})[p] = face["jpeg"]
             positions = sorted(boxes)
             times = [_time_ms(video, f) for f in positions]
+            seen: dict[int, dict[str, tuple[str, str]]] = {
+                j: {} for start in exchanges for j in range(start, start + 4)
+            }
             story = Dialogue(
                 dialogueId="", transcriptId=speech["transcriptId"], events=[], lines=[]
             )
@@ -318,6 +377,11 @@ def identify(
                     part = positions[
                         bisect_left(times, start_ms) : bisect_left(times, end_ms)
                     ]
+                    # Для состава знакомства важны и лица между кадрами модели.
+                    if i in seen:
+                        for f in part:
+                            for p, jpeg in thumbs[f].items():
+                                seen[i].setdefault(p, (f"f{f}", jpeg))
                     if part:
                         for f in (part[len(part) // 4], part[3 * len(part) // 4]):
                             selected[f] = i
@@ -381,6 +445,7 @@ def identify(
                 return name_model.independent(server, stop, scenes)
 
             result = _resolve(groups, claims, segments, independent)
+            _review_exchanges(result, segments, exchanges, seen)
             _check_film(film, video)
     progress(total, total)
     check()

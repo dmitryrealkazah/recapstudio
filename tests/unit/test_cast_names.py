@@ -186,3 +186,41 @@ def test_repeated_meeting_does_not_hide_independent_address() -> None:
         "s1",
     ]
     assert len(group["evidence"]) == 4
+    meeting = [
+        Segment(segmentId=f"m{i}", text=text, startMs=i * 1000, endMs=i * 1000 + 500)
+        for i, text in enumerate(
+            ["Я забыла представиться.", "Лиза.", "А, Вера.", "Очень приятно, Вера."]
+        )
+    ]
+    other = {"name": "", "evidence": []}
+    names._review_exchanges(
+        {"P1": group, "P2": other},
+        meeting,
+        {0: name_model.exchange(meeting)},
+        {1: {"P1": ("f1", "YWJj")}, 2: {"P2": ("f2", "ZGVm")}},
+    )
+    assert group["name"] == "Вера" and len(group["evidence"]) == 7
+    assert not other["name"] and len(other["evidence"]) == 3
+
+
+# @verifies REQ-CAST-007
+@pytest.mark.parametrize(
+    "index,text",
+    [
+        (0, "Он забыл представиться."),
+        (0, "Кто пропал?"),
+        (1, "Лиза её зовут."),
+        (1, "«Лиза»."),
+        (2, "А кто пропал?"),
+        (3, "Очень приятно, Лиза."),
+    ],
+)
+def test_not_an_exchange(index: int, text: str) -> None:
+    lines = ["Я забыла представиться.", "Лиза.", "А, Вера.", "Очень приятно, Вера."]
+    lines[index] = text
+    assert not name_model.exchange(
+        [
+            Segment(segmentId=f"s{i}", text=t, startMs=i * 1000, endMs=i * 1000 + 500)
+            for i, t in enumerate(lines)
+        ]
+    )

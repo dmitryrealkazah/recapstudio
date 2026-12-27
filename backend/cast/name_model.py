@@ -172,6 +172,30 @@ def literal(text: str, name: str, kind: str) -> bool:
     )
 
 
+# @requirement REQ-CAST-007
+def exchange(scene: list[Segment]) -> list[Json]:
+    """Короткое знакомство: намерение, два имени и повтор второго в обращении."""
+    opening, first, second, greeting = [s["text"].strip(" \t—–-.!…") for s in scene]
+    if not re.fullmatch(r"(?:я\s+)?забыл[а]?\s+представиться", opening, re.IGNORECASE):
+        return []
+    token = r"[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?"
+    reply = re.fullmatch(rf"(?:[Аа],?\s+)?({token})", second)
+    if not re.fullmatch(token, first) or not reply or first == reply[1]:
+        return []
+    if not re.fullmatch(
+        rf"(?:мне\s+)?очень\s+приятно,\s*{reply[1]}", greeting, re.IGNORECASE
+    ):
+        return []
+    rows = []
+    for segment, name, kind in zip(
+        scene[1:], (first, reply[1], reply[1]), ("self", "self", "address"), strict=True
+    ):
+        if not literal(segment["text"], name, kind):
+            return []
+        rows.append({"segmentId": segment["segmentId"], "name": name, "kind": kind})
+    return rows
+
+
 def select(
     server: Server, stop: Event, segments: list[Segment], start: int, end: int
 ) -> list[Json]:

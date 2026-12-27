@@ -175,3 +175,134 @@ def test_two_roles_and_visible_speech(
     assert address["jpeg"] == "Z2hp" and address["speaker"] == "P002"
     assert address["addressee"] == address["subject"] == "P001"
     assert address["timeMs"] == start and address["text"] == "Вера, ты здесь?"
+
+
+# @verifies REQ-CAST-007
+# @verifies REQ-CAST-009
+@pytest.mark.parametrize(
+    "partial, count, between",
+    [
+        (False, 2, False),
+        (True, 2, False),
+        (False, 1, False),
+        (False, 3, False),
+        (False, 2, True),
+        (False, 3, True),
+    ],
+)
+def test_missed_exchange(
+    tmp_path: Path, partial: bool, count: int, between: bool
+) -> None:
+    film = tmp_path / "film.mkv"
+    film.write_bytes(b"film")
+    project = create_project(tmp_path, Draft("Фильм", 5, film))
+    lines = ["Я забыл представиться.", "Борис.", "А, Рита.", "Очень приятно, Рита."]
+    segments = [
+        Segment(segmentId=f"s{i}", startMs=i * 1000, endMs=i * 1000 + 1000, text=text)
+        for i, text in enumerate(lines)
+    ]
+    transcript = Transcript(
+        bundleId="b",
+        revision="r",
+        title="Тест",
+        streamIndex=1,
+        transcriptId="t",
+        segments=segments,
+    )
+    detections = [(25 * i, i) for i in range(1, count + 1)]
+    if between:
+        # На «Борис» модель видит только кадры 25 и 35 с P001.
+        detections = [(25, 1), (30, count), (35, 1), *detections[1:-1]]
+    faces = [
+        {
+            "faceId": f"f{frame}:1",
+            "groupId": f"P{i:03}",
+            "frame": frame,
+            "timeMs": frame * 40,
+            "box": [0.1, 0.1, 0.5, 0.5],
+            "quality": 0.9,
+            "jpeg": ["YWJj", "ZGVm", "Z2hp"][i - 1],
+        }
+        for frame, i in detections
+    ]
+    store.save(project, store.film_key(project), faces, Event(), os.replace)
+    target = Target(
+        baseUrl="http://127.0.0.1:8080/v1", model="qwen4", context=8192, reasoning="off"
+    )
+    video = Mock(pts=list(range(100)))
+    video.film.source.fps = 25
+    video.film.source.time_base = Fraction(1, 25)
+    png = cv2.imencode(".png", np.zeros((200, 200), dtype=np.uint8))[1].tobytes()
+
+    def decode(
+        _: object, positions: list[int], *args: object, **kwargs: object
+    ) -> Iterator[tuple[int, bytes]]:
+        for i in positions:
+            yield i, png
+
+    first = {"segmentId": "s1", "name": "Борис", "kind": "self"}
+    server = Mock()
+
+    def chat(request: dict[str, Any]) -> dict[str, Any]:
+        content = request["messages"][1]["content"]
+        rows = [first] if partial else []
+        if isinstance(content, list):
+            assert sum(c["type"] == "image_url" for c in content) == count
+            if between:
+                assert "f30" not in [
+                    json.loads(c["text"])["frameId"]
+                    for c in content[1:]
+                    if c["type"] == "text"
+                ]
+            assert json.loads(content[0]["text"])["candidates"] == [
+                ["s1", "Борис"],
+                ["s2", "Рита"],
+                ["s3", "Рита"],
+            ]
+            rows = [dict(r, frameId="f25", speaker="P001", addressee="") for r in rows]
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"rows": rows})},
+                }
+            ]
+        }
+
+    server.chat.side_effect = chat
+    with (
+        patch.object(names, "connect") as connect,
+        patch.object(names, "admit", return_value=video),
+        patch.object(names, "voices", return_value=[None] * 4),
+        patch.object(names, "decode", decode),
+        patch("backend.generation.speakers._inspect"),
+        patch(
+            "backend.generation.speakers._summaries",
+            return_value=[{"status": "unknown"}] * 4,
+        ),
+        patch.object(names, "_check_film"),
+    ):
+        connect.return_value.__enter__.return_value = server
+        result = names.identify(project, transcript, target, Event(), Mock())
+    assert server.chat.call_count == 2
+    version = store.cast_id(project)
+    assert version
+    store.automate(project, version, os.replace, names=result)
+    catalog = store.catalog(project)
+    assert catalog
+    for group in catalog["groups"]:
+        assert not group["name"] and not group.get("autoName")
+        rows = group.get("evidence", [])
+        if count != 2:
+            assert not rows
+            continue
+        if partial and group["id"] == "P001":
+            assert rows[0]["speaker"] == "P001" and rows[0]["text"] == lines[1]
+            rows = rows[1:]
+        assert [r["text"] for r in rows] == lines[2 if partial else 1 :]
+        for row in rows:
+            assert not (
+                row["speaker"] or row["addressee"] or row["subject"] or row["conflict"]
+            )
+            assert "Неизвестно" in row["reason"]
+            assert row["jpeg"] == group["samples"][0]["jpeg"]
