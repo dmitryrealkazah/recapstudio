@@ -5,6 +5,7 @@ import os
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
+from typing import Literal
 from unittest.mock import Mock, patch
 
 import pytest
@@ -473,6 +474,392 @@ def _saved(quote: str, *rows: Json) -> list[Json]:
         )
     saved: list[Json] = json.loads(json.dumps(memory))["facts"]
     return saved
+
+
+# @verifies REQ-FACT-001
+# @verifies REQ-FACT-006
+def test_full_voice_map_is_private_and_suspicion_survives_a_label() -> None:
+    story, speech = _sources(2)
+    first, second = speech["segments"]
+    first["text"] = "Но вот подозреваю, что ребенок не от меня"
+    second["text"] = "Он понял, что ошибся."
+    label = "SPEAKER_05"
+    hints = {
+        "speakers": [
+            dict(
+                first,
+                voice=label,
+                basis="direct",
+                status="candidate",
+                name="Секрет",
+                faceId="P001",
+                frameIds=["f0"],
+                reason="Совпадает артикуляция",
+            ),
+            dict(
+                second,
+                voice="SPEAKER_07",
+                basis="narrator",
+                status="narrator",
+                faceId="",
+                frameIds=[],
+                name="",
+            ),
+        ]
+    }
+    faces = {0: [{"id": "P001", "name": "Секрет"}]}
+    claim = _claim(
+        "s0",
+        f"{label} подозревает, что ребёнок не от него",
+        kind="suspicion",
+        speaker=label,
+        actor=label,
+        subject="ребенок",
+        action=f"не быть ребёнком {label}",
+    )
+    claim["knownBy"] = [label]
+    with patch("backend.generation.facts.connect") as conn:
+        chat = conn.return_value.__enter__.return_value.chat
+        chat.return_value = _reply(claim)
+        memory = generate_facts(
+            story, speech, None, Event(), Mock(), hints, faces=faces
+        )
+        chat.assert_called_once()
+        payload = json.loads(chat.call_args.args[0]["messages"][1]["content"])
+        assert payload["speech"] == [
+            {**first, "basis": "direct", "narrator": False},
+            {**second, "basis": "narrator", "narrator": True},
+        ]
+        assert "Секрет" not in str(memory) and label not in str(memory)
+        (row,) = memory["facts"]
+        assert row["text"] == first["text"]
+        assert row["kind"] == "suspicion" and row["certainty"] == "uncertain"
+        assert row["roles"]["action"] == "подозревать"
+        assert row["participants"]["actor"]["characterId"] == "P001"
+        assert row["participants"]["actor"]["segmentId"] == "s0"
+        assert row["knowledge"] == [
+            {
+                "kind": "suspicion",
+                "person": "говорящий",
+                "characterId": "P001",
+                "sinceMs": 80,
+            }
+        ]
+        assert row["knownBy"] == ["говорящий"] and not relevant(memory, 1, 79)
+        chat.return_value = _reply({**claim, "knownBy": ["SPEAKER_07"]})
+        with pytest.raises(ServerError, match="неизвестная метка голоса"):
+            generate_facts(story, speech, None, Event(), Mock(), hints, faces=faces)
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "verb,action", [("знаю", "знать"), ("понял", "понять"), ("узнала", "узнать")]
+)
+def test_direct_learning_is_not_confirmation(verb: str, action: str) -> None:
+    quote = f"Я {verb}, что письмо потеряно."
+    labelled = _claim(
+        "s0",
+        f"v1 {verb}, что письмо потеряно.",
+        kind="knowledge",
+        certainty="confirmed",
+        speaker="v1",
+        actor="v1",
+        action="со слов v1",
+    )
+    plain = _claim("s0", quote, kind="knowledge", action=action)
+    for row in _saved(quote, labelled, plain):
+        assert row["text"] == quote and row["certainty"] == "reported"
+        assert row["roles"]["action"] == action and row["knownBy"] == ["Я"]
+        assert row["knowledge"] == [
+            {"kind": "knowledge", "person": "Я", "characterId": "P001", "sinceMs": 80}
+        ]
+
+
+# @verifies REQ-FACT-001
+def test_direct_speech_does_not_authorise_a_foreign_name_or_label() -> None:
+    quote = "Подозреваю, что письмо потеряно."
+    claim = _claim(
+        "s0",
+        "v1 подозревает, что Аркадий потерял письмо.",
+        kind="suspicion",
+        actor="v1",
+        action="подозревать",
+    )
+    (row,) = _saved(quote, claim)
+    assert "Аркадий" not in str(row) and "v1" not in str(row)
+    assert row["kind"] == "uncertain" and not row["knowledge"]
+    with pytest.raises(ServerError, match="метка лица"):
+        _saved(quote, {**claim, "knownBy": ["P002"]})
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Не подозреваю, что он виноват.",
+        "Подозреваю ли я, что он виноват?",
+        "Она сказала: «Подозреваю, что он виноват».",
+        "Он сказал, что я подозреваю, что он виноват.",
+    ],
+)
+def test_suspicion_requires_an_affirmative_statement(quote: str) -> None:
+    claim = _claim(
+        "s0", "v1 подозревает его.", kind="suspicion", actor="v1", action="подозревать"
+    )
+    (row,) = _saved(quote, claim)
+    assert row["kind"] == "uncertain" and not row["knowledge"]
+    assert not row["participants"]["actor"]["characterId"]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Я не знаю, что он сделал.",
+        "Я знаю, что он сделал?",
+        "Я знаю ли, что он сделал?",
+        "Он сказал, что я знаю, что он сделал.",
+        "«Я знаю, что он сделал».",
+        "Она говорит: я знаю, что он сделал.",
+    ],
+)
+def test_unsafe_first_person_cannot_supply_a_knower(quote: str) -> None:
+    labelled = _claim("s0", "v1 знает ответ.", kind="knowledge", action="знать")
+    plain = _claim("s0", quote, kind="knowledge", actor="я", action="знать")
+    plain["knownBy"] = ["я"]
+    for row in _saved(quote, labelled, plain):
+        assert not row["knowledge"] and not row["knownBy"]
+        assert not row["participants"]["actor"]["characterId"]
+
+
+# @verifies REQ-FACT-006
+def test_profile_cannot_supply_first_person_identity() -> None:
+    story, speech = _sources(1)
+    seg = speech["segments"][0]
+    seg["text"] = "Я подозреваю, что это ошибка."
+    story["events"][0]["speakers"] = [
+        SpeechSource(
+            **seg,
+            basis="profile",
+            faceId="P001",
+            frameIds=[],
+            name="",
+            reason="По голосу",
+        )
+    ]
+    claim = _claim("s0", seg["text"], kind="suspicion", actor="Я", action="подозревать")
+    claim["knownBy"] = ["Я"]
+    with patch("backend.generation.facts.connect") as conn:
+        conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
+        (row,) = generate_facts(
+            story,
+            speech,
+            None,
+            Event(),
+            Mock(),
+            faces={0: [{"id": "P001", "name": ""}]},
+        )["facts"]
+    assert row["participants"]["speaker"]["basis"] == "profile"
+    assert not row["knowledge"] and not row["participants"]["actor"]["characterId"]
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-006
+@pytest.mark.parametrize(
+    "report,basis,identified",
+    [
+        ("Теперь я знаю, что ты ушёл.", "direct", True),
+        ("Я узнал, что ты ушёл.", "direct", True),
+        ("Я узнал, что ты ушёл.", "profile", False),
+        ("Я не знаю, что ты сделал.", "direct", False),
+        ("Я узнал, что ты ушёл?", "direct", False),
+        ("Он сказал: «Я узнал, что ты ушёл».", "direct", False),
+    ],
+)
+def test_each_first_person_belongs_to_its_own_phrase(
+    report: str, basis: Literal["direct", "profile"], identified: bool
+) -> None:
+    story, speech = _sources(2)
+    first, second = speech["segments"]
+    first["text"], second["text"] = "Я ушёл.", report
+    event = story["events"][0]
+    event["segmentIds"] = ["s0", "s1"]
+    event["speakers"] = [
+        SpeechSource(
+            **first, basis="direct", faceId="P001", name="", reason="", frameIds=["f0"]
+        ),
+        SpeechSource(
+            **second,
+            basis=basis,
+            faceId="P002",
+            name="",
+            reason="",
+            frameIds=["f1"] if basis == "direct" else [],
+        ),
+    ]
+    faces = {0: [{"id": "P001", "name": ""}], 1: [{"id": "P002", "name": ""}]}
+    claim = _claim("s1", report, kind="knowledge", actor="Я", action="уйти")
+    claim["segmentIds"] = ["s0", "s1"]
+    claim["evidence"]["actor"] = "s0"
+    claim["knownBy"] = ["я"]
+    with patch("backend.generation.facts.connect") as conn:
+        conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
+        (row,) = generate_facts(story, speech, None, Event(), Mock(), faces=faces)[
+            "facts"
+        ]
+    assert row["roles"]["actor"] == "Я" and row["roles"]["action"] == "уйти"
+    assert row["participants"]["actor"]["characterId"] == "P001"
+    assert row["participants"]["actor"]["segmentId"] == "s0"
+    if identified:
+        assert row["kind"] == "knowledge"
+        assert row["knowledge"] == [
+            {"characterId": "P002", "person": "я", "kind": "knowledge", "sinceMs": 180}
+        ]
+    else:
+        assert not row["knowledge"]
+
+
+# @verifies REQ-FACT-006
+@pytest.mark.parametrize(
+    "role,value,text",
+    [
+        ("actor", "я", "Он понял, что я угрожал отцу."),
+        ("subject", "я", "Я отец."),
+        ("subject", "отец", "Я отец."),
+    ],
+)
+def test_profile_remains_only_a_speaker_hint(role: str, value: str, text: str) -> None:
+    story, speech = _sources(1)
+    seg = speech["segments"][0]
+    seg["text"] = text
+    story["events"][0]["speakers"] = [
+        SpeechSource(
+            **seg, basis="profile", faceId="P001", name="", reason="", frameIds=[]
+        )
+    ]
+    claim = _claim(
+        "s0",
+        text,
+        kind="knowledge",
+        action="угрожать" if role == "actor" else "быть",
+        **{role: value},
+    )
+    with patch("backend.generation.facts.connect") as conn:
+        conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
+        (row,) = generate_facts(
+            story,
+            speech,
+            None,
+            Event(),
+            Mock(),
+            faces={0: [{"id": "P001", "name": ""}]},
+        )["facts"]
+    assert row["participants"]["speaker"]["basis"] == "profile"
+    assert row["participants"]["speaker"]["characterId"] == "P001"
+    assert row["participants"][role]["basis"] == "unknown"
+    assert not row["participants"][role]["characterId"] and not row["knowledge"]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "source,embedded,actor,expected",
+    [
+        ("Алла угрожала отцу.", "Алла угрожала отцу", "Алла", "P003"),
+        ("Алла позвонила отцу.", "Алла угрожала отцу", "Алла", ""),
+        ("Алла угрожала отцу.", "Алла позвонила отцу", "Алла", ""),
+        ("Я угрожал отцу.", "я угрожал отцу", "Я", ""),
+    ],
+)
+def test_embedded_actor_needs_the_same_named_action(
+    source: str, embedded: str, actor: str, expected: str
+) -> None:
+    story, speech = _sources(2)
+    first, second = speech["segments"]
+    first["text"] = source
+    second["text"] = f"Он понял, что {embedded}."
+    hints = {
+        "speakers": [
+            dict(
+                seg,
+                basis="direct",
+                faceId=f"P00{i + 1}",
+                frameIds=[f"f{i}"],
+                voice=f"v{i + 1}",
+            )
+            for i, seg in enumerate(speech["segments"])
+        ]
+    }
+    faces = {
+        0: [{"id": "P001", "name": ""}, {"id": "P003", "name": "Алла"}],
+        1: [{"id": "P002", "name": ""}],
+    }
+    claim = _claim(
+        "s1", second["text"], kind="knowledge", actor=actor, action="угрожать"
+    )
+    claim["segmentIds"] = ["s0", "s1"]
+    claim["evidence"]["actor"] = "s0"
+    with patch("backend.generation.facts.connect") as conn:
+        conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
+        (row,) = generate_facts(
+            story, speech, None, Event(), Mock(), hints, faces=faces
+        )["facts"]
+    assert row["kind"] == "knowledge" and not row["knowledge"] and not row["knownBy"]
+    person = row["participants"]["actor"]
+    assert person["characterId"] == expected
+    if expected:
+        assert person["segmentId"] == "s0" and person["basis"] == "phrase"
+        assert row["roles"]["actor"] == actor and row["roles"]["action"] == "угрожать"
+    else:
+        assert not row["roles"]["actor"]
+
+
+# @verifies REQ-FACT-003
+def test_unknown_knower_does_not_erase_embedded_actor() -> None:
+    quote = "Он понял, что Алла угрожала отцу."
+    claim = _claim("s0", quote, kind="knowledge", actor="Алла", action="угрожать")
+    (row,) = _saved(quote, claim)
+    assert row["kind"] == "knowledge" and not row["knowledge"]
+    assert row["roles"]["actor"] == "Алла" and row["roles"]["action"] == "угрожать"
+    assert row["participants"]["actor"]["characterId"] == "P003"
+
+
+# @verifies REQ-FACT-003
+def test_narration_does_not_assign_learning_to_a_neighbour() -> None:
+    story, speech = _sources(2)
+    first, second = speech["segments"]
+    first["text"] = "Это Борис."
+    second["text"] = "Он понял, что ошибся."
+    hints = {
+        "speakers": [
+            dict(first, basis="direct", voice="v1", faceId="P001", frameIds=["f0"]),
+            dict(second, basis="narrator", voice="v2", faceId="", frameIds=[]),
+        ]
+    }
+    claim = _claim(
+        "s1",
+        "Борис понял, что ошибся.",
+        kind="knowledge",
+        actor="Борис",
+        action="понять",
+    )
+    claim["segmentIds"] = ["s0", "s1"]
+    claim["evidence"]["actor"] = "s0"
+    claim["knownBy"] = ["Борис"]
+    with patch("backend.generation.facts.connect") as conn:
+        conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
+        (row,) = generate_facts(
+            story,
+            speech,
+            None,
+            Event(),
+            Mock(),
+            hints,
+            faces={0: [{"id": "P001", "name": "Борис"}]},
+        )["facts"]
+    assert row["text"] == second["text"] and row["kind"] == "knowledge"
+    assert row["roles"]["action"] == "понять" and not row["roles"]["actor"]
+    assert not row["participants"]["actor"]["characterId"]
+    assert "Борис" not in str(row) and not row["knowledge"] and not row["knownBy"]
 
 
 # @verifies REQ-FACT-003

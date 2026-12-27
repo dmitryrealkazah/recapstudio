@@ -34,8 +34,8 @@ _SYSTEM = """Извлеки проверяемые утверждения из s
 подозрение, knowledge — узнавание, motive — мотив, plan — намерение, uncertain — неясно.
 В roles: speaker — кто говорит, addressee — к кому, actor — исполнитель, subject — о ком или чём,
 action — действие в инфинитиве, state — состояние. Различай рассказчика и участника. Обращение
-не называет говорящего. voice и narrator — гипотезы о голосе и рассказчике, не доказательство личности.
-Не копируй значения voice в ответ. Если известен только номер голоса, оставь speaker пустым.
+не называет говорящего. basis=direct — совпадение речи и артикуляции только в этой фразе.
+profile, narrator и voice — гипотезы, не имена. Не копируй метки и номера в ответ.
 Имена только по прямому свидетельству из указанных фраз, без меток и догадок. Начинай text
 со слова из источника или нейтрально («Говорящий», «Собеседник», «Рассказчик»). В roles и knownBy
 копируй имена и местоимения дословно из источников. Неизвестная роль — "".
@@ -51,8 +51,11 @@ action — действие в инфинитиве, state — состояни�
 В диалоге «Ты врач? — Да, я врач» автор вопроса и ответивший различны. Для роли «ты» укажи
 фразу вопроса, для «я» — ответа. Включи обе в segmentIds, только если ответ уже прозвучал.
 Если личность подтверждена представлением, включи его фразу в segmentIds.
-У подозрения knownBy — кто подозревает, не кто знает ответ. Не считай адресата осведомлённым
-без свидетельства. Для каждого нового знания укажи только необходимые фразы."""
+У подозрения knownBy — кто подозревает, не кто знает ответ. «Я подозреваю, что…» —
+suspicion, «Я узнал, что…» — knowledge, knownBy=["Я"] по этой фразе, не по соседней.
+Не превращай прежнюю догадку в знание. При «он понял» без явного имени не переноси имя
+из соседней фразы. Не считай адресата осведомлённым без свидетельства. Для каждого нового
+знания укажи только необходимые фразы."""
 
 
 def _norm(value: str) -> str:
@@ -180,8 +183,8 @@ _NEUTRAL_START = re.compile(
 _VOICE = re.compile(r"\b(?:v|speaker_)\d+\b", re.IGNORECASE)
 
 
-def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) -> None:
-    """Локальное сомнение в имени не требует повторять всё окно."""
+def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) -> bool:
+    """Очищаем ответ; при вымышленном имени не восстанавливаем даже вид факта."""
     words = set(_norm(quote).split())
 
     def supported(value: str) -> bool:
@@ -221,12 +224,14 @@ def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) ->
         if any(label.casefold() not in voice_ids for label in _VOICE.findall(value)):
             raise _InvalidFact("неизвестная метка голоса")
     # Не превращаем догадку в утверждение, даже если модель оставила роли пустыми.
-    if _VOICE.search(row["text"]) or ungrounded(row["text"], prose=True):
+    prose = _VOICE.sub("", row["text"])
+    unsupported = ungrounded(prose, prose=True)
+    if prose != row["text"] or unsupported:
         row["text"] = quote
         row["kind"] = "uncertain"
         row["knownBy"] = []
         row["roles"] = dict.fromkeys(_ROLES, "")
-        return
+        return not unsupported
     row["knownBy"] = [
         name for name in row["knownBy"] if not _VOICE.search(name) and supported(name)
     ]
@@ -237,6 +242,7 @@ def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) ->
             or (key in ("speaker", "addressee", "actor") and not supported(value))
         ):
             row["roles"][key] = ""
+    return True
 
 
 def _parse(
@@ -309,17 +315,18 @@ def _parse(
         for person in (*known, *(roles[key] for key in _PEOPLE)):
             if re.fullmatch(r"[sefpр]\d+", person.strip(), re.IGNORECASE):
                 raise _InvalidFact("идентификатор вместо имени")
-        _ground(
+        claimed_kind = row["kind"]
+        # Номера полных карт не выдаём модели. В старом ответе разрешаем
+        # распознать и убрать только метку самой фразы, не соседнего голоса.
+        anchor = row["evidence"].get("speaker")
+        hint = links.hints.get(anchor, {}) if isinstance(anchor, str) else {}
+        allowed = {hint.get("voice", "").casefold()} if "basis" in hint else voice_ids
+        grounded = _ground(
             row,
             " ".join(sources[key]["text"] for key in ordered),
             candidates,
-            voice_ids,
+            allowed,
         )
-        if (
-            not (row["roles"]["action"] or row["roles"]["state"])
-            and row["kind"] != "uncertain"
-        ):
-            raise _InvalidFact("нет действия или состояния")
         evidence = row.pop("evidence")
         fact = {
             **row,
@@ -330,7 +337,12 @@ def _parse(
                 dict.fromkeys(e for key in ordered for e in links.events.get(key, []))
             ),
         }
-        links.bind(fact, evidence)
+        links.bind(fact, evidence, claimed_kind=claimed_kind if grounded else None)
+        if (
+            not (fact["roles"]["action"] or fact["roles"]["state"])
+            and row["kind"] != "uncertain"
+        ):
+            raise _InvalidFact("нет действия или состояния")
         facts.append(fact)
     return facts
 
@@ -362,9 +374,12 @@ def generate_facts(
         candidates.update(_norm(name).split())
     voices = {
         hint["segmentId"]: {
-            "voice": hint.get("voice", ""),
             "narrator": hint.get("basis", hint.get("status")) == "narrator",
-            **({"basis": hint["basis"]} if "basis" in hint else {}),
+            **(
+                {"basis": hint["basis"]}
+                if "basis" in hint
+                else {"voice": hint.get("voice", "")}
+            ),
         }
         for hint in hints
     }
@@ -404,7 +419,7 @@ def generate_facts(
                         {
                             voices[key]["voice"].casefold()
                             for key in sources
-                            if key in voices
+                            if key in voices and "voice" in voices[key]
                         },
                     )
                     break

@@ -16,6 +16,24 @@ CERTAINTY = ("reported", "admission", "confirmed", "uncertain")
 _FIRST = {"я", "меня", "мне", "мной", "мною"}
 _QUOTED = re.compile(r"""[«»„“”‟‘’‹›"'`:]|[—–]\s*я\b""", re.IGNORECASE)
 _SUBORDINATE = re.compile(r"\b(?:что|чтобы|будто|как)\b", re.IGNORECASE)
+_ACTIONS = {
+    "подозреваю": "подозревать",
+    "знаю": "знать",
+    "узнал": "узнать",
+    "узнала": "узнать",
+    "понял": "понять",
+    "поняла": "понять",
+}
+_SELF_REPORT = re.compile(
+    r"\s*(?:(?:но|а|и)\s+)?(?:вот\s+)?(?:(?:теперь\s+)?(?P<person>я)\s+)?"
+    r"(?P<verb>подозреваю|знаю|узнала?|поняла?)\s*,?\s+что\s+\w[^.?!…;\n]*[.!]?\s*",
+    re.IGNORECASE,
+)
+_NARRATED = re.compile(
+    r"\s*(?:он понял|она поняла)\s*,?\s+(?:что|кто|как|почему|где|когда)\s+"
+    r"(?P<body>\w[^.?!…;\n]*)[.!]?\s*",
+    re.IGNORECASE,
+)
 
 
 class InvalidFact(ValueError):
@@ -347,6 +365,8 @@ class Sources:
         # «Я» относится к автору этой фразы, а не к пересказчику другой.
         word = _words(value)
         if word in _FIRST:
+            if basis != "direct":
+                return unknown
             return {**self._person("speaker", "", key, ids), "quote": value}
         if word in ("ты", "тебя", "тебе", "тобой"):
             # Не считаем следующего говорящего адресатом без явного ответа.
@@ -379,8 +399,13 @@ class Sources:
         gid = self._named(value)
         if not gid:
             # «Я отец» в собственной реплике: имя в каталоге не требуется.
-            if role == "subject" and re.match(
-                rf"(?i)^\s*(?:да,\s*)?я\s+(?:это\s+)?{re.escape(value)}[.!]?\s*$", text
+            if (
+                basis == "direct"
+                and role == "subject"
+                and re.match(
+                    rf"(?i)^\s*(?:да,\s*)?я\s+(?:это\s+)?{re.escape(value)}[.!]?\s*$",
+                    text,
+                )
             ):
                 return {**self._person("speaker", "", key, ids), "quote": value}
             # Без имени в каталоге разрешаем только явное представление самого
@@ -431,9 +456,119 @@ class Sources:
             raise InvalidFact("нет дословной цитаты времени в segmentIds")
         return result
 
+    def _repeated_actor(self, actor: Json, body: str, action: str) -> bool:
+        # Повторённое имя и сказуемое сохраняют опору на исходную фразу.
+        # Два «я» из разных реплик такого соответствия не дают.
+        if actor["basis"] not in ("phrase", "introduction"):
+            return False
+        subject_verb = re.compile(
+            rf"(?<!\w){re.escape(_words(actor['quote']))}\s+(\w+)"
+        )
+        original = self.segments[actor["segmentId"]]["text"]
+        for text in (original, body):
+            pair = subject_verb.search(text.casefold().replace("ё", "е"))
+            if not pair or not _predicate(pair[1], action):
+                return False
+        return True
+
+    # @requirement REQ-FACT-001
+    # @requirement REQ-FACT-006
+    def _mental_statement(
+        self, fact: Json, people: Json, claimed_kind: str, conflict: bool
+    ) -> str | None:
+        """Восстанавливаем только прямо произнесённое, без сведений из ответа модели."""
+        speaker = people["speaker"]
+        key = speaker["segmentId"]
+        if claimed_kind not in (
+            "knowledge",
+            "suspicion",
+        ) or "basis" not in self.hints.get(key, {}):
+            return None
+        text = self.segments[key]["text"]
+        roles = fact["roles"]
+        if (
+            claimed_kind == "knowledge"
+            and not _QUOTED.search(text)
+            and (narrated := _NARRATED.fullmatch(text))
+        ):
+            # Рассказчик не становится героем. Соседнее представление не
+            # разрешает местоимение внутри повествования.
+            fact.update(text=text, kind="knowledge", knownBy=[])
+            # Неизвестен узнавший, а не обязательно исполнитель действия
+            # в придаточном. Оставляем его собственную проверенную опору.
+            roles["speaker"] = ""
+            body = _words(narrated["body"])
+            embedded = _predicate(body, roles["action"])
+            if not embedded:
+                roles["action"] = "понять"
+            if not _contains(body, roles["state"]):
+                roles["state"] = ""
+            for role in ("actor", "subject", "addressee"):
+                if (
+                    role == "actor"
+                    and embedded
+                    and people[role]["segmentId"] != key
+                    and self._repeated_actor(
+                        people[role], narrated["body"], roles["action"]
+                    )
+                ):
+                    continue
+                if (
+                    people[role]["segmentId"] != key
+                    or not _contains(body, roles[role])
+                    or (role == "actor" and not embedded)
+                ):
+                    roles[role] = ""
+                    people[role] = self._person(role, "", key, fact["segmentIds"])
+            return "reported"
+        match = _SELF_REPORT.fullmatch(text)
+        if not match or _QUOTED.search(text) or speaker["basis"] != "direct":
+            # Не допустить и обратного пути через предложенные моделью «я»
+            # в knownBy и actor при вопросе, отрицании или пересказе.
+            unsafe = (
+                speaker["basis"] != "direct"
+                or _QUOTED.search(text)
+                or re.search(r"(?i)\?|\b(?:что|ли|не)\b", text)
+            )
+            local_actor = (
+                people["actor"]["segmentId"] == key and _words(roles["actor"]) in _FIRST
+            )
+            if (
+                unsafe
+                and _ACTIONS.keys() & set(_words(text).split())
+                and (
+                    any(_words(value) in _FIRST for value in fact["knownBy"])
+                    or local_actor
+                )
+            ):
+                if local_actor:
+                    roles["actor"] = ""
+                    people["actor"] = self._person("actor", "", key, fact["segmentIds"])
+                fact.update(text=text, kind="uncertain", knownBy=[])
+                return "uncertain"
+            return None
+        if conflict or len(fact["segmentIds"]) != 1:
+            return None
+        verb = match["verb"].casefold()
+        if not match["person"] and verb != "подозреваю":
+            return None
+        if (verb == "подозреваю") != (claimed_kind == "suspicion"):
+            fact.update(text=text, kind="uncertain", knownBy=[])
+            return "uncertain"
+        person = match["person"] or "говорящий"
+        fact.update(text=text, kind=claimed_kind, knownBy=[person])
+        roles["speaker"] = person
+        # У уже разобранного вложенного действия свой исполнитель.
+        if not roles["actor"] or _words(roles["actor"]) == "я":
+            roles.update(actor=person, action=_ACTIONS[verb])
+            people["actor"] = {**speaker, "quote": match["verb"]}
+        return "uncertain" if claimed_kind == "suspicion" else "reported"
+
     # @requirement REQ-FACT-001
     # @requirement REQ-FACT-003
-    def bind(self, fact: Json, evidence: Json) -> None:
+    def bind(
+        self, fact: Json, evidence: Json, *, claimed_kind: str | None = None
+    ) -> None:
         ids = fact["segmentIds"]
         if evidence.keys() != {*PEOPLE, "time", "certainty"} or any(
             not isinstance(v, str) for v in evidence.values()
@@ -501,28 +636,37 @@ class Sources:
         ):
             roles["speaker"] = ""
             conflict = True
-        if conflict or any(
-            _quoted_first(value, self.segments[s]["text"])
-            for value in fact["knownBy"]
-            for s in ids
-        ):
+        conflict = conflict or any(
+            _quoted_first(value, text) for value in fact["knownBy"]
+        )
+        if conflict:
             fact["text"] = " ".join(self.segments[s]["text"] for s in ids)
             fact["kind"] = certainty = "uncertain"
             fact["knownBy"] = []
+        if claimed_kind:
+            certainty = (
+                self._mental_statement(fact, people, claimed_kind, conflict)
+                or certainty
+            )
         knowledge = []
         for value in dict.fromkeys(fact["knownBy"]):
-            matches = {
-                p["characterId"]
-                for role, p in people.items()
-                if p["basis"] not in ("profile", "unknown", "narrator")
-                and _words(roles[role]) == _words(value)
-            }
-            if (
-                _words(value) == "я"
-                and speaker["basis"] == "direct"
-                and _contains(self.segments[key]["text"], value)
-            ):
-                matches.add(speaker["characterId"])
+            # «Я» в knownBy относится только к сообщающей реплике, а не
+            # к одноимённой роли из другого свидетельства этого факта.
+            if _words(value) in _FIRST:
+                matches = set()
+                if (
+                    speaker["basis"] == "direct"
+                    and _contains(text, value)
+                    and not _quoted_first(value, text)
+                ):
+                    matches.add(speaker["characterId"])
+            else:
+                matches = {
+                    p["characterId"]
+                    for role, p in people.items()
+                    if p["basis"] not in ("profile", "unknown", "narrator")
+                    and _words(roles[role]) == _words(value)
+                }
             knowledge.append(
                 {
                     "person": value,
