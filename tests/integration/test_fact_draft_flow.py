@@ -42,7 +42,8 @@ def _answer(name: str, data: Json) -> Json:
         }
     if name == "boundaries":
         return {"ends": [data["scenes"][-1][0]]}
-    return {"text": data["facts"][0]["text"] if data["facts"] else "Стемнело."}
+    text = data["facts"][0]["text"] if data["facts"] else "Стемнело."
+    return {"text": text.rstrip(".") + "."}
 
 
 def _request(body: Json) -> tuple[str, Json]:
@@ -145,6 +146,8 @@ def test_time_order_and_knowledge_survive_merging_and_unlinked_tail() -> None:
         if at == 180 and name == "plan":
             assert data["events"][1]["text"] == "Вечер."
             assert data["speech"][0]["text"] == "Фраза 1"
+        if at == 205 and name in ("plan", "recap"):
+            answer["text"] = "Лиза тоже заподозрила неладное."
         return _reply(answer)
 
     with patch(
@@ -503,6 +506,201 @@ def test_model_cannot_select_nonexistent_scene_or_skip_the_tail(stage: str) -> N
 
 
 # @verifies REQ-FACT-008
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize("stage", ["plan", "recap"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "length",
+        "extra",
+        "repeat",
+        "oversize",
+        "unfinished",
+        "foreign",
+        "id",
+        "invalid_json",
+    ],
+)
+def test_short_passage_after_long_appendix_keeps_sources(
+    stage: str, fault: str
+) -> None:
+    story, speech, _, memory = _inputs(6)
+    for f in memory["facts"][:5]:
+        f["kind"] = "suspicion"
+        f["text"] += "."
+    memory["facts"][4]["text"] = "Анна лишь подозревала обман."
+    last = memory["facts"][5]
+    last.update(
+        kind="knowledge",
+        text="Иван признался в обмане.",
+        roles={"speaker": "Иван", "addressee": "Анна"},
+        participants={
+            "speaker": {"characterId": "P004", "basis": "direct", "segmentId": "s6"}
+        },
+    )
+    speech["segments"][5]["text"] = "Да, я солгал."
+    original = deepcopy(memory)
+    previous = memory["facts"][4]["text"]
+    appendix = (
+        "\n\nПлан: "
+        + "Перечень движений. " * 670
+        + "\n\nThreads: история\nLinks: продолжение"
+    )
+    requests = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        row = _answer(name, data)
+        if name not in ("plan", "recap"):
+            return _reply(row)
+        system, raw = [m["content"] for m in body["messages"]]
+        assert system.endswith("без приложений.") and '{"text":' in system
+        assert "Threads:" not in raw and "Перечень движений" not in raw
+        if data["throughMs"] == 580:
+            assert "признался" not in raw and "солгал" not in raw
+            return _reply({"text": previous + appendix})
+        if name != stage or data["throughMs"] != 680:
+            return _reply(row)
+        requests.append(data)
+        assert data["facts"] == [last] and data["speech"] == [speech["segments"][5]]
+        if len(requests) > 1:
+            assert data == {**requests[0], "previous": None}
+            return _reply(row)
+        assert data["previous"] == previous
+        bad = "Неверный ответ."
+        if fault == "length":
+            reply = _reply({"text": bad + appendix})
+            reply["choices"][0]["finish_reason"] = "length"
+            return reply
+        if fault == "invalid_json":
+            reply = _reply({"text": bad + appendix})
+            reply["choices"][0]["message"]["content"] += '{"text":"Чужой ответ."}'
+            return reply
+        if fault == "extra":
+            return _reply({"text": bad, "links": []})
+        return _reply(
+            {
+                "text": {
+                    "repeat": previous,
+                    "oversize": "Слишком много деталей, " * 1200 + "конец.",
+                    "unfinished": "Незаконченная мысль" + appendix,
+                    "foreign": bad + appendix + " " + OTHER,
+                    "id": bad + appendix + " fact999",
+                }[fault]
+            }
+        )
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        result = generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+    assert len(requests) == 2
+    for key in ("plan", "recap"):
+        assert [p["text"] for p in result[key]] == [f["text"] for f in memory["facts"]]
+        assert result[key][-1]["factIds"] == ["f6"]
+    assert result["facts"] == original["facts"]
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("stage", ["plan", "recap"])
+@pytest.mark.parametrize(
+    "fault",
+    ["length", "multiline", "sentences", "header", "literal", "permanent", "cancel"],
+)
+def test_passage_retries_bounded_without_truncating_stage(
+    stage: str, fault: str
+) -> None:
+    story, speech, _, memory = _inputs(1)
+    stop = Event()
+    calls = 0
+
+    def chat(body: Json) -> Json:
+        nonlocal calls
+        name, data = _request(body)
+        if name != stage:
+            return _reply(_answer(name, data))
+        calls += 1
+        if fault == "cancel" and calls == 2:
+            stop.set()
+        if fault == "length" and calls == 3:
+            return _reply({"text": "У неё был план: найти письмо."})
+        text = {
+            "multiline": "Анна ушла.\n\nИван остался.",
+            "sentences": "Анна ушла. Иван остался."
+            + (" Макс ответил." if stage == "recap" else ""),
+            "header": "План: Анна ушла.",
+            "literal": r"Анна ушла.\n\nПлан: уход.\n\nThreads: уход.",
+        }.get(fault, "Анна ушла.")
+        reply = _reply({"text": text})
+        if fault in ("length", "permanent", "cancel"):
+            reply["choices"][0]["finish_reason"] = "length"
+        return reply
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        if fault == "length":
+            result = generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+            assert result[stage][0]["text"] == "У неё был план: найти письмо."
+        else:
+            with pytest.raises(Cancelled if fault == "cancel" else ServerError):
+                generate_draft(story, speech, memory, {}, stop, Mock(), VERSION)
+    assert calls == (2 if fault == "cancel" else 3)
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize(
+    ("stage", "fault"),
+    [
+        ("recap", "overlap"),
+        ("plan", "unfinished"),
+        ("recap", "unfinished"),
+        ("plan", "limit"),
+        ("recap", "limit"),
+    ],
+)
+def test_passage_rewrites_overlap_or_unfinished_stop(stage: str, fault: str) -> None:
+    story, speech, _, memory = _inputs()
+    previous = "Анна нашла письмо. Она заподозрила обман."
+    memory["facts"][0].update(kind="suspicion", text="Анна заподозрила обман.")
+    memory["facts"][1].update(kind="knowledge", text="Иван признался.")
+    requests = []
+
+    def chat(body: Json) -> Json:
+        name, data = _request(body)
+        if name != stage:
+            return _reply(_answer(name, data))
+        if data["throughMs"] == 180:
+            return (
+                _reply({"text": previous})
+                if stage == "recap"
+                else _reply(_answer(name, data))
+            )
+        requests.append(data)
+        assert "Закончи предложение точкой" in body["messages"][0]["content"]
+        if len(requests) > 1:
+            assert data == {**requests[0], "previous": None}
+            return _reply({"text": "Иван признался."})
+        if fault == "overlap":
+            assert data["previous"] == previous
+            return _reply({"text": "Она заподозрила обман. Иван признался."})
+        text = "Анна узнала, что"
+        if fault == "limit":
+            schema = body["response_format"]["json_schema"]["schema"]
+            maximum = schema["properties"]["text"]["maxLength"]
+            text = "Анна узнала, что " + ("письмо осталось в доме " * 12)
+            text = text[:maximum]
+        return _reply({"text": text})
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        result = generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+    assert len(requests) == 2
+    assert result[stage][-1]["text"] == "Иван признался."
+
+
+# @verifies REQ-FACT-008
 def test_long_map_reduces_history_but_keeps_originals() -> None:
     story, speech, _, memory = _inputs(333)
     for i, f in enumerate(memory["facts"], 1):
@@ -530,7 +728,7 @@ def test_long_map_reduces_history_but_keeps_originals() -> None:
             assert "fact201" in [f["id"] for f in data["facts"]]
         answer = _answer(name, data)
         if name in ("plan", "recap"):
-            answer["text"] = "Рассказ." * 45
+            answer["text"] = f"Продолжение истории в момент {data['throughMs']}."
         return _reply(answer)
 
     with patch(
@@ -606,7 +804,7 @@ def test_saved_draft_only_for_selected_memory_and_last_paragraph_cancellation(
     reopened = next(insight_commands.records(choice, saved["insightId"]))
     assert reopened["summary"]["memoryId"] == VERSION
     assert reopened["answer"]["facts"] == memory["facts"]
-    assert reopened["answer"]["recap"][0]["text"] == "Свидетельство 1"
+    assert reopened["answer"]["recap"][0]["text"] == "Свидетельство 1."
     key = insight_commands.prefix(choice, False) + saved["insightId"]
     for field in ("links", "eventIds", "throughMs", "factIds", "blockIds"):
         changed = deepcopy(reopened)
@@ -733,7 +931,7 @@ def test_shared_scene_threads_links_and_merged_plan_without_future_text() -> Non
                 assert data["threads"] == [{"sceneIds": [1, 2]}, {"sceneIds": [2]}]
                 assert data["links"] == [{"fromScene": 1, "toScene": 2}]
         else:
-            assert data["previous"] == "Свидетельство 1"
+            assert data["previous"] == "Свидетельство 1."
             if name == "plan":
                 assert data["links"][0]["text"] == "Финальная связь."
         return _reply(_answer(name, data))
@@ -892,7 +1090,7 @@ def test_small_budget_with_two_hundred_scenes_or_one_long_scene(merge: bool) -> 
             assert {"fromScene": 5, "toScene": 80} in data["links"]
             assert {"sceneIds": [5, 80]} in data["threads"]
         if name in ("plan", "recap"):
-            row["text"] = "Вспомнили события прошлого."
+            row["text"] = f"Вспомнили эпизод {data['blockIds'][0]}."
         return _reply(row)
 
     with patch(

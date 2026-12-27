@@ -572,7 +572,7 @@ def test_draft_runs_all_stages_with_timed_memory_on_copies() -> None:
                 }
             )
         assert data["facts"] == [memory["facts"][data["blockIds"][0] - 1]]
-        return _reply({"text": "Разговор дома."})
+        return _reply({"text": data["facts"][0]["text"] + "."})
 
     server = Mock(chat=chat)
     with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
