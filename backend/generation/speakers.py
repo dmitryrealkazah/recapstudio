@@ -134,7 +134,7 @@ def _inspect(
     check: Callable[[], None],
     advance: Callable[[], None],
     *,
-    profiles: bool = False,
+    profile_mask: list[bool] | None = None,
 ) -> list[_Evidence]:
     for event in story["events"] if story is not None else []:
         for ref in event.get("frames", []):
@@ -151,6 +151,7 @@ def _inspect(
     if any(not 0 <= i < len(video.pts) for i in faces):
         raise ValueError("Кадр каталога вне видео.")
     step = max(1, round(video.film.source.fps / 12))
+    profiles = profile_mask is not None
     radius = (7 if profiles else 4) * step
     results = [_Evidence() for _ in segments]
     ends = [s["endMs"] for s in segments]
@@ -170,6 +171,8 @@ def _inspect(
             start, end = segments[k]["startMs"], ends[k]
             if start >= times[-1]:
                 break
+            if profile_mask is not None and not profile_mask[k]:
+                continue
             pairs = [
                 j
                 for j, (left, right) in zip(window[1:], pairwise(times), strict=True)
@@ -179,6 +182,12 @@ def _inspect(
             if len(pairs) >= 2:
                 targets[k] = pairs
         if targets:
+            if profiles:
+                # Для совмещения нужен непрерывный путь от опоры до обеих
+                # границ каждой пары, но не хвосты окна за этими парами.
+                first = min(i, min(p[0] for p in targets.values()) - step)
+                last = max(i, max(p[-1] for p in targets.values()))
+                window = list(range(first, last + 1, step))
             pending.append((i, window, targets))
         else:
             advance()
@@ -250,11 +259,20 @@ def _narrative(text: str) -> bool:
 
 
 def _summaries(
-    segments: list[Segment], groups: list[Voice], evidence: list[_Evidence]
+    segments: list[Segment],
+    groups: list[Voice],
+    evidence: list[_Evidence],
+    *,
+    profile_mask: list[bool] | None = None,
 ) -> list[Json]:
     matches: dict[str, set[str]] = defaultdict(set)
     narration: dict[str, int] = defaultdict(int)
-    for segment, group, item in zip(segments, groups, evidence, strict=True):
+    for i, (segment, group, item) in enumerate(
+        zip(segments, groups, evidence, strict=True)
+    ):
+        # Пропущенная проверка губ не подтверждает закадровую речь.
+        if profile_mask is not None and not profile_mask[i]:
+            continue
         matches[group.label].update(item.moving)
         if (
             group.label

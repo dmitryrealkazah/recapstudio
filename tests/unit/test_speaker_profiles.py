@@ -1,7 +1,11 @@
+from fractions import Fraction
+from unittest.mock import Mock, patch
+
 import numpy as np
+import pytest
 
 from backend.contracts.generation import Segment
-from backend.generation.speaker_profiles import bindings, summaries
+from backend.generation.speaker_profiles import bindings, inspect, summaries
 from backend.generation.speakers import _Evidence, _mouth
 from backend.generation.speakers_audio import Voice
 
@@ -11,6 +15,46 @@ SEGMENTS = [
     Segment(segmentId=f"s{i}", startMs=i * 1000, endMs=(i + 1) * 1000, text="Да.")
     for i in range(4)
 ]
+
+
+# @verifies REQ-FACT-010
+def test_rejected_speech_skips_decode_but_keeps_progress_and_cancellation() -> None:
+    video = Mock(pts=tuple(range(100)))
+    video.film.source.fps = 25
+    video.film.source.time_base = Fraction(1, 25)
+    faces = {12: [{"id": "a"}], 37: [{"id": "b"}]}
+    rejected = [Voice("", ACTIVE, "Возможна смена голоса.")] * len(SEGMENTS)
+    advance = Mock()
+    with patch("backend.generation.speakers.decode") as decode:
+        evidence = inspect(video, faces, SEGMENTS, rejected, Mock(), advance)
+        assert advance.call_count == len(faces)
+        rows = summaries(SEGMENTS, rejected, evidence)
+        assert len(rows) == len(SEGMENTS)
+        assert all(
+            not row["frameIds"] and row["reason"] == rejected[0].reason for row in rows
+        )
+        advance.reset_mock()
+        check = Mock(side_effect=[None, InterruptedError()])
+        with pytest.raises(InterruptedError):
+            inspect(video, faces, SEGMENTS, rejected, check, advance)
+        advance.assert_called_once_with()
+        decode.assert_not_called()
+
+
+# @verifies REQ-FACT-006
+def test_rejected_phrase_does_not_count_toward_narration() -> None:
+    segments: list[Segment] = [
+        {**s, "text": "Тем временем он ушёл."} for s in SEGMENTS[:3]
+    ]
+    evidence = [_Evidence() for _ in segments]
+    groups = [VOICE, VOICE, Voice("v1", frozenset({20}), "Недостаточно речи.")]
+    assert all(
+        row["status"] == "unknown" for row in summaries(segments, groups, evidence)
+    )
+    assert all(
+        row["status"] == "narrator"
+        for row in summaries(segments, [VOICE] * 3, evidence)
+    )
 
 
 # @verifies REQ-FACT-006

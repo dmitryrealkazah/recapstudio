@@ -29,7 +29,14 @@ def inspect(
 ) -> list[_Evidence]:
     """Для проверки имён достаточно кадров полного каталога без хронологии."""
     return _inspect(
-        video, faces, story, segments, groups, check, advance, profiles=True
+        video,
+        faces,
+        story,
+        segments,
+        groups,
+        check,
+        advance,
+        profile_mask=[_usable(group) for group in groups],
     )
 
 
@@ -85,7 +92,8 @@ def bindings(
 def summaries(
     segments: list[Segment], groups: list[Voice], evidence: list[_Evidence]
 ) -> list[Json]:
-    rows = _summaries(segments, groups, evidence)
+    usable = [_usable(group) for group in groups]
+    rows = _summaries(segments, groups, evidence, profile_mask=usable)
     direct, inherited = bindings(segments, groups, evidence)
     names = {face: evidence[i].moving[face] for i, face in direct.items()}
     for i, row in enumerate(rows):
@@ -100,7 +108,7 @@ def summaries(
                 f"По голосовому профилю {groups[i].label}: артикуляция одного героя "
                 "подтверждена в разных фразах, но не в этой."
             )
-        elif not _usable(groups[i]):
+        elif not usable[i]:
             row.update(
                 status="unknown",
                 name="",

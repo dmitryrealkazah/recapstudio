@@ -6,9 +6,11 @@ import numpy as np
 
 from backend.contracts.generation import Dialogue, Segment, Transcript
 from backend.generation import diarization, speaker_profiles
+from backend.generation.speakers_audio import Voice
 from backend.ipc import insight_commands
 from backend.project import Draft, create_project
 from backend.project.admission import admit
+from backend.shots.decode import decode
 from tests.fixtures.vertical import ffmpeg
 from tests.integration import test_scenes_ipc as scenes
 from tests.integration.test_dialogue_ipc import dialogue_client
@@ -135,4 +137,24 @@ def test_two_confirmations_and_offscreen_transfer(tmp_path: Path) -> None:
     assert speaker_profiles.bindings(speech["segments"], groups, evidence) == (
         {0: "p1", 1: "p1"},
         {2: "p1"},
+    )
+
+    # Даже с активными окнами VAD отказ по голосу исключает первую фразу.
+    # Во второй оставляем короткую чистую речь без устойчивой группы.
+    rejected = Voice("", groups[0].active_ms, "Возможны помехи.")
+    short = Voice("", frozenset(range(300, 700, 20)), "", short_speech=True)
+    mixed = [rejected, short, rejected]
+    advance = Mock()
+    with patch("backend.generation.speakers.decode", wraps=decode) as decoder:
+        evidence = speaker_profiles.inspect(
+            admit(project, stop), faces, speech["segments"], mixed, Mock(), advance
+        )
+    decoder.assert_called_once()
+    positions = decoder.call_args.args[1]
+    assert 37 in positions and all(25 <= i < 50 for i in positions)
+    assert advance.call_count == len(faces)
+    assert [item.frames for item in evidence] == [[], ["f37"], []]
+    assert speaker_profiles.bindings(speech["segments"], mixed, evidence) == (
+        {1: "p1"},
+        {},
     )
