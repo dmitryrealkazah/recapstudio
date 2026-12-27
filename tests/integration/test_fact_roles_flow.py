@@ -357,15 +357,97 @@ def test_invalid_event_references_fail_before_inference() -> None:
 
 # @verifies REQ-FACT-001
 @pytest.mark.parametrize(
-    "bad", [{"speaker": ""}, {"subject": "s1"}, {"time": "вчера"}, {"actor": "P001"}]
+    "bad,reason",
+    [
+        ({"speaker": ""}, "ссылка роли в evidence отсутствует в segmentIds"),
+        ({"subject": "s1"}, "ссылка роли в evidence отсутствует в segmentIds"),
+        ({"actor": "P001"}, "ссылка роли в evidence отсутствует в segmentIds"),
+        ({"time": "вчера"}, "нет дословной цитаты времени в segmentIds"),
+        ({"time": "кажет"}, "нет дословной цитаты времени в segmentIds"),
+        ({"time": "чужой текст модели"}, "нет дословной цитаты времени в segmentIds"),
+    ],
 )
-def test_role_needs_an_issued_source(bad: Json) -> None:
+def test_role_needs_an_issued_source(bad: Json, reason: str) -> None:
+    story, speech = _sources(2)
+    speech["segments"][1]["text"] = "Вчера."
     claim = _claim("s0", "Ира", addressee="Ира", action="звать")
     claim["evidence"].update(bad)
     with patch("backend.generation.facts.connect") as conn:
         conn.return_value.__enter__.return_value.chat.return_value = _reply(claim)
-        with pytest.raises(ServerError):
-            generate_facts(*_sources(2), None, Event(), Mock())
+        with pytest.raises(ServerError) as error:
+            generate_facts(story, speech, None, Event(), Mock())
+    assert (
+        str(error.value)
+        == f"Неверный ответ модели при извлечении фактов, фразы 1–1: {reason}."
+    )
+
+
+# @verifies REQ-FACT-001
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "split,quote", [(True, "Всю мою жизнь"), (False, "всю мою жизнь")]
+)
+def test_event_time_keeps_original_case_and_own_source(split: bool, quote: str) -> None:
+    story, speech = _sources(2 if split else 1)
+    first = speech["segments"][0]
+    first["segmentId"] = "s529"
+    first["text"] = "Всю мою жизнь"
+    story["events"][0]["segmentIds"] = ["s529"]
+    if split:
+        speech["segments"][1]["segmentId"] = "s530"
+        speech["segments"][1]["text"] = "Мне считал за идиота"
+    before = deepcopy(speech)
+    speaker = speech["segments"][-1]
+    claim = _claim(speaker["segmentId"], speaker["text"], action="считать", time=quote)
+    claim["segmentIds"] = [s["segmentId"] for s in speech["segments"]]
+    with patch("backend.generation.facts.connect") as conn:
+        chat = conn.return_value.__enter__.return_value.chat
+        chat.return_value = _reply(claim)
+        (row,) = generate_facts(story, speech, None, Event(), Mock())["facts"]
+        chat.assert_called_once()
+    assert speech == before
+    assert row["eventTime"] == {"segmentId": "s529", "text": "Всю мою жизнь"}
+    assert row["participants"]["speaker"]["segmentId"] == speaker["segmentId"]
+    assert row["revealedMs"] == speaker["endMs"]
+
+
+# @verifies REQ-FACT-001
+def test_ambiguous_time_requires_clarification_not_an_arbitrary_source() -> None:
+    story, speech = _sources(2)
+    speech["segments"][0]["text"] = "Вчера он уехал."
+    speech["segments"][1]["text"] = "И я вчера уехал."
+    claim = _claim("s1", "Я уехал.", action="уехать", time="вчера")
+    claim["segmentIds"] = ["s0", "s1"]
+    with patch("backend.generation.facts.connect") as conn:
+        chat = conn.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            _reply(claim),
+            _reply({**claim, "evidence": {**claim["evidence"], "time": ""}}),
+        ]
+        (row,) = generate_facts(story, speech, None, Event(), Mock())["facts"]
+        assert row["eventTime"] is None
+        retry = chat.call_args.args[0]["messages"][0]["content"]
+        assert (
+            'evidence.time=""' in retry
+            and "обрывок" in retry
+            and '{"facts":[]}' in retry
+        )
+
+
+# @verifies REQ-FACT-001
+def test_repeated_time_on_one_fragment_has_safe_diagnostic() -> None:
+    story, speech = _sources(1)
+    speech["segments"][0]["text"] = "Вчера, вчера."
+    claim = _claim("s0", "Вчера.", kind="uncertain", time="Вчера")
+    with patch("backend.generation.facts.connect") as conn:
+        chat = conn.return_value.__enter__.return_value.chat
+        chat.return_value = _reply(claim)
+        with pytest.raises(
+            ServerError, match="неоднозначная цитата времени в segmentIds"
+        ):
+            generate_facts(story, speech, None, Event(), Mock())
+        chat.side_effect = [_reply(claim), _reply()]
+        assert generate_facts(story, speech, None, Event(), Mock()) == {"facts": []}
 
 
 def _saved(quote: str, *rows: Json) -> list[Json]:

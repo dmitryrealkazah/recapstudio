@@ -17,6 +17,7 @@ from backend.generation.dialogue import (
 )
 from backend.generation.fact_roles import CERTAINTY, FrameGrid, Sources
 from backend.generation.fact_roles import PEOPLE as _PEOPLE
+from backend.generation.fact_roles import InvalidFact as _InvalidFact
 from backend.generation.scenes import _input_json, _object, _text
 from backend.inference.local_api import StructuredOutputError, Target, connect
 from backend.inference.server import ContextOverflow, Server, ServerError
@@ -43,7 +44,8 @@ action — действие в инфинитиве, state — состояни�
 свидетельства или "". Не путай обращение и предмет речи: «Ира, Анна заболела» —
 адресат Ира, subject Анна, state заболела; «Анна звонила мне» — actor Анна,
 не говорящий. Не приписывай роль только по упоминанию имени.
-В evidence.time дословное указание времени самого действия из этой реплики («вчера»),
+Все ссылки evidence бери только из segmentIds этого факта. В evidence.time укажи
+дословную цитату времени действия («вчера»), встречающуюся там ровно один раз,
 иначе "". certainty: reported — со слов, admission — признание, confirmed — независимо
 подтверждено, uncertain — сомнение. Узнавание не подтверждает истинность сказанного.
 В диалоге «Ты врач? — Да, я врач» автор вопроса и ответивший различны. Для роли «ты» укажи
@@ -173,10 +175,6 @@ _NEUTRAL_START = re.compile(
     r"мужчина|женщина|девушка|человек|персонаж|он|она|они|я|мы|это|в|на|у|о|по|из|к|"
     r"для|после|до|при|во|возможно|вероятно|неизвестно|выясняется|оказывается"
 )
-
-
-class _InvalidFact(ValueError):
-    """Причина для диагностики, без содержимого ответа или расшифровки."""
 
 
 _VOICE = re.compile(r"\b(?:v|speaker_)\d+\b", re.IGNORECASE)
@@ -428,7 +426,12 @@ def generate_facts(
                 ) as error:
                     _check(stop)
                     if not retry:
-                        retry = "\nПовтори по схеме, проверь ссылки. Имена без прямой опоры убери."
+                        retry = (
+                            "\nПовтори по схеме. evidence.speaker обязателен, все ссылки "
+                            "только из segmentIds этого факта. Без основания оставь роль "
+                            'и её ссылку пустыми. Нет единственной цитаты времени — evidence.time="". '
+                            'Если это обрывок без самостоятельного свидетельства, верни {"facts":[]}.'
+                        )
                         if len(part) == 1:
                             previous = []
                     elif len(part) > 1:

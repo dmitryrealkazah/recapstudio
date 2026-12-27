@@ -18,6 +18,10 @@ _QUOTED = re.compile(r"""[«»„“”‟‘’‹›"'`:]|[—–]\s*я\b""", 
 _SUBORDINATE = re.compile(r"\b(?:что|чтобы|будто|как)\b", re.IGNORECASE)
 
 
+class InvalidFact(ValueError):
+    """Причина для диагностики, без содержимого ответа или расшифровки."""
+
+
 @dataclass(frozen=True)
 class FrameGrid:
     count: int
@@ -411,31 +415,46 @@ class Sources:
         return {**unknown, "basis": "phrase", "characterId": gid, "quote": value}
 
     # @requirement REQ-FACT-001
+    def _event_time(self, ids: list[str], quote: str) -> Json | None:
+        if not quote:
+            return None
+        # Указание времени может начинать реплику, продолженную в другой
+        # фразе. Не склеиваем границы и не нормализуем сам первоисточник.
+        pattern = re.compile(r"(?<!\w)" + re.escape(quote) + r"(?!\w)", re.IGNORECASE)
+        result = None
+        for key in ids:
+            for match in pattern.finditer(self.segments[key]["text"]):
+                if result is not None:
+                    raise InvalidFact("неоднозначная цитата времени в segmentIds")
+                result = {"segmentId": key, "text": match[0]}
+        if result is None or not _words(quote):
+            raise InvalidFact("нет дословной цитаты времени в segmentIds")
+        return result
+
+    # @requirement REQ-FACT-001
     # @requirement REQ-FACT-003
     def bind(self, fact: Json, evidence: Json) -> None:
         ids = fact["segmentIds"]
         if evidence.keys() != {*PEOPLE, "time", "certainty"} or any(
             not isinstance(v, str) for v in evidence.values()
         ):
-            raise ValueError("Неверные основания факта.")
+            raise InvalidFact("неверные поля evidence")
         key = evidence["speaker"]
         if key not in ids or any(
             evidence[r] and evidence[r] not in ids for r in PEOPLE
         ):
-            raise ValueError("Нет фразы роли среди источников факта.")
+            raise InvalidFact("ссылка роли в evidence отсутствует в segmentIds")
         certainty = evidence["certainty"]
         if certainty not in CERTAINTY:
-            raise ValueError("Неизвестная достоверность.")
+            raise InvalidFact("неверная достоверность в evidence")
         if fact["kind"] == "suspicion":
             certainty = "uncertain"
         elif fact["kind"] == "fact" and certainty != "confirmed":
             fact["kind"] = "uncertain"
         elif fact["kind"] == "uncertain" and certainty == "confirmed":
             certainty = "uncertain"
-        time = evidence["time"]
+        event_time = self._event_time(ids, evidence["time"])
         text = self.segments[key]["text"]
-        if time and (time not in text or not _contains(text, time)):
-            raise ValueError("Нет указания времени в исходной фразе.")
         roles = fact["roles"]
         people = {}
         conflict = False
@@ -520,7 +539,7 @@ class Sources:
             certainty=certainty,
             knowledge=knowledge,
             revealedMs=fact["endMs"],
-            eventTime={"segmentId": key, "text": time} if time else None,
+            eventTime=event_time,
             frames=[
                 {
                     "frameId": fid,
