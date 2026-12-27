@@ -34,4 +34,21 @@ WESPEAKER = SpeechBundle(
     ),
 )
 
-COMPARISON_BUNDLES = {"mobilefacenet": MOBILEFACENET, "wespeaker": WESPEAKER}
+# @requirement REQ-FACT-012
+TALKNET = SpeechBundle(
+    ModelVersion("taaranath/TalkNet_ASD", "553ce047dc2421debb30770a18e3251064ec6752"),
+    "TalkNet (говорящее лицо)",
+    (
+        Weights(
+            "pretrain_TalkSet.model",
+            63227827,
+            "d985ddd07dca08864a28337726f5b7d91b6426bebc7327f0e9b21cf9ff1cc937",
+        ),
+    ),
+)
+
+COMPARISON_BUNDLES = {
+    "mobilefacenet": MOBILEFACENET,
+    "wespeaker": WESPEAKER,
+    "talknet": TALKNET,
+}

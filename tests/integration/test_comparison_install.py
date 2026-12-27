@@ -47,7 +47,8 @@ def test_comparison_catalog_only_with_locations(tmp_path: Path) -> None:
 
 
 # @verifies REQ-CAST-001
-@pytest.mark.parametrize("key", ["mobilefacenet", "wespeaker"])
+# @verifies REQ-MDL-010
+@pytest.mark.parametrize("key", ["mobilefacenet", "wespeaker", "talknet"])
 def test_independent_install_and_offline_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:

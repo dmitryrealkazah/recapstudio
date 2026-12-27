@@ -27,6 +27,14 @@ def test_pinned_comparison_models() -> None:
             26530309,
             "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068",
         ),
+        "talknet": (
+            "TalkNet",
+            "taaranath/TalkNet_ASD",
+            "553ce047dc2421debb30770a18e3251064ec6752",
+            "pretrain_TalkSet.model",
+            63227827,
+            "d985ddd07dca08864a28337726f5b7d91b6426bebc7327f0e9b21cf9ff1cc937",
+        ),
     }
     assert COMPARISON_BUNDLES.keys() == expected.keys()
     for key, bundle in COMPARISON_BUNDLES.items():

@@ -451,7 +451,7 @@ def verified_speech_paths(
 # @requirement REQ-CAST-001
 # @requirement REQ-FACT-006
 def verified_comparison_path(key: str, stop: Event) -> Path:
-    """Проверить выбранный ONNX без сети и без загрузки остальных моделей."""
+    """Проверить выбранные веса без сети и без загрузки остальных моделей."""
     _check(stop)
     bundle = COMPARISON_BUNDLES.get(key)
     if bundle is None:

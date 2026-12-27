@@ -10,7 +10,7 @@ from backend import models
 from backend.ipc import model_commands
 from backend.models import storage
 from backend.models.catalog import InstallBundle
-from backend.models.comparison import MOBILEFACENET, WESPEAKER
+from backend.models.comparison import MOBILEFACENET, TALKNET, WESPEAKER
 from backend.models.speech_catalog import GIGAAM
 from tests.integration.test_model_ipc import PAIR, SELECT, Client, backend, small
 
@@ -147,6 +147,7 @@ def test_root_priority_and_reset(tmp_path: Path) -> None:
         assert {e["defaultDirectory"] for e in catalog["comparisonModels"]} == {
             str(root / "faces" / MOBILEFACENET.model.revision),
             str(root / "voices" / WESPEAKER.model.revision),
+            str(root / "voices" / TALKNET.model.revision),
         }
         assert install(client) == "downloaded"
     with backend(tmp_path, "ok") as client:

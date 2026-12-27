@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from backend.models.catalog import InstallBundle
-from backend.models.comparison import MOBILEFACENET, WESPEAKER
+from backend.models.comparison import MOBILEFACENET, TALKNET, WESPEAKER
 from backend.models.face_catalog import FaceBundle
 from backend.models.speech_catalog import SpeechBundle
 
@@ -46,8 +46,9 @@ def configured(standard: Path) -> Path | None:
     return None
 
 
+# @requirement REQ-MDL-010
 def parent(root: Path, bundle: InstallBundle) -> Path:
-    if bundle.model == WESPEAKER.model:
+    if bundle.model in (WESPEAKER.model, TALKNET.model):
         return root / "voices"
     if isinstance(bundle, FaceBundle) or bundle.model == MOBILEFACENET.model:
         return root / "faces"
