@@ -90,7 +90,8 @@ export class Insights {
   readonly result = signal<Insight | null>(null);
   readonly memory = signal('');
   readonly voices = signal('');
-  readonly method = signal<InsightSummary['voiceModel']>(undefined);
+  // @requirement REQ-FACT-006
+  readonly method = signal<InsightSummary['voiceModel']>('community');
   readonly voiceInstalled = signal(false);
   readonly talkNet = signal(false);
   readonly fullTrack = computed(() => this.method() === 'tracks' || this.method() === 'community');

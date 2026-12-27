@@ -164,7 +164,9 @@ it('без весов читает диалоги, но не запускает 
   reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
   await settle();
   await choose('app-cast select', 't2');
-  await choose('.name-model', 'community');
+  expect(root.querySelector<HTMLSelectElement>('.name-model')!.value).toBe('community');
+  expect(root.textContent).toContain('TalkNet не устанавливает Community-1');
+  expect(calls('recognizeCast')).toHaveLength(0);
   expect(root.textContent).toMatch(/в основном окружении.*uv sync --locked --extra speech.*отдельное окружение с pyannote\.audio 4\.0\.4/s);
   for (const method of ['community', 'tracks']) {
     await choose('.name-model', method);
@@ -217,9 +219,11 @@ it.each(['tracks', 'community'])('запускает %s по каталогу и
   await settle();
   await choose('app-cast select', 't2');
   const action = 'Распознать персонажей и диалоги';
-  await choose('.name-model', 'tracks');
-  expect(button(action).disabled).toBe(voiceModel !== 'tracks');
-  await choose('.name-model', voiceModel);
+  expect(root.querySelector<HTMLSelectElement>('.name-model')!.value).toBe('community');
+  expect(root.textContent).toMatch(/Диалоги · .*WeSpeaker.*Расшифровка: old/);
+  if (voiceModel === 'tracks') await choose('.name-model', 'tracks');
+  expect(button(action).disabled).toBe(false);
+  expect(calls('recognizeCast')).toHaveLength(0);
   await click(action);
   expect(calls('recognizeCast')[0].params).toEqual({
     inputRevision: 'input', operation: 'names', castId: 'v1', transcriptId: 't2', target, voiceModel,
@@ -229,6 +233,8 @@ it.each(['tracks', 'community'])('запускает %s по каталогу и
   await settle();
   expect(root.querySelector<HTMLSelectElement>('.name-model')!.value).toBe(voiceModel);
   expect(root.textContent).toMatch(/Расшифровка: old.*Привет!.*Совпала артикуляция: P002/s);
+  await choose('.name-model', 'tracks');
+  expect(button(action).disabled).toBe(voiceModel !== 'tracks');
   app.restore({ ...project, path: 'D:\\Другой' });
   await settle();
   expect(root.textContent).not.toContain('Привет!');
@@ -425,7 +431,7 @@ it('ограничивает список, фильтрует и отбрасы�
 
 // @verifies REQ-CAST-007
 it('сопоставляет отдельно от поиска лиц, выбирает расшифровку без сюжета и останавливает определение имён', async () => {
-  const { root, calls, click, button, emit, reply, settle, app } = await setup({ ...saved, canRegroup: true });
+  const { root, calls, click, button, emit, reply, settle, app, choose } = await setup({ ...saved, canRegroup: true });
   await click('Повторно сопоставить лица');
   expect(calls('recognizeCast')[0].params).toEqual({ inputRevision: 'input', castId: 'v1', operation: 'regroup' });
   const run = { type: 'event', stage: 'cast', runId: 'run1' } as const;
@@ -444,6 +450,7 @@ it('сопоставляет отдельно от поиска лиц, выби
   select.value = 't2';
   select.dispatchEvent(new Event('change'));
   await settle();
+  await choose('.name-model', '');
   expect(button('Определить имена').disabled).toBe(true);
   TestBed.inject(Profiles).assignments.set({ events: target });
   await settle();
@@ -472,7 +479,7 @@ it('не предлагает пустую расшифровку и не пер
   reply(calls('transcript')[0], { transcript });
   await settle();
   expect(root.textContent).toContain('Нет непустых расшифровок');
-  expect(button('Определить имена').disabled).toBe(true);
+  expect(button('Распознать персонажей и диалоги').disabled).toBe(true);
   await click('Найти расшифровки');
   app.restore({ ...project, path: 'D:\\Другой' });
   await settle();
@@ -480,7 +487,7 @@ it('не предлагает пустую расшифровку и не пер
   reply(calls('transcript')[1], { transcript: { ...transcript, segments: [{}] } });
   await settle();
   expect(root.querySelector('app-cast select')).toBeNull();
-  expect(button('Определить имена').disabled).toBe(true);
+  expect(button('Распознать персонажей и диалоги').disabled).toBe(true);
   expect(button('Повторно сопоставить лица').disabled).toBe(true);
 });
 

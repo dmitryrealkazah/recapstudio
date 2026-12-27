@@ -71,8 +71,11 @@
         }
         @if (fullTrack() && !talkNet()) { <small>Подключите TalkNet в «Модели» → «Модели для сравнения».</small> }
         @if (voiceModel() === 'community') {
-          <small>Для TalkNet в основном окружении выполните <code>uv sync --locked --extra speech</code>.
-            Для Community-1 подготовьте отдельное окружение с pyannote.audio 4.0.4 по инструкции в карточке TalkNet.</small>
+          <small>Community-1 разделяет голоса на всей дорожке, а TalkNet сопоставляет речь с движением губ.
+            Для TalkNet в основном окружении выполните <code>uv sync --locked --extra speech</code>.
+            TalkNet не устанавливает Community-1. Без неё этот способ не работает.
+            Подготовьте отдельное окружение с pyannote.audio 4.0.4 по инструкции в карточке TalkNet
+            в «Моделях для сравнения» или выберите другой способ.</small>
         }
         @if (catalog()?.dialogues && !fullTrack()) {
           <small class="accent">После успешного определения имён сохранённые диалоги и голосовые подсказки

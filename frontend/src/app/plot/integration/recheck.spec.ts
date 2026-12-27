@@ -290,9 +290,10 @@ const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревае
   kind: 'suspicion', startMs: 2300, endMs: 2400, knownBy: ['Ира'], eventIds: ['e2'], segmentIds: ['s'],
   roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
 
+// @verifies REQ-FACT-006
 // @verifies REQ-FACT-011
 it.each(['tracks', 'community'])('передаёт %s без подмены и не требует WeSpeaker для Community-1', async voiceModel => {
-  const { click, field, change, calls, reply, settle } = await setup(false, ['models']);
+  const { click, field, change, calls, reply, settle, emit } = await setup(false, ['models']);
   await click('app-insights .toggle');
   reply(calls('insights')[0], { items: [] });
   reply(calls('models')[0], { models: [], comparisonModels: [
@@ -300,11 +301,41 @@ it.each(['tracks', 'community'])('передаёт %s без подмены и �
     { bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: voiceModel === 'tracks' ? 'downloaded' : 'damaged' },
   ] });
   await settle();
-  change('.voice-model', 'tracks');
-  expect(field('app-insights .speakers').disabled).toBe(voiceModel !== 'tracks');
-  change('.voice-model', voiceModel);
+  expect(field('.voice-model').value).toBe('community');
+  expect(field('app-insights').textContent).toContain('TalkNet не устанавливает Community-1');
+  if (voiceModel === 'tracks') change('.voice-model', 'tracks');
+  expect(calls('generateInsight')).toHaveLength(0);
   await click('app-insights .speakers');
   expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers', voiceModel });
+  if (voiceModel === 'community') {
+    const message = 'Укажите абсолютный путь к Community-1 в RECAP_PYANNOTE.';
+    emit({ ...insight, event: 'failed', error: { code: 'model', stage: 'insight', message } });
+    await settle();
+    expect(field('app-insights [role=alert]').textContent).toContain(message);
+    expect(field('.voice-model').value).toBe('community');
+    expect(calls('generateInsight')).toHaveLength(1);
+    change('.voice-model', 'tracks');
+    expect(field('app-insights .speakers').disabled).toBe(true);
+  }
+});
+
+// @verifies REQ-FACT-006
+it('открывает сохранённый WeSpeaker без подмены способа нового запуска', async () => {
+  const { click, field, calls, reply, settle } = await setup();
+  await click('app-insights .toggle');
+  const saved = { ...voices, voiceModel: 'wespeaker' };
+  reply(calls('insights')[0], { items: [saved] });
+  await settle();
+  expect(field('.voice-model').value).toBe('community');
+  expect(field('app-insights .speakers').disabled).toBe(true);
+  await click('app-insights .saved');
+  reply(calls('insight')[0], { result: { ...saved, speakers: [{ segmentId: 's', startMs: 2300, endMs: 2400,
+    voice: 'Группа 2', name: '', status: 'unknown', reason: 'Лицо скрыто', frameIds: [] }] } });
+  await settle();
+  expect(field('app-insights').textContent).toContain('Способ сопоставления: WeSpeaker');
+  expect(field('app-insights article').textContent).toMatch(/Группа 2.*Лицо скрыто/s);
+  expect(field('.voice-model').value).toBe('community');
+  expect(calls('generateInsight')).toHaveLength(0);
 });
 
 // @verifies REQ-FACT-012
@@ -414,12 +445,13 @@ it('отличает WeSpeaker от прежних голосов и откло�
 // @verifies REQ-FACT-006
 // @verifies REQ-FACT-001
 it('получает подсказку и память до разбора и использует только ссылки на сохранённые результаты', async () => {
-  const { click, field, calls, reply, settle, emit } = await setup();
+  const { click, field, calls, reply, settle, emit, change } = await setup();
   await click('app-insights .toggle');
   expect(calls('insights')[0].params).toEqual(key);
   reply(calls('insights')[0], { items: [] });
   await settle();
   expect(field('.draft').disabled).toBe(true);
+  change('.voice-model', '');
   await click('app-insights .speakers');
   expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers' });
   for (const selector of ['.sources button', '.variants button', 'app-audit .toggle', 'app-recheck .toggle']) {

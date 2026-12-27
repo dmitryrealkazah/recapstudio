@@ -29,7 +29,8 @@ export class CastView {
   readonly hasAnalysis = computed(() => this.catalog()?.groups.some(g => g.autoName || g.evidence?.length));
   readonly installed = signal(false);
   readonly method = signal<'sface' | 'mobilefacenet' | 'ensemble'>('sface');
-  readonly voiceModel = signal<DialogueModel | 'profiles' | ''>('');
+  // @requirement REQ-CAST-010
+  readonly voiceModel = signal<DialogueModel | 'profiles' | ''>('community');
   readonly dialogueLabels = dialogueLabels;
   readonly fullTrack = computed(() => this.voiceModel() === 'tracks' || this.voiceModel() === 'community');
   readonly talkNet = signal(false);
@@ -93,7 +94,7 @@ export class CastView {
     if (!previous || previous.path !== current.path || previous.inputRevision !== current.inputRevision ||
         previous.film !== current.film) {
       this.catalog.set(null);
-      this.voiceModel.set('');
+      this.voiceModel.set('community');
       this.installed.set(false);
       this.finish('');
       this.open(null);
