@@ -319,6 +319,35 @@ def test_loss_at_edge_keeps_reliable_fragment(video: AdmittedVideo, wav: Path) -
 
 
 # @verifies REQ-FACT-012
+@pytest.mark.parametrize("local_speech", [True, False])
+def test_unlabelled_voice_requires_local_confirmation(
+    video: AdmittedVideo, wav: Path, local_speech: bool
+) -> None:
+    voice = Voice(
+        "",
+        VOICE.active_ms,
+        "Неоднозначное сходство голосов.",
+        local_speech=local_speech,
+    )
+    score = Mock(return_value=np.ones(25, np.float32))
+    frames = ((i, _png()) for i in range(25))
+    with (
+        patch.object(active, "decode", return_value=frames) as decode,
+        patch.object(active, "_load", return_value=score) as load,
+    ):
+        (item,) = active.inspect(
+            video, wav, 0, {10: [LEFT]}, [SEGMENT], [voice], Event(), Mock()
+        )
+    if local_speech:
+        score.assert_called_once()
+        assert item.frames == ["f10"] and item.moving == {"P001": ""}
+    else:
+        decode.assert_not_called()
+        load.assert_not_called()
+        assert not item.frames and not item.moving
+
+
+# @verifies REQ-FACT-012
 def test_silence_and_uncertain_voice_skip_model(
     video: AdmittedVideo, wav: Path
 ) -> None:

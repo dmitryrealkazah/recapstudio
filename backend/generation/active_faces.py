@@ -149,7 +149,9 @@ def _batches(
             if start >= right:
                 break
             voice = groups[k]
-            if not (voice.label or voice.short_speech) or not voice.active_ms:
+            if not voice.active_ms or not (
+                voice.label or voice.short_speech or voice.local_speech
+            ):
                 continue
             ticks = [
                 ms
