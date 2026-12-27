@@ -94,15 +94,14 @@ def _features(
         yield row, _feature(cv, model, row)
 
 
-def _samples(rows: list[Face], features: dict[str, Vector]) -> Vector:
+def _samples(rows: list[Face]) -> list[Face]:
     # Не даём длинному непрерывному появлению вытеснить все прочие ракурсы.
     n = len(rows)
     parts = min(n, 12)
-    selected = [
+    return [
         max(rows[i * n // parts : (i + 1) * n // parts], key=lambda f: f["quality"])
         for i in range(parts)
     ]
-    return np.stack([features[row["faceId"]] for row in selected])
 
 
 def _score(left: Vector, right: Vector, adjacent: float) -> float:
@@ -164,6 +163,7 @@ def _merges(
     ]
 
 
+# @requirement REQ-CAST-002
 # @requirement REQ-CAST-005
 def regroup(
     project: ProjectFile,
@@ -182,51 +182,75 @@ def regroup(
     ids = sorted(key for key, rows in groups.items() if rows)
     if len(ids) < 2:
         return []
-    count = sum(map(len, groups.values()))
+    frames: dict[int, list[Face]] = {}
+    seen: dict[str, set[int]] = {}
+    selected: dict[str, list[Face]] = {}
+    needed: dict[str, Face] = {}
+    reliable: set[str] = set()
+    for key in ids:
+        check()
+        rows = sorted(groups[key], key=lambda f: f["frame"])
+        seen[key] = {row["frame"] for row in rows}
+        for row in rows:
+            check()
+            frames.setdefault(row["frame"], []).append(row)
+        selected[key] = _samples(rows)
+        needed.update((row["faceId"], row) for row in selected[key])
+        # Уверенность детектора × корень из доли кадра, занятой лицом.
+        if any(row["quality"] >= 0.1 for row in selected[key]):
+            reliable.add(key)
+
+    # Соседство проверяем по всей сетке, а не только по лучшим ракурсам.
+    pairs: list[tuple[Face, Face]] = []
+    for first, second in pairwise(sorted(frames)):
+        check()
+        for a in frames[first]:
+            for b in frames[second]:
+                check()
+                if (
+                    a["groupId"] == b["groupId"]
+                    or not 0 < b["timeMs"] - a["timeMs"] <= 250
+                    or _overlap(a["box"], b["box"]) < 0.5
+                    or not seen[a["groupId"]].isdisjoint(seen[b["groupId"]])
+                ):
+                    continue
+                pairs.append((a, b))
+                needed[a["faceId"]] = a
+                needed[b["faceId"]] = b
+
+    count = len(needed)
     total = count + len(ids)
     progress(0, total)
     check()
     cv = import_module("cv2")
     cv.setNumThreads(2)
-    ordered = {k: sorted(groups[k], key=lambda f: f["frame"]) for k in ids}
-    faces = (row for rows in ordered.values() for row in rows)
     features: dict[str, Vector] = {}
-    frames: dict[int, list[Face]] = {}
-    seen: dict[str, set[int]] = {}
-    samples: dict[str, Vector] = {}
-    for row, vector in _features(cv, paths, faces, check):
+    for row, vector in _features(cv, paths, iter(needed.values()), check):
         features[row["faceId"]] = vector
-        frames.setdefault(row["frame"], []).append(row)
         progress(len(features), total)
-    for key, rows in ordered.items():
+    samples: dict[str, Vector] = {}
+    for key, sample in selected.items():
         check()
-        seen[key] = {row["frame"] for row in rows}
-        samples[key] = _samples(rows, features)
+        samples[key] = np.stack([features[row["faceId"]] for row in sample])
 
-    # В кэше нет границ планов. Близость рамок учитываем только при
-    # самостоятельном уверенном сходстве лиц на соседних шагах сетки.
     adjacent: dict[tuple[str, str], float] = {}
-    for first, second in pairwise(sorted(frames)):
+    for a, b in pairs:
         check()
-        for a in frames[first]:
-            for b in frames[second]:
-                if (
-                    a["groupId"] == b["groupId"]
-                    or not 0 < b["timeMs"] - a["timeMs"] <= 250
-                ):
-                    continue
-                similarity = float(features[a["faceId"]] @ features[b["faceId"]])
-                if similarity >= 0.43 and _overlap(a["box"], b["box"]) >= 0.5:
-                    x, y = sorted((a["groupId"], b["groupId"]))
-                    adjacent[x, y] = max(adjacent.get((x, y), 0), similarity)
+        similarity = float(features[a["faceId"]] @ features[b["faceId"]])
+        if similarity >= 0.43:
+            x, y = sorted((a["groupId"], b["groupId"]))
+            adjacent[x, y] = max(adjacent.get((x, y), 0), similarity)
 
     edges = []
     for i, x in enumerate(ids):
         check()
         for y in ids[i + 1 :]:
             check()
+            continuity = adjacent.get((x, y), 0)
+            if not continuity and (x not in reliable or y not in reliable):
+                continue
             if seen[x].isdisjoint(seen[y]):
-                score = _score(samples[x], samples[y], adjacent.get((x, y), 0))
+                score = _score(samples[x], samples[y], continuity)
                 if score:
                     edges.append((score, x, y))
         if i + 1 < len(ids):

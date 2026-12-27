@@ -16,11 +16,17 @@ from tests.integration.test_cast_store_flow import _faces, _save
 
 
 # @verifies REQ-CAST-002
-def test_mobile_choice_stop_and_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("size", "used"), [(2, 3), (24, 13)])
+def test_mobile_choice_stop_and_commit(tmp_path: Path, size: int, used: int) -> None:
     film = tmp_path / "film.mkv"
     film.write_bytes(b"not video")
     project = create_project(tmp_path, Draft("Серия", 5, film))
-    rows = _faces()[:3]
+    first, _, last, _ = _faces()
+    rows = [
+        dict(first, frame=i, timeMs=i * 40, faceId=f"f{i}:1")
+        for i in range(1, size + 1)
+    ] + [last]
+    total = used + 2
     cv = import_module("cv2")
     ok, jpeg = cv.imencode(".jpg", np.full((112, 112, 3), 90, np.uint8))
     assert ok
@@ -61,17 +67,21 @@ def test_mobile_choice_stop_and_commit(tmp_path: Path) -> None:
         result = cast_commands.run(choice, "cancel", stop, cancel, os.replace)
         assert result["event"] == "stopped"
         verify.assert_called_with("mobilefacenet", stop)
-        assert calls == [(0, 5), (1, 5)]
+        assert calls == [(0, total), (1, total)]
         assert session.run.call_count == 1
         assert store.catalog(open_project(tmp_path)) == before
+        session.run.reset_mock()
         progress = Mock()
         ready = cast_commands.run(choice, "run", Event(), progress, os.replace)
         assert ready["event"] == "castReady"
         assert ort.InferenceSession.call_args.args[0] == str(path)
-        assert [c.args[0]["current"] for c in progress.call_args_list] == list(range(6))
+        assert session.run.call_count == (used + 1) // 2
+        assert [c.args[0]["current"] for c in progress.call_args_list] == list(
+            range(total + 1)
+        )
         legacy.assert_not_called()
     after = store.catalog(open_project(tmp_path))
-    assert after and [g["count"] for g in after["groups"]] == [3]
+    assert after and [g["count"] for g in after["groups"]] == [size + 1]
     assert store.annotations(project)[1][300][0]["id"] == "P001"
 
 
