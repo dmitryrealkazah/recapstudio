@@ -4,14 +4,23 @@ from backend.generation.facts import _ground, differences, relevant
 
 
 # @verifies REQ-FACT-001
-def test_known_voice_in_text_cannot_mask_unissued_id_in_role() -> None:
+@pytest.mark.parametrize("unknown", ["v20", "speaker_09", "SpEaKeR_010"])
+def test_known_voice_in_text_cannot_mask_unissued_id_in_role(unknown: str) -> None:
     with pytest.raises(ValueError, match="неизвестная метка голоса"):
         _ground(
-            {"text": "Говорит v2.", "roles": {"speaker": "v20"}, "knownBy": []},
+            {"text": "Говорит v2.", "roles": {"state": unknown}, "knownBy": []},
             "Жду внуков.",
             set(),
-            {"v2"},
+            {"v2", "speaker_01"},
         )
+
+
+# @verifies REQ-FACT-001
+def test_speaker_words_and_longer_tokens_are_not_voice_labels() -> None:
+    quote = "speaker loudspeaker_00 speaker_00a speaker_name"
+    row = {"text": quote, "roles": {"state": quote}, "knownBy": ["speaker"]}
+    _ground(row, quote, set(), set())
+    assert row == {"text": quote, "roles": {"state": quote}, "knownBy": ["speaker"]}
 
 
 # @verifies REQ-FACT-001

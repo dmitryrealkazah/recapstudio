@@ -307,7 +307,10 @@ def test_split_window_cannot_republish_previous_sources_alone() -> None:
 
 
 # @verifies REQ-FACT-001
-def test_voice_labels_in_second_64k_window_do_not_restart_extraction() -> None:
+@pytest.mark.parametrize("voice,other", [("v2", "v3"), ("SPEAKER_00", "SPEAKER_01")])
+def test_voice_labels_in_second_64k_window_do_not_restart_extraction(
+    voice: str, other: str
+) -> None:
     story, speech = _sources(33)
     speech["segments"][-1]["segmentId"] = "s33"
     speech["segments"][-1]["text"] = "Ира, отец хочет дождаться внуков."
@@ -316,29 +319,29 @@ def test_voice_labels_in_second_64k_window_do_not_restart_extraction() -> None:
     )
     hints = {
         "speakers": [
-            {"segmentId": "s33", "voice": "v2", "status": "unknown", "name": ""},
-            {"segmentId": "s31", "voice": "v3", "status": "unknown", "name": ""},
+            {"segmentId": "s33", "voice": voice, "status": "unknown", "name": ""},
+            {"segmentId": "s31", "voice": other, "status": "unknown", "name": ""},
         ]
     }
     fact = _fact(
         text="Отец хочет дождаться внуков.",
         segmentIds=["s33"],
         kind="plan",
-        knownBy=["v2", "Ира", "v3"],
+        knownBy=[voice.lower(), "Ира", other],
         roles={
-            "speaker": "v2",
+            "speaker": voice,
             "addressee": "",
             "actor": "отец",
             "subject": "отец",
             "action": "дождаться внуков",
-            "state": "голос V3",
+            "state": f"голос {other.capitalize()}",
         },
     )
     with patch("backend.generation.facts.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.side_effect = [
             _reply(),
-            _reply(fact, {**fact, "text": "Отец (v2) говорит."}),
+            _reply(fact, {**fact, "text": f"Отец ({voice.lower()}) говорит."}),
         ]
         memory = generate_facts(story, speech, target, Event(), Mock(), hints)
     assert chat.call_count == 2
@@ -348,7 +351,8 @@ def test_voice_labels_in_second_64k_window_do_not_restart_extraction() -> None:
     assert fallback["kind"] == "uncertain"
     assert fallback["text"] == speech["segments"][-1]["text"]
     assert not any(fallback["roles"].values()) and not fallback["knownBy"]
-    assert "v2" not in str(memory).casefold() and "v3" not in str(memory).casefold()
+    saved = str(memory).casefold()
+    assert voice.casefold() not in saved and other.casefold() not in saved
 
 
 # @verifies REQ-FACT-001
@@ -357,6 +361,8 @@ def test_voice_labels_in_second_64k_window_do_not_restart_extraction() -> None:
     [
         ({"knownBy": ["v2"]}, "неизвестная метка голоса"),
         ({"text": "Говорящий v2."}, "неизвестная метка голоса"),
+        ({"knownBy": ["speaker_00"]}, "неизвестная метка голоса"),
+        ({"text": "Говорящий SpEaKeR_00."}, "неизвестная метка голоса"),
         ({"segmentIds": ["s7"]}, "неверные ссылки segmentIds"),
     ],
 )
@@ -367,6 +373,7 @@ def test_last_attempt_excludes_previous_hints_and_reports_only_range_and_reason(
     hints = {
         "speakers": [
             {"segmentId": "s7", "voice": "v2", "status": "candidate", "name": "Ира"},
+            {"segmentId": "s6", "voice": "SPEAKER_00", "status": "unknown", "name": ""},
         ]
     }
     current = {**_fact(segmentIds=["s8"]), **bad}

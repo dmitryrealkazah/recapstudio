@@ -152,7 +152,7 @@ class _InvalidFact(ValueError):
     """Причина для диагностики, без содержимого ответа или расшифровки."""
 
 
-_VOICE = re.compile(r"\bv\d+\b", re.IGNORECASE)
+_VOICE = re.compile(r"\b(?:v|speaker_)\d+\b", re.IGNORECASE)
 
 
 def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) -> None:
