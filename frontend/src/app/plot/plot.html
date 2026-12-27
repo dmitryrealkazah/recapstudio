@@ -4,7 +4,7 @@
     <button [disabled]="active() || dirty() || loading()" (click)="refresh()">Обновить список</button>
   </div>
   <p>Сохранённые правки сцен хранятся в кэше проекта. После повторного распознавания речи они станут недоступны.
-    Для хронологии с персонажами правки также станут недоступны после изменения каталога персонажей.</p>
+    После изменения каталога или сопоставления голосов восстановите сюжет с персонажами заново. Прежние правки сцен станут недоступны.</p>
   @if (sources().length) {
     <p>Выберите готовую хронологию для разбора без повторного анализа фильма. Настройки новых вариантов — на странице «Модели».</p>
     @if (profiles.warning()) { <p role="alert">{{ profiles.warning() }}</p> }
@@ -229,6 +229,7 @@
                       <blockquote>
                         <small>{{ phrase.segmentId }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small>
                         <p>{{ phrase.text }}</p>
+                        @if (phrase.speaker; as speaker) { <app-speech-source [source]="speaker" /> }
                       </blockquote>
                     }
                     @for (frame of event.frames; track frame.frameId) {

@@ -17,7 +17,9 @@
       @for (segment of event.source; track segment.segmentId) {
         <div class="phrase">
           <small>{{ segment.segmentId }}</small>
-          <blockquote>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с · {{ segment.text }}</blockquote>
+          <blockquote>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с · {{ segment.text }}
+            @if (segment.speaker; as speaker) { <app-speech-source [source]="speaker" /> }
+          </blockquote>
         </div>
       }
       @for (frame of event.frames; track frame.frameId) {

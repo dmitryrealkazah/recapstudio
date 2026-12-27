@@ -199,10 +199,14 @@ export type SceneAnalysis = {
   analysisId: string; dialogueId: string; scenes: Scene[]; elapsedMs: number; edited: boolean;
 };
 type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode; models?: DialogueModels };
+export type SpeechSource = Pick<DialogueRow,
+  'segmentId' | 'startMs' | 'endMs' | 'text' | 'faceId' | 'name' | 'basis' | 'reason' | 'frameIds'>;
 export type Dialogue = {
   dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number; castId?: string;
+  streamIndex?: number; voiceModel?: DialogueModel;
   events: {
     eventId: string; segmentIds: string[]; text: string;
+    speakers?: SpeechSource[];
     frames?: { frameId: string; timeMs: number }[];
     characters?: Character[];
   }[];

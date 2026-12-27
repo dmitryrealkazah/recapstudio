@@ -8,6 +8,7 @@ import { Continuity } from './continuity';
 import { Recheck } from './recheck';
 import { Insights } from './insights';
 import { timecode } from '../generation/dialogue';
+import { speechSources, SpeechSourceView } from '../generation/speech-source';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
 type StoryCard = StoryVariant | Pick<StoryVariant, 'storyModels' | 'narrativeId' | 'checks'>;
@@ -18,12 +19,11 @@ type SourceCard = Omit<SceneSource, 'variants'> & { variants?: AnalysisCard[] };
 // @requirement REQ-SCN-003
 // @requirement REQ-REV-001
 export function evidence(dialogue: Dialogue, transcript: Transcript) {
-  const segments = new Map(transcript.segments.map(s => [s.segmentId, s]));
-  return new Map(dialogue.events.map(event => {
-    const phrases = event.segmentIds.map(id => segments.get(id)!);
+  return new Map(speechSources(dialogue, transcript).map(event => {
+    const phrases = event.phrases;
     const times = phrases.flatMap(p => [p.startMs, p.endMs]).concat((event.frames ?? []).map(f => f.timeMs));
     if (!times.length) throw new Error('В событии нет ссылок на фразы или кадры.');
-    return [event.eventId, { ...event, phrases, start: Math.min(...times), end: Math.max(...times) }];
+    return [event.eventId, { ...event, start: Math.min(...times), end: Math.max(...times) }];
   }));
 }
 
@@ -39,7 +39,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails, Audit, Continuity, Recheck, Insights],
+  imports: [LazyDetails, Audit, Continuity, Recheck, Insights, SpeechSourceView],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })
@@ -218,7 +218,7 @@ export class Plot {
         transcript.revision !== revision || transcript.streamIndex !== streamIndex ||
         dialogue?.dialogueId !== dialogueId || dialogue.transcriptId !== transcriptId ||
         (dialogue.mode ?? 'dialogue') !== mode || dialogue.events.length !== source.eventCount) {
-        throw new Error('Хронология изменилась. Обновите список.');
+        throw new Error('Хронология изменилась. Обновите список и проверьте версию расшифровки и дорожку.');
       }
       const events = evidence(dialogue, transcript);
       if (this.variant() && analysis?.analysisId !== this.variant()?.analysisId) {

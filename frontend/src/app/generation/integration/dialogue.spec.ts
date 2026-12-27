@@ -3,6 +3,47 @@ import { expect, it } from 'vitest';
 import { Dialogue, Transcript } from '../../../bridge';
 import { DialogueView } from '../dialogue';
 
+// @verifies REQ-CAST-006
+// @verifies REQ-FACT-006
+it('связывает четыре основания по ID в строке и хронологии, не переносит голос в кадр или старую версию', () => {
+  const fixture = TestBed.createComponent(DialogueView);
+  const segments = ['Стой!', 'Где ключ?', 'Утром он ушёл.', 'Кто там?'].map((text, i) => ({
+    segmentId: `s${i}`, startMs: 1000 * i, endMs: 1000 * i + 500, text,
+  }));
+  const speakers = (['direct', 'profile', 'narrator', 'unknown'] as const).map((basis, i) => ({
+    ...segments[i], basis, reason: `Причина ${i}`, faceId: i < 2 ? `p${i}` : '',
+    name: ['Аня', 'Лена'][i] ?? '', frameIds: i ? [] : ['check'],
+  }));
+  const event = { eventId: 'e', segmentIds: segments.map(s => s.segmentId), text: 'Поиски.',
+    characters: [{ name: 'Иван', id: 'p3' }], frames: [{ frameId: 'visible', timeMs: 400 }] };
+  const old: Dialogue = { dialogueId: 'old', transcriptId: 't', castId: 'c', mode: 'characters',
+    events: [event], lines: [{ eventIds: ['e'], text: 'Ищут ключ.' }] };
+  fixture.componentRef.setInput('transcript', { transcriptId: 't', streamIndex: 2, segments });
+  fixture.componentRef.setInput('story', { ...old, dialogueId: 'new', voiceModel: 'community', streamIndex: 2,
+    events: [{ ...event, speakers: speakers.reverse() }] });
+  fixture.detectChanges();
+  const root: HTMLElement = fixture.nativeElement;
+  for (const section of ['.script', '.chronology']) {
+    const container = root.querySelector(section)!;
+    container.querySelector('summary')!.click();
+    const phrases = container.querySelectorAll('.phrase');
+    ['Прямое совпадение · Аня · p0', 'Предположение по профилю · Лена · p1',
+      'Возможный рассказчик', 'Говорящий неизвестен'].forEach((label, i) => {
+      for (const value of [label, `Причина ${i}`, 'Community-1 + TalkNet', segments[i].text, `s${i}`]) {
+        expect(phrases[i].textContent).toContain(value);
+      }
+    });
+    expect(phrases[0].textContent).toContain('Кадры проверки речи: check');
+    expect(container.textContent).toContain('visible · 00:00:00.400');
+    expect(container.querySelector('.characters')?.textContent.trim()).toBe('В кадре: Иван · p3');
+  }
+  fixture.componentRef.setInput('story', old);
+  fixture.detectChanges();
+  expect(root.querySelector('app-speech-source')).toBeNull();
+  expect(root.textContent).not.toContain('Аня');
+  expect(root.textContent).toContain('Где ключ?');
+});
+
 // @verifies REQ-GEN-005
 // @verifies REQ-GEN-016
 it('длинная фраза не сдвигает действие на 19 с перед кадром на 15 с', () => {

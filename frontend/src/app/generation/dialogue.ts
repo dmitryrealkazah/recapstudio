@@ -1,6 +1,7 @@
 import { Component, computed, input } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { Dialogue, Transcript } from '../../bridge';
+import { speechSources, SpeechSourceView } from './speech-source';
 
 export function timecode(ms: number) {
   const seconds = Math.floor(ms / 1000);
@@ -10,7 +11,7 @@ export function timecode(ms: number) {
 
 @Component({
   selector: 'app-dialogue',
-  imports: [NgTemplateOutlet],
+  imports: [NgTemplateOutlet, SpeechSourceView],
   templateUrl: './dialogue.html',
   styleUrl: './dialogue.css',
 })
@@ -21,9 +22,8 @@ export class DialogueView {
   // @requirement REQ-GEN-004
   // @requirement REQ-GEN-005
   readonly chronology = computed(() => {
-    const segments = new Map(this.transcript().segments.map(s => [s.segmentId, s]));
-    return this.story().events.map(event => {
-      const source = event.segmentIds.map(id => segments.get(id)!);
+    return speechSources(this.story(), this.transcript()).map(event => {
+      const source = event.phrases;
       const frames = (event.frames ?? []).map(f => ({ ...f, timecode: timecode(f.timeMs) }));
       frames.sort((a, b) => a.timeMs - b.timeMs);
       const start = frames[0]?.timeMs ?? Math.min(...source.map(s => s.startMs));

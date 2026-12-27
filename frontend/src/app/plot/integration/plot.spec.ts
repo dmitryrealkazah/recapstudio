@@ -29,7 +29,7 @@ const analysis: SceneAnalysis = {
     blocks: [{ text: 'Начало', eventIds: ['e1', 'e2'] }, { text: 'Финал', eventIds: ['e3'] }] }],
 };
 
-async function setup(sources = [plain, source], chronology = events) {
+async function setup(sources = [plain, source], chronology = events, versions: Record<string, object> = {}) {
   const confirm = vi.fn(() => true);
   vi.stubGlobal('confirm', confirm);
   const commands: Command[] = [];
@@ -45,7 +45,8 @@ async function setup(sources = [plain, source], chronology = events) {
       segments: [{ segmentId: 's', text: 'Добрый день!', startMs: 25, endMs: 330 }] } });
     if (cmd.method === 'dialogue') reply(cmd, { dialogue: { ...cmd.params, lines: [], castId: 'c',
       ...(cmd.params.models ? { elapsedMs: 13500 } : {}),
-      events: cmd.params.mode === 'characters' ? chronology : events.slice(0, 1) } });
+      events: cmd.params.mode === 'characters' ? chronology : events.slice(0, 1),
+      ...versions[cmd.params.dialogueId!] } });
     if (cmd.method === 'generateScenes') reply(cmd, { runId: `r${calls('generateScenes').length}` });
   });
   TestBed.overrideProvider(BRIDGE, { useValue: bridge });
@@ -86,6 +87,42 @@ const target = { baseUrl: 'http://localhost:9000/v1', model: 'alpha', context: 3
 const models = { events: target };
 const sceneModels = { blocks: target };
 const storyModels = { recap: target };
+
+// @verifies REQ-CAST-010
+// @verifies REQ-GEN-013
+it('показывает сохранённый способ в исходном событии и не переносит его в другую версию с теми же ID', async () => {
+  const row = { segmentId: 's', text: 'Добрый день!', startMs: 25, endMs: 330, basis: 'profile',
+    faceId: 'p7', name: 'Ира', reason: 'Совпал профиль.', frameIds: ['check1'] };
+  const version = (text: string) => ({ voiceModel: 'tracks', streamIndex: 7,
+    events: events.map(e => ({ ...e, speakers: e.segmentIds.length ? [{ ...row, text }] : [] })) });
+  const { root, click, calls, expand, reply, settle } = await setup(
+    [source, { ...source, dialogueId: 'old' }, { ...source, dialogueId: 'bad' }], events,
+    { cast: version(row.text), bad: version('Подмена') });
+  const open = async (index: number, dialogueId: string) => {
+    reply(calls('scenes')[index], { analysis: { ...analysis, dialogueId } });
+    await settle();
+    await expand('Смысловые блоки');
+    await expand('Исходные события');
+  };
+  await open(0, 'cast');
+  const phrase = root.querySelector('.event blockquote')!;
+  for (const text of ['s · 00:00:00.025 — 00:00:00.330', row.text, 'Предположение по профилю',
+    'Ира · p7', row.reason, 'WeSpeaker + TalkNet', 'Кадры проверки речи: check1']) {
+    expect(phrase.textContent).toContain(text);
+  }
+  const buttons = root.querySelectorAll<HTMLButtonElement>('.sources button');
+  await click(buttons[1]);
+  await open(1, 'old');
+  expect(root.querySelector('.event blockquote')?.textContent).toContain(row.text);
+  expect(root.textContent).not.toContain('Ира · p7');
+  await click(buttons[2]);
+  reply(calls('scenes')[2], { analysis: null });
+  await settle();
+  expect(root.textContent).toContain('Источники речи не совпадают');
+  expect(root.querySelector('.card')).toBeNull();
+  expect(calls('generateInsight')).toHaveLength(0);
+  expect(calls('generateDialogue')).toHaveLength(0);
+});
 
 // @verifies REQ-AUDIT-004
 it('не смешивает поздние проверки и исправленные источники, защищает решения от ухода', async () => {

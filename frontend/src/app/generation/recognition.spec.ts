@@ -4,6 +4,37 @@ import { BRIDGE, Command, Message, SpeechModelEntry } from '../../bridge';
 import { testBridge } from '../../bridge/testing';
 import { Draft } from '../materials/draft';
 import { Recognition } from './recognition';
+import { Subject } from 'rxjs';
+
+// @verifies REQ-GEN-013
+// @verifies REQ-CAST-006
+it('отклоняет чужую дорожку, способ и подмену фразы при совпадающем ID события', async () => {
+  const call = vi.fn();
+  TestBed.configureTestingModule({ providers: [Draft, { provide: BRIDGE, useValue: { events$: new Subject(), call } }] });
+  const fixture = TestBed.createComponent(Recognition);
+  fixture.componentRef.setInput('project', { inputRevision: 'input' });
+  const view = fixture.componentInstance;
+  const segment = { segmentId: 's', startMs: 100, endMs: 200, text: 'Да.' };
+  view.result.set({ transcriptId: 't', streamIndex: 4, title: 'Речь', bundleId: 'asr', revision: 'v1', segments: [segment] });
+  const row = { ...segment, faceId: 'p', name: '', basis: 'direct', reason: 'Артикуляция.', frameIds: ['f'] };
+  const event = { eventId: 'e', text: 'Ответ.', segmentIds: ['s'], speakers: [row] };
+  const story = { dialogueId: 'd', transcriptId: 't', streamIndex: 4, voiceModel: 'tracks',
+    mode: 'characters', castId: 'c', events: [event], lines: [] };
+  call.mockResolvedValueOnce({ dialogue: story });
+  view.selectMode('characters');
+  await Promise.resolve();
+  expect(view.stories().characters).toBe(story);
+  for (const change of [{ streamIndex: 2 }, { voiceModel: 'other' }, { voiceModel: undefined },
+    ...[{ text: 'Нет.' }, { startMs: 99 }, { endMs: 201 }, { segmentId: 'other' }, { basis: 'unknown' }]
+      .map(patch => ({ events: [{ ...event, speakers: [{ ...row, ...patch }] }] }))]) {
+    call.mockResolvedValueOnce({ dialogue: { ...story, ...change } });
+    view.selectMode('characters');
+    await Promise.resolve();
+    expect(view.stories().characters).toBeUndefined();
+    expect(view.error()).toContain('Источники речи не совпадают');
+  }
+  expect(call.mock.calls.every(([method]) => method === 'dialogue')).toBe(true);
+});
 
 const model: SpeechModelEntry = {
   bundleId: 'asr', revision: 'v1', title: 'Модель', files: [], state: 'downloaded',

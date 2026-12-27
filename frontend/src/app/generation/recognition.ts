@@ -3,6 +3,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { AudioTrack, BRIDGE, Dialogue, DialogueMode, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
 import { Draft } from '../materials/draft';
 import { DialogueView } from './dialogue';
+import { speechSources } from './speech-source';
 import { Profiles, profile } from '../models/profiles';
 
 export type SpeechChoice = { streamIndex?: number; modelKey?: string };
@@ -175,17 +176,18 @@ export class Recognition {
       });
       if (request !== this.request) return;
       if ((dialogueId && dialogueId !== dialogue?.dialogueId) ||
-        (dialogue && (dialogue.transcriptId !== transcriptId || (dialogue.mode ?? 'dialogue') !== mode))) {
-        throw new Error('Не найден сюжет для этой расшифровки и способа анализа.');
+        (dialogue && (!dialogue.dialogueId?.trim() || dialogue.transcriptId !== transcriptId ||
+          (dialogue.mode ?? 'dialogue') !== mode))) {
+        throw new Error('Не найден сюжет для этой версии расшифровки и способа анализа. Восстановите сюжет заново.');
       }
       if (dialogue) {
-        const segments = new Set(transcript.segments.map(s => s.segmentId));
+        speechSources(dialogue, transcript);
         const events = new Set(dialogue.events.map(e => e.eventId));
         if ((mode === 'characters' && !dialogue.castId?.trim()) ||
           dialogue.events.some(e => (!e.segmentIds.length && !e.frames?.length) ||
           (e.characters?.length && (mode !== 'characters' || !e.frames?.length ||
             e.characters.some(c => !c.id.trim() || typeof c.name !== 'string'))) ||
-          e.segmentIds.some(id => !segments.has(id)) || (mode === 'dialogue' && e.frames?.length) ||
+          (mode === 'dialogue' && e.frames?.length) ||
           e.frames?.some(frame => typeof frame?.frameId !== 'string' || !frame.frameId.trim() ||
             !Number.isSafeInteger(frame.timeMs) || frame.timeMs < 0)) ||
           dialogue.lines.some(line => line.eventIds.some(id => !events.has(id)))) {
@@ -196,6 +198,7 @@ export class Recognition {
       if (dialogueId) this.finish('Сюжет восстановлен');
     } catch (problem) {
       if (request !== this.request) return;
+      if (mode === 'characters') this.stories.update(previous => ({ ...previous, characters: undefined }));
       const message = `Не удалось прочитать сюжет: ${(problem as Problem).message}`;
       if (dialogueId) this.finish('', message);
       else this.error.set(message);
