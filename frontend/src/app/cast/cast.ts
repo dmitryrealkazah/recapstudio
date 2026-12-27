@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Cast, CastEdit, CastGroup, Face, Operations, Problem, Project, RunEvent, SpeechModelEntry } from '../../bridge';
+import { BRIDGE, Cast, CastEdit, CastGroup, Face, hasWeSpeaker, Operations, Problem, Project, RunEvent, SpeechModelEntry } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { Draft } from '../materials/draft';
 import { Profiles } from '../models/profiles';
@@ -26,10 +26,13 @@ export class CastView {
   readonly catalog = signal<Cast | null>(null);
   readonly hasAnalysis = computed(() => this.catalog()?.groups.some(g => g.autoName || g.evidence?.length));
   readonly installed = signal(false);
-  readonly mobile = signal(false);
+  readonly method = signal<'sface' | 'mobilefacenet' | 'ensemble'>('sface');
+  readonly useProfiles = signal(false);
+  readonly voiceInstalled = signal(false);
   readonly mobileInstalled = signal(false);
   readonly canRegroup = computed(() => this.catalog()?.canRegroup &&
-    (this.mobile() ? this.mobileInstalled() : this.installed()));
+    (this.method() === 'mobilefacenet' || this.installed()) &&
+    (this.method() === 'sface' || this.mobileInstalled()));
   readonly loading = signal(false);
   readonly active = signal(false);
   readonly runId = signal('');
@@ -53,6 +56,19 @@ export class CastView {
   readonly emptySelection = new Set<string>();
   readonly selected = signal(this.emptySelection);
   readonly faceIds = computed(() => Array.from(this.selected()));
+  // @requirement REQ-CAST-002
+  readonly pairs = computed(() => {
+    const cast = this.catalog();
+    if (!cast?.suggestions?.length) return [];
+    const groups = new Map(cast.groups.map(g => [g.id, g]));
+    return cast.suggestions.flatMap(({ id, targetId, score, reason }) => {
+      const source = groups.get(id);
+      const target = groups.get(targetId);
+      return source && target && source !== target ? [{ source, target, score, reason }] : [];
+    });
+  });
+  readonly pairLocked = computed(() => this.active() || this.loading() || this.reading() ||
+    this.confirming() || !!this.selected().size || this.name() !== (this.group()?.name ?? ''));
   private request = 0;
   private readonly revision = computed(() => ({ inputRevision: this.project().inputRevision }));
 
@@ -84,6 +100,19 @@ export class CastView {
     return group.name ? `${group.name} · ${group.id}` : group.id;
   }
 
+  chooseMethod(value: string) {
+    if (value === 'sface' || value === 'mobilefacenet' || value === 'ensemble') this.method.set(value);
+  }
+
+  // @requirement REQ-CAST-004
+  compare(source: CastGroup, target: CastGroup, list: HTMLDetailsElement) {
+    if (this.pairLocked() || !this.pairs().some(p => p.source === source && p.target === target)) return;
+    this.open(source);
+    this.target.set(target);
+    this.confirming.set(true);
+    list.open = false;
+  }
+
   // @requirement REQ-CAST-003
   async refresh() {
     if (this.active() || this.reading()) return;
@@ -100,6 +129,7 @@ export class CastView {
     if (request !== this.request) return;
     this.finish('');
     this.speechModels = models.status === 'fulfilled' ? models.value.speechModels ?? [] : [];
+    this.voiceInstalled.set(models.status === 'fulfilled' && hasWeSpeaker(models.value.comparisonModels));
     this.installed.set(models.status === 'fulfilled' &&
       !!models.value.faceModels?.some(m => m.state === 'downloaded'));
     this.mobileInstalled.set(models.status === 'fulfilled' && !!models.value.comparisonModels?.some(
@@ -173,13 +203,16 @@ export class CastView {
     if (operation === 'names') {
       const target = this.eventsModel();
       const transcriptId = this.transcriptId();
-      if (!cast || !target || !transcriptId) return;
-      params = { ...this.revision(), operation, castId: cast.castId, transcriptId, target };
+      // @requirement REQ-FACT-010
+      if (!cast || !target || !transcriptId || (this.useProfiles() && !this.voiceInstalled())) return;
+      params = { ...this.revision(), operation, castId: cast.castId, transcriptId, target,
+        ...(this.useProfiles() ? { voiceModel: 'profiles' as const } : {}) };
     } else if (operation === 'regroup') {
       // @requirement REQ-CAST-002
       if (!cast || !this.canRegroup()) return;
+      const faceModel = this.method();
       params = { ...this.revision(), operation, castId: cast.castId,
-        ...(this.mobile() ? { faceModel: 'mobilefacenet' as const } : {}) };
+        ...(faceModel === 'sface' ? {} : { faceModel }) };
     } else if (!this.installed()) return;
     const request = ++this.request;
     this.active.set(true);
@@ -296,7 +329,8 @@ export class CastView {
     const group = this.group();
     const current = this.catalog();
     if (!group || !current || this.active() || this.loading() || this.reading()) return;
-    if (change.action === 'merge' && !this.confirming()) return;
+    if (change.action === 'merge' && (!this.confirming() || this.selected().size ||
+      change.targetId !== this.target()?.id)) return;
     const request = ++this.request;
     this.active.set(true);
     this.confirming.set(false);

@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, Fact, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
+import { BRIDGE, Dialogue, Fact, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
   RunEvent, Scene, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, profile, Profiles, same } from '../models/profiles';
@@ -40,7 +40,12 @@ export class Insights {
   readonly result = signal<Insight | null>(null);
   readonly memory = signal('');
   readonly voices = signal('');
-  readonly wespeaker = signal(false);
+  readonly method = signal<InsightSummary['voiceModel']>(undefined);
+  readonly voiceInstalled = signal(false);
+  readonly modelError = signal('');
+  private modelRequest = 0;
+  readonly voiceLabels = { builtin: 'Встроенный способ', wespeaker: 'WeSpeaker',
+    profiles: 'Голосовые профили · Silero VAD + WeSpeaker' };
   readonly inputs = computed<InsightInputs>(() => ({
     ...(this.memory() ? { memoryId: this.memory() } : {}),
     ...(this.voices() ? { speakersId: this.voices() } : {}),
@@ -68,7 +73,7 @@ export class Insights {
     });
   }
 
-  ngOnDestroy() { ++this.request; }
+  ngOnDestroy() { ++this.request; ++this.modelRequest; }
 
   ngOnChanges(changes: SimpleChanges) {
     if (!changes['source']) return;
@@ -84,7 +89,27 @@ export class Insights {
   toggle() {
     if (this.locked()) return;
     this.expanded.update(open => !open);
-    if (this.expanded()) this.list();
+    if (this.expanded()) {
+      this.list();
+      this.checkModels();
+    }
+  }
+
+  chooseMethod(value: string) {
+    if (value === '') this.method.set(undefined);
+    if (value === 'wespeaker' || value === 'profiles') this.method.set(value);
+  }
+
+  private async checkModels() {
+    const request = ++this.modelRequest;
+    this.voiceInstalled.set(false);
+    this.modelError.set('');
+    try {
+      const { comparisonModels } = await this.bridge.call('models', { locations: true });
+      if (request === this.modelRequest) this.voiceInstalled.set(hasWeSpeaker(comparisonModels));
+    } catch (problem) {
+      if (request === this.modelRequest) this.modelError.set((problem as Problem).message);
+    }
   }
 
   private async list() {
@@ -112,13 +137,16 @@ export class Insights {
   // @requirement REQ-FACT-006
   // @requirement REQ-FACT-008
   async generate(kind: Kind) {
+    // @requirement REQ-FACT-010
+    const voiceModel = kind === 'speakers' ? this.method() : undefined;
+    if (voiceModel && !this.voiceInstalled()) return;
     if (this.locked() || (kind === 'review' && !this.source().narrativeId) ||
       ((kind === 'review' || kind === 'draft') && !this.memory())) return;
     const request = ++this.request;
     const target = kind === 'facts' || kind === 'review' ? this.profiles.assignments().audit : undefined;
     const options = {
       kind,
-      ...(kind === 'speakers' && this.wespeaker() ? { voiceModel: 'wespeaker' as const } : {}),
+      ...(voiceModel ? { voiceModel } : {}),
       ...(kind === 'facts' && this.voices() ? { speakersId: this.voices() } : {}),
       ...(kind === 'draft' || kind === 'review' ? { memoryId: this.memory() } : {}),
       ...(kind === 'draft' ? { modelsForDraft: this.models() } : {}),

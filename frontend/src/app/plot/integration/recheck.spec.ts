@@ -48,6 +48,9 @@ async function setup(withReport = false, defer: Command['method'][] = []) {
     if (defer.includes(cmd.method)) return;
     const respond = (data: object) => reply(cmd, data);
     switch (cmd.method) {
+      case 'models': return respond({ models: [], comparisonModels: [
+        { bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: 'downloaded' },
+      ] });
       case 'sceneSources': return respond({ sources: [{ ...source, variants: withReport ? [{
         analysisId: 'v', sceneModels: { blocks: text }, edited: true, elapsedMs: 100, sceneCount: 2, blockCount: 2,
         narratives: [{ narrativeId: 'n', storyModels: { recap: text }, elapsedMs: 200, threadCount: 1,
@@ -287,6 +290,52 @@ const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревае
   kind: 'suspicion', startMs: 2300, endMs: 2400, knownBy: ['Ира'], eventIds: ['e2'], segmentIds: ['s'],
   roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
 
+// @verifies REQ-FACT-010
+it('показывает основания профиля без весов, отличает прежние способы и блокирует только новый расчёт голосов', async () => {
+  const { click, field, change, calls, reply, settle } = await setup(false, ['models']);
+  await click('app-insights .toggle');
+  const saved = { ...voices, insightId: 'profile', voiceModel: 'profiles' };
+  reply(calls('insights')[0], { items: [saved, voices, { ...voices, insightId: 'ws', voiceModel: 'wespeaker' }] });
+  reply(calls('models')[0], { models: [], comparisonModels: [] });
+  await settle();
+  change('.voice-model', 'profiles');
+  expect(field('app-insights .speakers').disabled).toBe(true);
+  expect(field('app-insights').textContent).toContain('Скачайте или подключите WeSpeaker');
+  expect(field('.voices').textContent).toMatch(/profile.*Silero VAD.*voices.*Встроенный способ.*ws.*WeSpeaker/s);
+  await click('app-insights .saved');
+  reply(calls('insight')[0], { result: { ...saved, speakers: [{ segmentId: 's', startMs: 2300, endMs: 2400,
+    voice: 'Группа 2', name: 'Ира', status: 'candidate', reason: 'Совпала артикуляция в двух сценах', frameIds: ['a'] }] } });
+  await settle();
+  change('.voice-model', '');
+  expect(field('app-insights .speakers').disabled).toBe(false);
+  expect(field('app-insights article').textContent).toContain('Совпала артикуляция в двух сценах');
+  expect(field('app-insights').textContent).toContain('Способ сопоставления: Голосовые профили');
+  expect(calls('generateInsight')).toHaveLength(0);
+});
+
+// @verifies REQ-FACT-010
+it('сохраняет выбор профилей после отмены и отклоняет подмену ответа на WeSpeaker', async () => {
+  const { click, field, change, calls, reply, settle, emit } = await setup();
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [voices] });
+  await settle();
+  change('.voice-model', 'profiles');
+  await click('app-insights .speakers');
+  expect(field('.voice-model').disabled).toBe(true);
+  await click('app-insights .stop');
+  emit({ ...insight, event: 'stopped' });
+  await settle();
+  expect(field('.voice-model').value).toBe('profiles');
+  await click('app-insights .speakers');
+  expect(calls('generateInsight').map(c => c.params)).toEqual(Array(2).fill({ ...key, kind: 'speakers', voiceModel: 'profiles' }));
+  emit({ ...insight, runId: 'i2', event: 'insightReady', insightId: 'new' });
+  await settle();
+  reply(calls('insight')[0], { result: { ...voices, insightId: 'new', voiceModel: 'wespeaker', speakers: [] } });
+  await settle();
+  expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+  expect(field('.voices').value).toBe('');
+});
+
 // @verifies REQ-FACT-006
 it('отличает WeSpeaker от прежних голосов и отклоняет результат другого способа', async () => {
   const { click, field, change, calls, reply, settle, emit } = await setup();
@@ -294,7 +343,7 @@ it('отличает WeSpeaker от прежних голосов и откло�
   reply(calls('insights')[0], { items: [voices] });
   await settle();
   change('.voice-model', 'wespeaker');
-  expect(field('app-insights').textContent).toContain('Скачайте или подключите WeSpeaker');
+  expect(field('app-insights').textContent).toContain('WeSpeaker подключён');
   await click('app-insights .speakers');
   expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers', voiceModel: 'wespeaker' });
   emit({ ...insight, event: 'failed', error: { code: 'model', stage: 'insight', message: 'Нет весов' } });

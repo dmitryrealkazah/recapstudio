@@ -61,11 +61,14 @@ export type CastGroup = Character & {
   excluded: boolean; firstMs: number; count: number; samples: Face[];
   autoName?: boolean; evidence?: NameEvidence[];
 };
-export type Cast = { castId: string; groups: CastGroup[]; canRegroup?: boolean };
+export type Cast = {
+  castId: string; groups: CastGroup[]; canRegroup?: boolean;
+  suggestions?: { id: string; targetId: string; score: number; reason: string }[];
+};
 type CastRequest = Revision & (
   | { operation?: never }
-  | { operation: 'regroup'; castId: string; faceModel?: 'mobilefacenet' }
-  | { operation: 'names'; castId: string; transcriptId: string; target: Target }
+  | { operation: 'regroup'; castId: string; faceModel?: 'mobilefacenet' | 'ensemble' }
+  | { operation: 'names'; castId: string; transcriptId: string; target: Target; voiceModel?: 'profiles' }
 );
 type GroupSource = Revision & { castId: string; id: string };
 export type CastEdit =
@@ -149,7 +152,7 @@ export type ReviewRow = {
   factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
 };
 export type InsightSummary = InsightInputs & {
-  voiceModel?: 'wespeaker';
+  voiceModel?: 'wespeaker' | 'profiles';
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
@@ -209,6 +212,10 @@ export type SpeechModelEntry = LocatedModel & {
   files: ModelFile[];
   state: ModelEntry['state'];
 };
+export function hasWeSpeaker(models?: SpeechModelEntry[]) {
+  return !!models?.some(m => m.bundleId.toLowerCase() === 'wespeaker/wespeaker-voxceleb-resnet34-lm' &&
+    m.state === 'downloaded');
+}
 export type ModelEntry = LocatedModel & {
   state: 'available' | 'downloaded' | 'damaged';
   language: ModelFile;

@@ -16,9 +16,10 @@
         @if (catalog()?.canRegroup) {
           <label>Повторное сопоставление
             <select #faceModel class="face-model" [disabled]="loading() || reading()"
-              (change)="mobile.set(faceModel.value === 'mobilefacenet')">
-              <option value="sface" [selected]="!mobile()">SFace</option>
-              <option value="mobilefacenet" [selected]="mobile()">MobileFaceNet</option>
+              (change)="chooseMethod(faceModel.value)">
+              <option value="sface" [selected]="method() === 'sface'">SFace</option>
+              <option value="mobilefacenet" [selected]="method() === 'mobilefacenet'">MobileFaceNet</option>
+              <option value="ensemble" [selected]="method() === 'ensemble'">SFace + MobileFaceNet</option>
             </select>
           </label>
         }
@@ -33,8 +34,9 @@
     <p>Для поиска лиц скачайте исправный комплект «Персонажи» в разделе «Модели».</p>
   }
   @if (catalog()?.groups?.length && !active()) {
-    @if (catalog()?.canRegroup && mobile()) {
+    @if (catalog()?.canRegroup && method() !== 'sface') {
       <p>MobileFaceNet работает на процессоре. Установите зависимости Python: <code>uv sync --locked --extra speech</code>.
+        @if (method() === 'ensemble') { Нужны оба комплекта. Спорные пары останутся для ручной проверки. }
         @if (!mobileInstalled()) { Скачайте или подключите MobileFaceNet в «Модели» → «Модели для сравнения». }
       </p>
     }
@@ -52,8 +54,21 @@
             }
           </select>
         </label>
+        <label>Определение имён
+          <select #voice class="name-model" [disabled]="loading() || reading()"
+            (change)="useProfiles.set(voice.value === 'profiles')">
+            <option value="" [selected]="!useProfiles()">Без голосовых профилей</option>
+            <option value="profiles" [selected]="useProfiles()">Голосовые профили · Silero VAD + WeSpeaker</option>
+          </select>
+        </label>
+        @if (useProfiles()) {
+          <small>Профиль помогает различать говорящих, но не подтверждает имя сам по себе.
+            Silero VAD входит в faster-whisper: <code>uv sync --locked --extra speech</code>.
+            @if (!voiceInstalled()) { Скачайте или подключите WeSpeaker в «Модели» → «Модели для сравнения». }
+          </small>
+        }
       }
-      <button [disabled]="loading() || reading() || !transcriptId() || !eventsModel()"
+      <button [disabled]="loading() || reading() || !transcriptId() || !eventsModel() || (useProfiles() && !voiceInstalled())"
         (click)="start('names')">Определить имена</button>
       @if (eventsModel(); as model) {
         <small>События: {{ model.model }}</small>
@@ -71,6 +86,28 @@
   }
 </section>
 @if (catalog()?.groups?.length) {
+  @if (pairs().length) {
+    <details class="pairs" #list>
+      <summary>Спорные пары для ручной проверки ({{ pairs().length }})</summary>
+      <p>Сравните образцы. Оценка сходства не подтверждает личность. Группы пока разделены.</p>
+      @for (pair of pairs(); track $index) {
+        <article class="pair">
+          @for (item of [pair.source, pair.target]; track item.id) {
+            <div>
+              <strong>{{ label(item) }}</strong>
+              <span class="samples">
+                @for (face of item.samples; track face.faceId) {
+                  <img [src]="'data:image/jpeg;base64,' + face.jpeg" [alt]="label(item)" [title]="time(face.timeMs)" />
+                }
+              </span>
+            </div>
+          }
+          <div>Сходство: {{ pair.score }} · {{ pair.reason }}</div>
+          <button [disabled]="pairLocked()" (click)="compare(pair.source, pair.target, list)">Открыть объединение</button>
+        </article>
+      }
+    </details>
+  }
   <div class="workspace" [class.expanded]="source">
     <section>
       <div class="row">
@@ -151,8 +188,13 @@
           </details>
         }
         @if (hasAnalysis()) {
-          <p>При изменении состава групп или их участия в разметке удалятся автоматические имена и основания
-            этих групп. Это затронет и другие группы, чьи основания на них ссылаются.</p>
+          <p>При изменении состава групп, исключении из разметки или возврате в неё удалятся автоматические имена и основания.
+            Если имена определялись с голосовыми профилями, это затронет <strong>все группы</strong>.
+            Без профилей — только изменённые группы и те, чьи основания на них ссылаются.</p>
+        }
+        @if (pairs().length) {
+          <p>Переименование сохранит спорные пары. При изменении состава групп или их участия в разметке
+            исчезнут только пары с изменёнными группами.</p>
         }
         @if (destination) {
           <p>Цель: <strong>{{ label(destination) }}</strong></p>
@@ -161,7 +203,7 @@
               Сохранится {{ destination.name && !destination.autoName ? 'имя «' + destination.name + '»' : 'только ID ' + destination.id }}.
               Отдельной исходной группы больше не будет.</p>
             <div class="row">
-              <button [disabled]="busy || reading() || !!count"
+              <button class="confirm-merge" [disabled]="busy || reading() || !!count"
                 (click)="edit({ action: 'merge', targetId: destination.id })">Подтвердить объединение</button>
               <button (click)="confirming.set(false)">Отмена</button>
             </div>

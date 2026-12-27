@@ -25,7 +25,7 @@ const project: Project = {
   allowSilent: false, unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
 };
 
-async function setup(cast: Cast | null = saved, installed = true, mobile = false) {
+async function setup(cast: Cast | null = saved, installed = true, mobile = false, voice = false) {
   const commands: Command[] = [];
   let send!: (message: Message) => void;
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -36,7 +36,10 @@ async function setup(cast: Cast | null = saved, installed = true, mobile = false
     commands.push(cmd);
     if (cmd.method === 'models') reply(cmd, {
       models: [], speechModels: [speech], faceModels: installed ? [{ state: 'downloaded' }] : [],
-      comparisonModels: mobile ? [{ bundleId: 'sangwan001/findly-mobilefacenet', state: 'downloaded' }] : [],
+      comparisonModels: [
+        ...(mobile ? [{ bundleId: 'sangwan001/findly-mobilefacenet', state: 'downloaded' }] : []),
+        ...(voice ? [{ bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: 'downloaded' }] : []),
+      ],
     });
     if (cmd.method === 'audioTracks') reply(cmd, {
       film: project.film, inputRevision: project.inputRevision, tracks: [{ index: 2, language: 'rus' }],
@@ -71,8 +74,95 @@ async function setup(cast: Cast | null = saved, installed = true, mobile = false
   };
   await settle();
   const view: CastView = fixture.debugElement.query(By.directive(CastView)).componentInstance;
-  return { app, view, root, calls, click, buttons, button, page, reply, settle, emit: (m: Message) => send(m) };
+  const choose = async (selector: string, value: string) => {
+    const field = root.querySelector<HTMLSelectElement>(selector)!;
+    field.value = value;
+    field.dispatchEvent(new Event('change'));
+    await settle();
+  };
+  return { app, view, root, calls, click, buttons, button, page, reply, settle, choose, emit: (m: Message) => send(m) };
 }
+
+// @verifies REQ-CAST-002
+it.each([[true, false], [false, true], [true, true]])('для двух моделей требует оба комплекта (%s, %s)', async (face, mobile) => {
+  const { choose, calls, button, click, emit, settle, root } = await setup({ ...saved, canRegroup: true }, face, mobile);
+  await choose('.face-model', 'ensemble');
+  const start = button('Повторно сопоставить лица');
+  expect(start.disabled).toBe(!(face && mobile));
+  if (!face || !mobile) return;
+  await click(start);
+  expect(calls('recognizeCast')[0].params).toEqual({
+    inputRevision: 'input', castId: 'v1', operation: 'regroup', faceModel: 'ensemble',
+  });
+  emit({ type: 'event', stage: 'cast', runId: 'run1', event: 'failed',
+    error: { code: 'model', stage: 'cast', message: 'Повреждён комплект' } });
+  await settle();
+  expect(root.querySelector('[role=alert]')?.textContent).toContain('Повреждён комплект');
+  expect(root.querySelector<HTMLSelectElement>('.face-model')!.value).toBe('ensemble');
+  expect(calls('recognizeCast')).toHaveLength(1);
+});
+
+// @verifies REQ-CAST-002
+// @verifies REQ-CAST-004
+it('без весов открывает спорную пару с другой страницы, не заменяет выбор и ждёт подтверждения', async () => {
+  const suggestions = [{ id: 'p24', targetId: 'p1', score: .82, reason: 'Разные ракурсы' }];
+  const { root, click, buttons, calls, page, reply, settle } = await setup({ ...saved, suggestions }, false);
+  const list = root.querySelector<HTMLDetailsElement>('.pairs')!;
+  list.open = true;
+  expect(list.querySelectorAll('img')).toHaveLength(6);
+  expect(list.textContent).toMatch(/p24.*Аня.*0.82.*Разные ракурсы/s);
+  const compare = buttons('.pair button')[0];
+  await click(buttons('.group')[0]);
+  expect(compare.disabled).toBe(true);
+  await page();
+  await click(buttons('.faces button')[0]);
+  expect(compare.disabled).toBe(true);
+  await click('Снять выбор');
+  await click(compare);
+  expect(calls('castFaces').at(-1)?.params).toMatchObject({ id: 'p24' });
+  expect(root.textContent).toContain('Переименование сохранит спорные пары');
+  expect(root.textContent).toContain('исчезнут только пары с изменёнными группами');
+  expect(buttons('.confirm-merge')[0].disabled).toBe(true);
+  await page();
+  expect(compare.disabled).toBe(true);
+  await click('Отмена');
+  expect(calls('editCast')).toHaveLength(0);
+  list.open = true;
+  await click(compare);
+  await page();
+  await click('Подтвердить объединение');
+  expect(compare.disabled).toBe(true);
+  expect(calls('editCast')[0].params).toEqual({
+    inputRevision: 'input', castId: 'v1', id: 'p24', action: 'merge', targetId: 'p1',
+  });
+  reply(calls('editCast')[0], { cast: { castId: 'v2', groups: groups.slice(0, 24) } });
+  await settle();
+  expect(root.querySelector('.pairs')).toBeNull();
+});
+
+// @verifies REQ-CAST-007
+// @verifies REQ-FACT-010
+it.each([false, true])('явно запрашивает профили для имён только с WeSpeaker (%s)', async installed => {
+  const { choose, calls, click, reply, settle, button, emit, root } = await setup(saved, false, false, installed);
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
+  await settle();
+  await choose('app-cast select', 't2');
+  await choose('.name-model', 'profiles');
+  expect(button('Определить имена').disabled).toBe(!installed);
+  if (!installed) return;
+  await click('Определить имена');
+  expect(calls('recognizeCast')[0].params).toEqual({
+    inputRevision: 'input', operation: 'names', castId: 'v1', transcriptId: 't2', target, voiceModel: 'profiles',
+  });
+  await click('Остановить');
+  emit({ type: 'event', stage: 'cast', runId: 'run1', event: 'stopped' });
+  await settle();
+  expect(root.querySelector<HTMLSelectElement>('.name-model')!.value).toBe('profiles');
+  expect(calls('recognizeCast')).toHaveLength(1);
+  expect(root.textContent).toContain('Аня');
+});
 
 // @verifies REQ-CAST-002
 it('сопоставляет MobileFaceNet без YuNet и SFace, не подменяет модель после ошибки', async () => {
@@ -368,6 +458,8 @@ it('перед объединением предупреждает о сняти
   expect(root.textContent).toContain('Сохранится только ID p1');
   expect(root.textContent).not.toContain('Сохранится имя «Аня»');
   expect(root.textContent).toContain('удалятся автоматические имена и основания');
+  expect(root.textContent).toContain('с голосовыми профилями, это затронет все группы');
+  expect(root.textContent).toContain('Без профилей — только изменённые группы');
   expect(root.textContent).toContain('чьи основания на них ссылаются');
 });
 
