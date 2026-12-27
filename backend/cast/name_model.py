@@ -103,7 +103,16 @@ def _ask(
         )
         user = [{"type": "text", "text": user}, *images]
     schema = _object({"rows": {"type": "array", "items": _object(fields)}})
-    result = _reply(server, stop, _TEXT if images is None else _VISION, user, schema)
+    system = _TEXT if images is None else _VISION
+    # @requirement REQ-CAST-009
+    if "dialogue" in data:
+        system += """
+В dialogue voice обозначает голос, faceId — возможного говорящего.
+direct — подтверждение артикуляцией, profile — только подсказка по другим фразам,
+unknown и narrator не устанавливают персонажа. Не принимай перенос за подтверждение.
+По смене голосов и ответам различай говорящего, адресата и обсуждаемое третье лицо.
+Не назначай адресата по одному совпадению голоса или присутствию в кадре."""
+    result = _reply(server, stop, system, user, schema)
     try:
         if result.keys() != {"rows"}:
             raise ValueError
@@ -121,6 +130,35 @@ def _ask(
         raise ServerError(
             "Модель не завершила проверку имён в заданном формате."
         ) from exc
+
+
+# @requirement REQ-CAST-009
+def mentioned_name(text: str) -> str | None:
+    """Дословное упоминание для просмотра, без предположения о лице."""
+    token = r"[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?"
+    phrase = r"(?i:е[её]|его)\s+(?i:зовут)"
+    match = re.fullmatch(
+        rf"[\s—–-]*(?:({token})\s+{phrase}|{phrase}\s+({token}))[.!…\s]*", text
+    )
+    if not match:
+        return None
+    name = match[1] or match[2]
+    if name.casefold() in {
+        "как",
+        "так",
+        "не",
+        "кто",
+        "его",
+        "её",
+        "ее",
+        "они",
+        "там",
+        "где",
+        "зачем",
+        "почему",
+    }:
+        return None
+    return str(name)
 
 
 # @requirement REQ-CAST-007
@@ -246,11 +284,17 @@ def verify(
     speech: dict[str, str],
     candidates: list[Json],
     images: list[Json],
+    dialogue: list[Json] | None = None,
 ) -> list[Json]:
-    data = {
+    data: Json = {
         "speech": speech,
         "candidates": [[r["segmentId"], r["name"]] for r in candidates],
     }
+    if dialogue is not None:
+        data["dialogue"] = [
+            {key: row[key] for key in ("segmentId", "voice", "faceId", "basis")}
+            for row in dialogue
+        ]
     return [
         r
         for r in _ask(server, stop, data, images)

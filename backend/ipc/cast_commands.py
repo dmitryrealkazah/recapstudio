@@ -26,6 +26,7 @@ class Selection:
     target: Target | None = None
     face_model: str = "sface"
     profiles: bool = False
+    voice_model: str | None = None
 
     def speech(self) -> generation.Transcript:
         assert self.transcript_id is not None
@@ -63,8 +64,10 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
             return Selection(project, key, version, face_model=model)
     if fields.get("operation") == "names":
         required = base | {"transcriptId", "target"}
-        profiles = fields.get("voiceModel") == "profiles"
-        if fields.keys() != (required | {"voiceModel"} if profiles else required):
+        model = fields.get("voiceModel")
+        if model in ("profiles", "tracks", "community"):
+            required.add("voiceModel")
+        if fields.keys() != required:
             raise ValueError("Неверные параметры распознавания персонажей")
         transcript = fields["transcriptId"]
         if (
@@ -74,7 +77,17 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
         ):
             raise ValueError("Укажите идентификатор расшифровки")
         target = targets({"events": fields["target"]}, {"events"})["events"]
-        return Selection(project, key, version, transcript, target, profiles=profiles)
+        return Selection(
+            project,
+            key,
+            version,
+            transcript,
+            target,
+            profiles=model == "profiles",
+            voice_model=model
+            if isinstance(model, str) and model != "profiles"
+            else None,
+        )
     raise ValueError("Неверные параметры распознавания персонажей")
 
 
@@ -98,6 +111,43 @@ def read(
 # @requirement REQ-CAST-005
 def edit(project: ProjectFile, fields: dict[str, object]) -> dict[str, object]:
     return store.edit(project, fields)
+
+
+# @requirement REQ-CAST-010
+def _dialogues(
+    choice: Selection,
+    speech: generation.Transcript,
+    stop: Event,
+    progress: Callable[[int, int], None],
+) -> tuple[store.Face, list[store.Face]]:
+    from backend.generation import voice_map
+
+    assert choice.voice_model
+    version, annotations = store.annotations(choice.project)
+    if version != choice.version:
+        raise ValueError("Каталог устарел, обновите персонажей")
+    for faces in annotations.values():
+        for face in faces:
+            face["name"] = ""
+    rows = voice_map.analyze(
+        choice.project, speech, annotations, choice.voice_model, stop, progress
+    )
+    if stop.is_set():
+        raise InterruptedError
+    current = store._current(choice.project, version)
+    for segment, row in zip(speech["segments"], rows, strict=True):
+        if row["segmentId"] != segment["segmentId"]:
+            raise ValueError("Карта голосов не соответствует расшифровке")
+        if row["faceId"] and current.group(row["faceId"]).excluded:
+            raise ValueError("Персонаж исключён")
+    # @requirement REQ-CAST-011
+    current.clear_dialogues()
+    supported = voice_map.support(rows, current.suggestions, annotations)
+    return {
+        "voiceModel": choice.voice_model,
+        "transcriptId": choice.transcript_id,
+        "speakers": [{k: v for k, v in row.items() if k != "name"} for row in rows],
+    }, supported
 
 
 # @requirement REQ-CAST-002
@@ -151,13 +201,28 @@ def run(
                 # @requirement REQ-CAST-007
                 if store.cast_id(project) != choice.version:
                     raise ValueError("Каталог устарел, обновите персонажей")
+                speech = choice.speech()
+                dialogues = None
+                supported = None
+                if choice.voice_model:
+                    dialogues, supported = _dialogues(
+                        choice,
+                        speech,
+                        stop,
+                        lambda n, total: progress(500 * n // max(total, 1), 1000),
+                    )
+
+                def second_half(n: int, total: int) -> None:
+                    progress(500 + 500 * n // max(total, 1), 1000)
+
                 names = identify(
                     project,
-                    choice.speech(),
+                    speech,
                     choice.target,
                     stop,
-                    progress,
+                    second_half if dialogues else progress,
                     choice.profiles,
+                    dialogues["speakers"] if dialogues else None,
                 )
                 choice.speech()
                 store.automate(
@@ -166,6 +231,8 @@ def run(
                     commit,
                     names=names,
                     profiles=choice.profiles,
+                    dialogues=dialogues,
+                    suggestions=supported,
                 )
             else:
                 from backend.cast.regroup import regroup

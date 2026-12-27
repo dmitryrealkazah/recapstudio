@@ -312,6 +312,7 @@ def identify(
     stop: Event,
     progress: Callable[[int, int], None],
     profiles: bool = False,
+    dialogue: list[Json] | None = None,
 ) -> dict[str, Json]:
     def check() -> None:
         _check(stop)
@@ -325,6 +326,12 @@ def identify(
     index = {s["segmentId"]: i for i, s in enumerate(segments)}
     if len(index) != len(segments):
         raise ValueError("Повторный ID реплики.")
+    # @requirement REQ-CAST-009
+    if dialogue is not None:
+        for segment, line in zip(segments, dialogue, strict=True):
+            line.pop("mentionedName", None)
+            if mentioned := name_model.mentioned_name(segment["text"]):
+                line["mentionedName"] = mentioned
     empty: dict[str, Json] = {p: {"name": "", "evidence": []} for p in groups}
     if not any(not g.excluded for g in cast.groups.values()) or not segments:
         progress(1, 1)
@@ -356,7 +363,9 @@ def identify(
         candidates: dict[int, list[Json]] = defaultdict(list)
         for start in blocks:
             for row in name_model.select(server, stop, segments, start, start + batch):
-                candidates[index[row["segmentId"]]].append(row)
+                i = index[row["segmentId"]]
+                if dialogue is None or "mentionedName" not in dialogue[i]:
+                    candidates[i].append(row)
             advance()
         exchanges = {}
         for start in range(len(segments) - 3):
@@ -377,7 +386,9 @@ def identify(
             video = admit(project, stop)
             film = project.draft.film
             assert film is not None
-            if profiles:
+            if dialogue is not None:
+                audio = []
+            elif profiles:
                 from backend.generation import diarization
 
                 audio = diarization.voices(film, speech, stop, advance)
@@ -411,7 +422,18 @@ def identify(
             )
             # @requirement REQ-FACT-010
             profile_hints = None
-            if profiles:
+            # @requirement REQ-CAST-010
+            if dialogue is not None:
+                speaking = {}
+                profile_hints = {}
+                for i, row in enumerate(dialogue):
+                    if row["status"] != "candidate" or not row["faceId"]:
+                        continue
+                    if row["basis"] == "direct":
+                        speaking[i] = row["faceId"]
+                    elif row["basis"] == "profile":
+                        profile_hints[i] = row["faceId"]
+            elif profiles:
                 from backend.generation import speaker_profiles
 
                 evidence = speaker_profiles.inspect(
@@ -442,7 +464,7 @@ def identify(
                             selected[f] = i
                             frames[f"f{f}"] = (i, thumbs[f])
                 if selected:
-                    if not profiles:
+                    if not profiles and dialogue is None:
                         local = segments[window.start : window.stop]
                         sound = audio[window.start : window.stop]
                         evidence = speakers._inspect(
@@ -461,17 +483,14 @@ def identify(
                             if h["status"] == "candidate"
                         }
                     images, photos = _images(video, selected, segments, boxes, check)
+                    context_slice = slice(max(0, window.start - 2), window.stop + 2)
                     rows = name_model.verify(
                         server,
                         stop,
-                        {
-                            s["segmentId"]: s["text"]
-                            for s in segments[
-                                max(0, window.start - 2) : window.stop + 2
-                            ]
-                        },
+                        {s["segmentId"]: s["text"] for s in segments[context_slice]},
                         [c for i in active for c in candidates[i]],
                         images,
+                        dialogue[context_slice] if dialogue is not None else None,
                     )
                     for row in rows:
                         claim = _evidence(

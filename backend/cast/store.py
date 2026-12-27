@@ -159,6 +159,7 @@ class _Cast:
     manual: bool = False
     suggestions: list[Face] = field(default_factory=list)
     profiles: bool = False
+    dialogues: Face | None = None
 
     @property
     def can_regroup(self) -> bool:
@@ -175,7 +176,16 @@ class _Cast:
     def catalog(self) -> dict[str, Any]:
         groups = [g.summary() for g in self.groups.values()]
         groups.sort(key=lambda g: (-g["count"], g["firstMs"], g["id"]))
+        # @requirement REQ-CAST-010
+        extra: dict[str, Any] = {}
+        if self.dialogues:
+            speakers = [
+                dict(row, name=self.group(row["faceId"]).name if row["faceId"] else "")
+                for row in self.dialogues["speakers"]
+            ]
+            extra["dialogues"] = dict(self.dialogues, speakers=speakers)
         return {
+            **extra,
             "castId": self.version,
             "groups": groups,
             **({"suggestions": self.suggestions} if self.suggestions else {}),
@@ -186,6 +196,28 @@ class _Cast:
         if not isinstance(value, str) or value not in self.groups:
             raise ValueError("Неизвестный персонаж")
         return self.groups[value]
+
+    # @requirement REQ-CAST-011
+    def clear_dialogues(self) -> None:
+        self.dialogues = None
+        for pair in self.suggestions:
+            pair.pop("voiceSupport", None)
+
+    # @requirement REQ-CAST-011
+    def respect_manual_names(self, suggestions: list[Face]) -> None:
+        for pair in suggestions:
+            if not pair.get("voiceSupport"):
+                continue
+            left = self.group(pair["id"])
+            right = self.group(pair["targetId"])
+            if (
+                left.manual_name
+                and right.manual_name
+                and left.name
+                and right.name
+                and left.name.casefold() != right.name.casefold()
+            ):
+                pair.pop("voiceSupport")
 
     # @requirement REQ-CAST-009
     def invalidate(self, changed: set[str]) -> None:
@@ -198,6 +230,7 @@ class _Cast:
         for group in self.groups.values():
             if (
                 self.profiles
+                or self.dialogues is not None
                 or group.id in changed
                 or any(
                     row[role] in changed
@@ -206,6 +239,7 @@ class _Cast:
                 )
             ):
                 group.clear_analysis()
+        self.clear_dialogues()
 
     # @requirement REQ-CAST-004
     def apply(self, fields: Fields, *, automatic: bool = False) -> None:
@@ -218,6 +252,7 @@ class _Cast:
             source.name = _name(args.pop("name", None))
             source.manual_name = True
             source.evidence = []
+            self.respect_manual_names(self.suggestions)
         elif action == "exclude":
             excluded = args.pop("excluded", None)
             if not isinstance(excluded, bool):
@@ -262,6 +297,14 @@ class _Cast:
     # @requirement REQ-CAST-009
     def replay(self, operation: dict[str, Any]) -> None:
         if "names" in operation:
+            self.clear_dialogues()
+            self.dialogues = operation.get("dialogues")
+            if self.dialogues:
+                supported = {tuple(pair) for pair in operation["voiceSupport"]}
+                for pair in self.suggestions:
+                    if (pair["id"], pair["targetId"]) in supported:
+                        pair["voiceSupport"] = True
+                self.respect_manual_names(self.suggestions)
             self.profiles = operation.get("profiles", False)
             for gid, decision in operation["names"].items():
                 group = self.group(gid)
@@ -272,6 +315,7 @@ class _Cast:
                     row["jpeg"] = group.faces[row.pop("faceId")]["jpeg"]
                     group.evidence.append(row)
         elif "regroup" in operation:
+            self.clear_dialogues()
             for source, target in operation["regroup"]:
                 self.apply(
                     {"action": "merge", "id": source, "targetId": target},
@@ -441,6 +485,7 @@ def automate(
     merges: list[tuple[str, str]] | None = None,
     suggestions: list[Face] | None = None,
     profiles: bool = False,
+    dialogues: Face | None = None,
 ) -> None:
     with _edit_lock(project):
         result = _current(project, version)
@@ -449,19 +494,38 @@ def automate(
                 raise ValueError(
                     "Повторное сопоставление недоступно для этого каталога"
                 )
-            if not merges and (suggestions or []) == result.suggestions:
+            if (
+                not result.dialogues
+                and not merges
+                and (suggestions or []) == result.suggestions
+            ):
                 return
             operation: Fields = {"regroup": merges}
             if suggestions:
                 operation["suggestions"] = suggestions
         elif names is not None:
             changes = _decisions(result, names)
-            if not changes and (
-                profiles == result.profiles
-                or not any(g.evidence for g in result.groups.values())
+            if dialogues and suggestions:
+                suggestions = [pair.copy() for pair in suggestions]
+                result.respect_manual_names(suggestions)
+            if (
+                not changes
+                and dialogues == result.dialogues
+                and (dialogues is None or suggestions == result.suggestions)
+                and (
+                    profiles == result.profiles
+                    or not any(g.evidence for g in result.groups.values())
+                )
             ):
                 return
             operation = {"names": changes, "profiles": profiles}
+            if dialogues:
+                operation["dialogues"] = dialogues
+                operation["voiceSupport"] = [
+                    [pair["id"], pair["targetId"]]
+                    for pair in suggestions or []
+                    if pair.get("voiceSupport")
+                ]
         else:
             return
         result.replay(operation)
