@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { expect, it } from 'vitest';
-import { BRIDGE, Command, Message, RecheckAnswer, SceneSource } from '../../../bridge';
+import { BRIDGE, Command, Dialogue, Message, RecheckAnswer, SceneSource } from '../../../bridge';
 import { testBridge } from '../../../bridge/testing';
 import { Profiles } from '../../models/profiles';
 import { Plot } from '../plot';
@@ -37,7 +37,7 @@ const result: RecheckAnswer = {
 };
 const run = { type: 'event', stage: 'recheck', runId: 'run' } as const;
 
-async function setup(withReport = false, defer: Command['method'][] = []) {
+async function setup(withReport = false, defer: Command['method'][] = [], storyEvents: Dialogue['events'] = events) {
   let send!: (message: Message) => void;
   const commands: Command[] = [];
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -59,7 +59,7 @@ async function setup(withReport = false, defer: Command['method'][] = []) {
       case 'transcript': return respond({ transcript: { ...cmd.params, segments: [
         { segmentId: 's', startMs: 2300, endMs: 2400, text: 'Теперь знаю.' },
       ] } });
-      case 'dialogue': return respond({ dialogue: { ...cmd.params, events, lines: [] } });
+      case 'dialogue': return respond({ dialogue: { ...cmd.params, events: storyEvents, lines: [] } });
       case 'scenes': return respond({ analysis: withReport && cmd.params.dialogueId === 'd' ? analysis : null });
       case 'narrative': return respond({ result: { ...cmd.params, narrativeId: 'n', threads: [phase],
         links: [], plan: [phase], recap: [phase], elapsedMs: 200 } });
@@ -636,6 +636,47 @@ it('различает автовыбор и ручную область, не �
   await settle();
   expect(field('.answer').textContent).toMatch(/Распознавание недоступно: Нет языка.*00:00:01.200/s);
   expect(field('.answer img').src).toBe('data:image/png;base64,QQ==');
+});
+
+// @verifies REQ-FACT-008
+it('показывает фразы абзаца и не подменяет версию памяти при том же ID факта', async () => {
+  const { click, calls, reply, settle, field } = await setup(false, [], [
+    events[0], { ...events[1], text: 'Анна сожгла письмо.', frames: [{ frameId: 'b', timeMs: 2340 }] },
+  ]);
+  const draft = { kind: 'draft', memoryId: 'memory', insightId: 'draft', target: null, elapsedMs: 42 };
+  const scope = { memoryId: 'memory', throughMs: 2400, factIds: ['f'] };
+  const first = { ...scope, throughMs: 1200, factIds: [], blockIds: [1], text: 'Письмо.', sceneIds: [1] };
+  const row = { ...scope, title: 'Письмо', text: 'Ира сомневалась.', sceneIds: [1], blockIds: [2] };
+  const blocks = [{ ...analysis.scenes[0].blocks[0], ...first }, { ...analysis.scenes[1].blocks[0], ...scope }];
+  const result = { ...draft, facts: memory.facts,
+    scenes: [{ ...analysis.scenes[1], ...scope, blocks }],
+    threads: [row], links: [], plan: [first, row], recap: [first, row] };
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [facts, draft] });
+  await settle();
+  await click('[data-kind=draft]');
+  reply(calls('insight')[0], { result });
+  await settle();
+  expect(field('.evidence').textContent).not.toContain('Теперь знаю.');
+  expect(field('.evidence').textContent).not.toContain('Анна сожгла письмо.');
+  const evidence = field('.evidence ~ .evidence').textContent;
+  expect(evidence).toContain('Исходное описание · только для видимых действий: Анна сожгла письмо.');
+  expect(evidence).toContain('Говорящий и содержание речи в описании могут быть ошибочны');
+  expect(evidence).toContain('Подозрение');
+  expect(evidence).toContain('Теперь знаю.');
+  expect(evidence).toContain('Спросить о событии e2');
+  for (const change of [
+    { recap: [first, { ...row, memoryId: 'other' }] },
+    { links: [{ fromScene: 999, toScene: 1, text: 'Связь' }] },
+    { scenes: [{ ...result.scenes[0], blocks: [{ ...blocks[0], eventIds: ['e2'] }, blocks[1]] }] },
+    { scenes: [{ ...result.scenes[0], blocks: [{ ...blocks[0], throughMs: 2399 }, blocks[1]] }] },
+    { recap: [{ ...first, blockIds: [2] }, row] },
+  ]) {
+    await click('[data-kind=draft]');
+    reply(calls('insight').at(-1)!, { result: { ...result, ...change } });
+    await settle();
+    expect(field('app-insights').textContent).toContain('Анализ не соответствует источникам');
+  }
 });
 
 // @verifies REQ-FACT-008

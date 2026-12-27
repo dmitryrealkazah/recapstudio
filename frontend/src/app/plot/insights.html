@@ -168,16 +168,78 @@
       }
       @case ('draft') {
         <h3>Отдельный пересказ</h3>
-        @for (p of r.recap; track $index) { <p>{{ p.text }} <small>Сцены: {{ p.sceneIds.join(', ') }}</small></p> }
+        @if (r.facts) { <small>Память: {{ r.memoryId }}</small> }
+        @for (p of r.recap; track $index) {
+          <p>{{ p.text }} <small>Сцены: {{ p.sceneIds.join(', ') }}</small></p>
+          @if (p.factIds && p.throughMs !== undefined) {
+            <details class="evidence">
+              <summary>Источники к {{ time(p.throughMs) }} · {{ p.factIds.join(', ') || 'только события' }}</summary>
+              @for (id of p.factIds; track id) {
+                @let f = draftFacts().get(id)!;
+                <article>
+                  <strong>{{ f.id }} · {{ kinds[f.kind] }} · {{ time(f.revealedMs ?? f.endMs) }}</strong>
+                  <p>{{ f.text }} @if (f.certainty) { · {{ certainty[f.certainty] }} }</p>
+                  @for (key of participants; track key) {
+                    @let person = f.participants?.[key];
+                    @if (person || f.roles[key]) {
+                      <p>{{ roles[key] }}: {{ f.roles[key] || person?.characterId || 'не установлено' }}
+                        @if (person) {
+                          <small>{{ person.characterId }} · {{ basis[person.basis] }} · {{ person.segmentId }}
+                            {{ person.replyId }} {{ person.identityId }} {{ person.quote }} {{ person.reason }}</small>
+                        }
+                      </p>
+                    }
+                  }
+                  <p>Действие: {{ f.roles.action || 'не установлено' }} · Состояние: {{ f.roles.state || 'не установлено' }}</p>
+                  @if (f.eventTime; as at) { <p>Время события: «{{ at.text }}» · {{ at.segmentId }}</p> }
+                  @for (frame of f.frames; track frame.frameId) {
+                    @if (frame.timeMs === null || frame.timeMs <= p.throughMs) {
+                      <small>Кадр {{ frame.frameId }} @if (frame.timeMs !== null) { · {{ time(frame.timeMs) }} }</small>
+                    }
+                  }
+                  @if (f.knowledge) {
+                    @for (k of f.knowledge; track $index) {
+                      @if (k.sinceMs <= p.throughMs) {
+                        <p>{{ kinds[k.kind] }} · {{ k.person }} {{ k.characterId }} · с {{ time(k.sinceMs) }}</p>
+                      }
+                    }
+                  } @else { <p>{{ kinds[f.kind] }}: {{ f.knownBy.join(', ') || 'не установлено' }}</p> }
+                  @for (sid of f.segmentIds; track sid) {
+                    @let phrase = segments().get(sid)!;
+                    <p>{{ sid }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
+                  }
+                  @for (eid of f.eventIds; track eid) {
+                    <button class="ask" [disabled]="locked()" (click)="ask.emit({id: eid, claim: p.text})">Спросить о событии {{ eid }}</button>
+                  } @empty { <small>Без связанного события</small> }
+                </article>
+              }
+              @for (number of p.blockIds; track number) {
+                @let block = draftBlocks()[number - 1];
+                @for (eid of block.eventIds; track eid) {
+                  @let event = events().get(eid)!;
+                  <p>Хронология · {{ eid }} @if (!event.segmentIds.length) { · {{ event.text }} }</p>
+                  @if (event.segmentIds.length && event.frames?.length) {
+                    <p>Исходное описание · только для видимых действий: {{ event.text }}</p>
+                    <small>Говорящий и содержание речи в описании могут быть ошибочны. Сверьте с фразами и их основаниями.</small>
+                  }
+                  @for (sid of event.segmentIds; track sid) {
+                    @let phrase = segments().get(sid);
+                    @if (phrase) { <small>{{ sid }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</small> }
+                  }
+                }
+              }
+            </details>
+          }
+        }
         <h3>План</h3>
-        @for (p of r.plan; track $index) { <p>{{ p.text }} · Сцены: {{ p.sceneIds.join(', ') }}</p> }
+        @for (p of r.plan; track $index) { <p>{{ p.text }} · Сцены: {{ p.sceneIds.join(', ') }} <small>{{ p.factIds?.join(', ') }}</small></p> }
         <h3>Линии и связи</h3>
-        @for (t of r.threads; track $index) { <p>{{ t.title }} · {{ t.text }} · Сцены: {{ t.sceneIds.join(', ') }}</p> }
+        @for (t of r.threads; track $index) { <p>{{ t.title }} · {{ t.text }} · Сцены: {{ t.sceneIds.join(', ') }} <small>{{ t.factIds?.join(', ') }}</small></p> }
         @for (l of r.links; track $index) { <p>{{ l.fromScene }} → {{ l.toScene }} · {{ l.text }}</p> }
         <h3>Сцены отдельного варианта</h3>
         @for (s of r.scenes; track $index) {
           <article>{{ $index + 1 }} · {{ s.title }} · {{ s.summary }}
-            @for (b of s.blocks; track $index) { <p>{{ b.text }} · {{ b.eventIds.join(', ') }}</p> }
+            @for (b of s.blocks; track $index) { <p>{{ b.text }} · {{ b.eventIds.join(', ') }} <small>{{ b.factIds?.join(', ') }}</small></p> }
           </article>
         }
       }

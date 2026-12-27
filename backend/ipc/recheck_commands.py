@@ -183,12 +183,13 @@ def read(choice: Selection) -> dict[str, object]:
         if choice.film != cast_commands.source_key(choice.project):
             return empty
         try:
-            if choice.inputs() is None:
+            inputs = choice.inputs()
+            if inputs is None:
                 return empty
         except ValueError:
             return empty
         if choice.insight:
-            records = insight_commands.records(choice, identity)
+            records = insight_commands.records(choice, identity, inputs=inputs)
             if identity:
                 record = next(records, None)
                 return {

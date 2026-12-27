@@ -536,6 +536,7 @@ def test_draft_runs_all_stages_with_timed_memory_on_copies() -> None:
     story, speech, _, memory = _inputs()
     late = memory["facts"][1]
     late.update(
+        startMs=100,
         segmentIds=["s1", "s2"],
         eventIds=["e1", "e2"],
         kind="knowledge",
@@ -550,54 +551,49 @@ def test_draft_runs_all_stages_with_timed_memory_on_copies() -> None:
         seen.append(name)
         data = json.loads(body["messages"][1]["content"])
         if name == "blocks":
-            first, last = data["items"]
-            assert (
-                "Свидетельство 1" in first["text"]
-                and "Свидетельство 2" not in first["text"]
-            )
-            assert "Свидетельство 2" in last["text"] and "Иван" in last["text"]
-            return _reply(
-                {
-                    "join": False,
-                    "groups": [
-                        {"end": i, "text": t}
-                        for i, t in enumerate(("Разговор", "Раскрытие"), 1)
-                    ],
-                }
-            )
+            if len(seen) == 1:
+                assert data["items"][0]["facts"] == [memory["facts"][0]]
+                assert "Свидетельство 2" not in body["messages"][1]["content"]
+            else:
+                assert data["items"][-1]["facts"] == [late]
+            return _reply({"ends": [len(data["items"])]})
         if name == "scenes":
+            return _reply({"join": False, "ends": [2]})
+        if name == "sceneText":
+            return _reply({"title": "Дом", "summary": "Разговор", "importance": "high"})
+        if name == "threads":
+            assert data["sources"] == [[280, ["f1", "f2"]]]
+            return _reply({"threads": [{"sceneIds": [1]}], "links": []})
+        if name == "threadText":
             return _reply(
                 {
-                    "join": False,
-                    "groups": [
-                        {
-                            "end": i,
-                            "title": "Дом",
-                            "summary": "Разговор",
-                            "importance": "high",
-                        }
-                        for i in (1, 2)
-                    ],
+                    "threads": [{"title": "Разговор", "text": "Разговор дома."}],
+                    "links": [],
                 }
             )
-        first, last = data["scenes"]
-        assert "Свидетельство 2" not in first[-1] and "Свидетельство 2" in last[-1]
-        passage = {"sceneIds": [1, 2], "text": "Разговор дома."}
-        if name == "threads":
-            return _reply({"threads": [{**passage, "title": "Разговор"}], "links": []})
-        return _reply({name: [passage]})
+        assert data["facts"] == [memory["facts"][data["blockIds"][0] - 1]]
+        return _reply({"text": "Разговор дома."})
 
     server = Mock(chat=chat)
-    with (
-        patch("backend.generation.dialogue.connect", return_value=nullcontext(server)),
-        patch("backend.generation.narrative.connect", return_value=nullcontext(server)),
-    ):
-        draft = generate_draft(*inputs, {}, Event(), Mock())
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        draft = generate_draft(*inputs, {}, Event(), Mock(), "version")
     assert inputs == before
-    assert seen == ["blocks", "scenes", "threads", "plan", "recap"]
-    assert draft.keys() == {"scenes", "threads", "links", "plan", "recap"}
-    assert draft["scenes"][1]["summary"] == "Разговор"
-    assert draft["scenes"][1]["blocks"][0]["eventIds"] == ["e2"]
+    assert seen == [
+        "blocks",
+        "blocks",
+        "scenes",
+        "sceneText",
+        "threads",
+        "threadText",
+        "plan",
+        "plan",
+        "recap",
+        "recap",
+    ]
+    assert draft["facts"] == memory["facts"]
+    assert draft["scenes"][0]["summary"] == "Разговор"
+    assert draft["scenes"][0]["blocks"][1]["eventIds"] == ["e2"]
+    assert [r["sceneIds"] for r in draft["recap"]] == [[1], [1]]
 
 
 # @verifies REQ-FACT-007
@@ -620,4 +616,4 @@ def test_cancellation_after_request_does_not_publish_partial_results() -> None:
             )
         stop.clear()
         with pytest.raises(Cancelled):
-            generate_draft(story, speech, memory, {}, stop, Mock())
+            generate_draft(story, speech, memory, {}, stop, Mock(), "version")

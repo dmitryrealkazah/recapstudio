@@ -116,7 +116,11 @@ def prefix(choice: Selection, review: bool) -> str:
 
 
 def records(
-    choice: Selection, identity: str | None, *, chronology_only: bool = False
+    choice: Selection,
+    identity: str | None,
+    *,
+    chronology_only: bool = False,
+    inputs: Inputs | None = None,
 ) -> Iterator[dict[str, Any]]:
     files = Files(choice.project)
     files.index()
@@ -134,6 +138,28 @@ def records(
         record = json.loads(data)
         summary = record["summary"]
         if key == prefix(choice, summary["kind"] == "review") + summary["insightId"]:
+            if identity and summary["kind"] == "draft" and not chronology_only:
+                from backend.generation.fact_draft import validate_draft
+                from backend.generation.narrative import _links
+                from backend.generation.scenes import validate_scenes
+
+                inputs = inputs or choice.inputs()
+                if inputs is None:
+                    raise ValueError("Нет источников варианта.")
+                answer = record["answer"]
+                if "facts" not in answer and "memoryId" not in answer:
+                    # Прежний формат не содержит ссылок на отдельные факты.
+                    scenes = validate_scenes(answer["scenes"], inputs.story)
+                    _links(answer["links"], len(scenes))
+                else:
+                    validate_draft(
+                        answer,
+                        summary["memoryId"],
+                        dependencies(choice, summary)["memory"],
+                        inputs.story,
+                        inputs.speech,
+                        Event(),
+                    )
             yield record
 
 
@@ -151,6 +177,8 @@ def dependencies(choice: Selection, options: dict[str, Any]) -> dict[str, Any]:
         if record is None or record["summary"]["kind"] != kind:
             raise ValueError("Анализ не соответствует выбранной хронологии или виду.")
         result[argument] = record["answer"]
+        if options.get("kind") == "draft" and kind == "facts":
+            result["memoryId"] = record["summary"]["insightId"]
         if options.get("kind") == "facts" and kind == "speakers":
             result["profiles"] = record["summary"].get("voiceModel") == "profiles"
     return result
@@ -270,6 +298,14 @@ def generate(
         )
     from backend.generation.fact_draft import generate_draft
 
+    if not saved.get("memoryId") or saved["memoryId"] != options["memoryId"]:
+        raise ValueError("Не совпадает версия памяти.")
     return generate_draft(
-        story, speech, saved["memory"], options["modelsForDraft"], stop, progress
+        story,
+        speech,
+        saved["memory"],
+        options["modelsForDraft"],
+        stop,
+        progress,
+        saved["memoryId"],
     )

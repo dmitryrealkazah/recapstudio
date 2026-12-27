@@ -176,12 +176,24 @@ export type InsightSummary = InsightInputs & {
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
+type DraftSources = { memoryId: string; throughMs: number; factIds: string[] };
+type DraftPoint = Fragment & Partial<DraftSources> & { blockIds?: number[] };
+type Draft = {
+  kind: 'draft'; facts?: Fact[];
+  scenes: (Omit<Scene, 'blocks'> & Partial<DraftSources> & {
+    blocks: (Scene['blocks'][number] & Partial<DraftSources>)[];
+  })[];
+  threads: (Narrative['threads'][number] & Partial<DraftSources>)[];
+  links: Narrative['links'];
+  plan: DraftPoint[];
+  recap: DraftPoint[];
+};
 export type Insight = InsightSummary & (
   | { kind: 'speakers'; voiceModel?: 'wespeaker' | 'profiles'; speakers: SpeakerRow[] }
   | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
   | { kind: 'facts'; facts: Fact[] }
   | { kind: 'review'; rows: ReviewRow[] }
-  | ({ kind: 'draft'; scenes: Scene[] } & Pick<Narrative, 'threads' | 'links' | 'plan' | 'recap'>)
+  | Draft
 );
 export type RecheckOptions = InsightInputs & { independent?: boolean; region?: Region };
 export type RecheckSummary = RecheckOptions & {

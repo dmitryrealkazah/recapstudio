@@ -270,8 +270,73 @@ export class Insights {
       case 'facts': return result.facts.every(f => valid(f) && this.validFact(f));
       case 'review': return !!this.source().narrativeId && result.rows.every(r =>
         valid(r) && r.sceneIds.every(id => !!this.scenes()[id - 1]));
-      case 'draft': return result.scenes.every(s => s.blocks.every(b => b.eventIds.every(id => this.events().has(id))));
+      case 'draft': {
+        const ids = result.scenes.flatMap(s => s.blocks.flatMap(b => b.eventIds));
+        if (JSON.stringify(ids) !== JSON.stringify([...this.events().keys()]) ||
+          !result.links.every(l => Number.isInteger(l.fromScene) && Number.isInteger(l.toScene) &&
+            l.fromScene >= 1 && l.fromScene < l.toScene && l.toScene <= result.scenes.length)) return false;
+        if (!result.facts) return result.recap.every(p => !p.factIds && !p.memoryId); // До сохранения ссылок.
+        return result.facts.every(f => valid(f) && this.validFact(f)) && this.validDraft(result);
+      }
     }
+  }
+
+  // @requirement REQ-FACT-008
+  private validDraft(r: Extract<Insight, { kind: 'draft' }>) {
+    const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const facts = r.facts!;
+    const blocks = r.scenes.flatMap((s, i) => s.blocks.map(b => ({ ...b, scene: i + 1 })));
+    if (!r.memoryId || !blocks.length || !r.threads.length || r.plan.length !== r.recap.length) return false;
+    const embargo = new Map<string, number>();
+    for (const f of facts) if (f.revealedMs && f.revealedMs > f.endMs) {
+      for (const id of f.segmentIds) embargo.set(id, Math.max(embargo.get(id) ?? 0, f.revealedMs));
+    }
+    const before = new Set<number>();
+    const after = new Set<number>();
+    const times = new Map(facts.map(f => {
+      const at = Math.max(f.endMs, ...f.segmentIds.map(id => embargo.get(id) ?? 0));
+      if (at > f.endMs || f.kind === 'knowledge' || f.certainty === 'admission' || f.certainty === 'confirmed') before.add(at);
+      if (f.kind === 'suspicion') after.add(at);
+      for (const k of f.knowledge ?? []) if (k.sinceMs > at) {
+        before.add(k.sinceMs);
+        after.add(k.sinceMs);
+      }
+      return [f.id, [...new Set([at, ...(f.knowledge ?? []).map(k => Math.max(at, k.sinceMs))])].sort((a, b) => a - b)];
+    }));
+    if (times.size !== facts.length) return false;
+    let prefix = 0;
+    let last = 0;
+    const starts: number[] = [];
+    for (const b of blocks) {
+      if (!b.factIds || b.memoryId !== r.memoryId || !(b.factIds.length || b.eventIds.length)) return false;
+      const shown = b.factIds.map(id => times.get(id)?.shift() ?? -1);
+      for (const id of b.eventIds) {
+        const event = this.events().get(id)!;
+        prefix = Math.max(prefix, ...event.segmentIds.map(i =>
+          Math.max(this.segments().get(i)?.endMs ?? -1, embargo.get(i) ?? 0)),
+          ...(event.frames ?? []).map(f => f.timeMs));
+        shown.push(prefix);
+      }
+      if (Math.min(...shown) < last || Math.max(...shown) !== b.throughMs) return false;
+      starts.push(Math.min(...shown));
+      last = b.throughMs!;
+    }
+    if ([...times.values()].some(t => t.length)) return false;
+    const matches = (row: typeof r.scenes[number] | typeof r.plan[number], selected: typeof blocks) =>
+      selected.length && row.memoryId === r.memoryId && row.throughMs === selected.at(-1)?.throughMs &&
+      equal(row.factIds, [...new Set(selected.flatMap(b => b.factIds))]);
+    if (!r.scenes.every((s, i) => matches(s, blocks.filter(b => b.scene === i + 1))) ||
+      !r.threads.every(t => t.sceneIds.every((n, i) => Number.isInteger(n) && n > (t.sceneIds[i - 1] ?? 0) &&
+        n <= r.scenes.length) && matches(t, blocks.filter(b => t.sceneIds.includes(b.scene))))) return false;
+    if (!equal(r.plan.flatMap(p => p.blockIds), blocks.map((_, i) => i + 1))) return false;
+    return r.plan.every((p, i) => {
+      const selected = p.blockIds!.map(id => blocks[id - 1]);
+      const start = starts[p.blockIds![0] - 1];
+      if ([...before].some(at => start < at && at <= p.throughMs!) ||
+        [...after].some(at => start <= at && at < p.throughMs!)) return false;
+      return [p, r.recap[i]].every(row => equal(row.blockIds, p.blockIds) &&
+        equal(row.sceneIds, [...new Set(selected.map(b => b.scene))]) && matches(row, selected));
+    });
   }
 
   // @requirement REQ-FACT-008
@@ -283,11 +348,11 @@ export class Insights {
     const sources = f.segmentIds.map(id => this.segments().get(id)!);
     const frames = new Set(f.frames?.map(ref => ref.frameId));
     if (f.startMs !== Math.min(...sources.map(s => s.startMs)) || f.endMs !== Math.max(...sources.map(s => s.endMs)) ||
-      f.revealedMs !== f.endMs || !f.certainty || frames.size !== f.frames?.length ||
+      !Number.isInteger(f.revealedMs) || f.revealedMs! < f.endMs || !f.certainty || frames.size !== f.frames?.length ||
       !f.frames?.every(ref => (ref.segmentIds.length || ref.eventIds.length) &&
         ref.segmentIds.every(id => ids.has(id)) && ref.eventIds.every(id => f.eventIds.includes(id) &&
           this.events().get(id)?.frames?.some(source => source.frameId === ref.frameId && source.timeMs === ref.timeMs))) ||
-      !f.knowledge?.every(k => f.knownBy.includes(k.person) && k.sinceMs === f.endMs && k.kind === f.kind) ||
+      !f.knowledge?.every(k => f.knownBy.includes(k.person) && Number.isInteger(k.sinceMs) && k.sinceMs >= f.endMs && k.kind === f.kind) ||
       (f.eventTime && (!ids.has(f.eventTime.segmentId) ||
         !this.segments().get(f.eventTime.segmentId)?.text.includes(f.eventTime.text)))) return false;
     const people = f.participants;
@@ -298,6 +363,16 @@ export class Insights {
           ref.frameId === id && ref.segmentIds.includes(p.replyId ?? p.identityId ?? p.segmentId))));
     });
   }
+
+  readonly draftFacts = computed(() => {
+    const r = this.result();
+    return new Map((r?.kind === 'draft' ? r.facts ?? [] : []).map(f => [f.id, f]));
+  });
+
+  readonly draftBlocks = computed(() => {
+    const r = this.result();
+    return r?.kind === 'draft' ? r.scenes.flatMap(s => s.blocks) : [];
+  });
 
   // @requirement REQ-FACT-007
   readonly groups = computed(() => {

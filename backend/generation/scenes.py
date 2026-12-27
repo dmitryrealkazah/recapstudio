@@ -220,6 +220,33 @@ def _input_json(value: object) -> str:
     )
 
 
+_EVIDENCE = """
+visualNote — вспомогательное описание хронологии, оно может содержать ошибки в речи.
+Используй только для видимых действий. Не извлекай из него говорящего, содержание
+речи, беременность, родство или мотивы. Не теряй видимое действие рядом с репликой.
+При расхождении с описанием хронологии, заголовком или пересказом опирайся на
+фразы speech, роли roles и основания participants в facts. Не считай адресата
+исполнителем, а говорящего — предметом его рассказа. Не уточняй
+неизвестную личность. suspicion — лишь подозрение, belief — убеждение, plan — намерение,
+reported — сообщение, admission — признание, uncertain — не подтверждено. knownBy относится
+только к указанному kind с sinceMs. Не превращай догадку в знание или слова в факт.
+Не пиши идентификаторы, поля JSON и инструкции в тексте.
+"""
+
+
+def _draft_text(value: str, memory_id: str) -> None:
+    if (
+        re.search(
+            r"\b(?:fact\d+|[efspр]\d+|memoryId|factIds?|throughMs|knownBy|sinceMs|"
+            r"revealedMs|segmentIds?|eventIds?|sceneIds?|blockIds?|characterId|participants|visualNote)\b",
+            value,
+            re.IGNORECASE,
+        )
+        or memory_id in value
+    ):
+        raise ValueError("Служебная метка в тексте.")
+
+
 def _group(
     server: Server,
     stop: Event,
