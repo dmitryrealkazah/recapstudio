@@ -66,6 +66,36 @@ def _keys(project: ProjectFile) -> list[str]:
     return files.keys("voicemap")
 
 
+# @verifies REQ-FACT-010
+# @verifies REQ-FACT-012
+def test_local_speech_replaces_v1_refusal(
+    project: ProjectFile, speech: Transcript
+) -> None:
+    faces = {5: [{"id": "P001", "name": "", "box": [0.1, 0.2, 0.3, 0.4]}]}
+    active = frozenset(range(0, 900, 20))
+    reason = "Неоднозначное сходство голосов."
+    evidence = [_Evidence(["f5"], {"P001": ""})] + [_Evidence()] * 6
+    with (
+        patch.object(
+            turns, "voices", return_value=[Voice("", active, reason)] * 7
+        ) as voices,
+        patch.object(active_faces, "inspect", return_value=evidence) as inspect,
+    ):
+        with patch.object(voice_map, "_VERSION", "voice-map-v1"):
+            old = voice_map.analyze(project, speech, faces, "tracks", Event(), Mock())
+        assert old[0]["basis"] == "unknown"
+        voices.return_value = [Voice("", active, reason, local_speech=True)] * 7
+        rows = voice_map.analyze(project, speech, faces, "tracks", Event(), Mock())
+        assert rows[0]["basis"] == "direct" and rows[0]["voice"] == ""
+        assert rows[0]["faceId"] == "P001"
+        assert all(not row["faceId"] for row in rows[1:])
+        assert (
+            voice_map.analyze(project, speech, faces, "tracks", Event(), Mock()) == rows
+        )
+        assert voices.call_count == inspect.call_count == 2
+        assert len(_keys(project)) == 2
+
+
 # @verifies REQ-FACT-006
 # @verifies REQ-FACT-011
 def test_models_in_saved_reports(tmp_path: Path) -> None:
@@ -184,6 +214,20 @@ def test_pair_uses_only_cached_observations(
     pair = {"id": "P002", "targetId": "P001"}
     assert voice_map.support(rows, [pair], faces) == [dict(pair, voiceSupport=True)]
     assert voice_map.support(rows[1:], [pair], faces) == [pair]
+    speech["segments"][0]["text"] = (
+        "Оле вру, что я свободен, а с Аллой продолжаю встречаться."
+    )
+    with (
+        patch.object(
+            turns, "voices", return_value=[Voice("A", frozenset({0}), "")] * 7
+        ),
+        patch.object(
+            active_faces, "inspect", return_value=evidence + [_Evidence()] * 3
+        ),
+    ):
+        revised = voice_map.analyze(project, speech, faces, "tracks", Event(), Mock())
+    assert "границы расшифровки" in revised[0]["reason"]
+    assert voice_map.support(revised, [pair], faces) == [pair]
 
 
 # @verifies REQ-FACT-006

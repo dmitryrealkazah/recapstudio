@@ -17,6 +17,16 @@ from backend.project import ProjectFile
 from backend.project.admission import admit
 from backend.shots import _check_film
 
+_VERSION = "voice-map-v2"
+
+
+# @requirement REQ-FACT-011
+def _suspect_timing(segment: Segment) -> bool:
+    # Экспериментальная граница для русской речи: не менее 12 гласных
+    # и строго больше 10 гласных в секунду по времени расшифровки.
+    vowels = sum(char in "аеёиоуыэюя" for char in segment["text"].lower())
+    return vowels >= 12 and vowels * 1000 > 10 * (segment["endMs"] - segment["startMs"])
+
 
 def _repeated(rows: list[Json]) -> bool:
     return any(
@@ -38,7 +48,14 @@ def _observe(segment: Segment, group: Voice, item: _Evidence) -> Json:
         "basis": "unknown",
         "status": "unknown",
     }
-    if not group.active_ms or (not group.label and not group.short_speech):
+    if _suspect_timing(segment):
+        row["voice"] = ""
+        row["reason"] = (
+            "Неправдоподобно быстрый темп речи. Перепроверьте границы расшифровки."
+        )
+    elif not group.active_ms or not (
+        group.label or group.short_speech or group.local_speech
+    ):
         row["voice"] = ""
         row["reason"] = group.reason or "Нет однозначного голоса."
     elif item.competing or len(item.moving) > 1:
@@ -48,6 +65,11 @@ def _observe(segment: Segment, group: Voice, item: _Evidence) -> Json:
     elif item.frames and item.moving:
         row["observedFaceId"] = next(iter(item.moving))
         row["reason"] = "Движение губ совпадает с речью."
+        if group.local_speech and not group.label:
+            row["reason"] += (
+                " Внутри фразы голос устойчив, но его не удалось однозначно "
+                "связать с голосовым профилем фильма."
+            )
     elif item.frames:
         row["reason"] = "Не подтверждено движение губ."
     else:
@@ -203,7 +225,7 @@ def analyze(
     geometry = {
         i: [(box["id"], box["box"]) for box in boxes] for i, boxes in faces.items()
     }
-    inputs = ("voice-map-v1", model, asdict(video.film), speech, geometry)
+    inputs = (_VERSION, model, asdict(video.film), speech, geometry)
     key = (
         "voicemap-"
         + sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
