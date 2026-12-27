@@ -12,12 +12,41 @@
       }
     } @else {
       <button class="primary" [disabled]="loading() || reading() || !installed()" (click)="start()">Распознать персонажей</button>
+      @if (catalog()?.groups?.length) {
+        <button [disabled]="loading() || reading() || !installed() || !catalog()?.canRegroup"
+          (click)="start('regroup')">Повторно сопоставить лица</button>
+      }
       <button (click)="models.emit()">Перейти к моделям</button>
       <button [disabled]="loading() || reading()" (click)="refresh()">Обновить список</button>
     }
   </div>
   @if (!loading() && !installed()) {
     <p>Для поиска лиц скачайте исправный комплект «Персонажи» в разделе «Модели».</p>
+  }
+  @if (catalog()?.groups?.length && !active()) {
+    @if (!catalog()?.canRegroup) {
+      <p>Повторное сопоставление недоступно для этого каталога.</p>
+    }
+    <div class="row">
+      <button [disabled]="loading() || reading()" (click)="findTranscripts()">Найти расшифровки</button>
+      @if (transcripts().length) {
+        <label>Расшифровка
+          <select #speech [disabled]="loading()" (change)="transcriptId.set(speech.value)">
+            <option value="">Выберите дорожку и модель</option>
+            @for (item of transcripts(); track item.id) {
+              <option [value]="item.id" [selected]="item.id === transcriptId()">{{ item.label }}</option>
+            }
+          </select>
+        </label>
+      }
+      <button [disabled]="loading() || reading() || !transcriptId() || !eventsModel()"
+        (click)="start('names')">Определить имена</button>
+      @if (eventsModel(); as model) {
+        <small>События: {{ model.model }}</small>
+      } @else {
+        <small>Для определения имён назначьте модель с поддержкой изображений этапу «События» в разделе «Модели».</small>
+      }
+    </div>
   }
   @if (status()) { <p class="accent" role="status">{{ status() }}</p> }
   @if (error()) { <p role="alert">{{ error() }}</p> }
@@ -48,6 +77,8 @@
             <button class="group" [disabled]="busy || !!count" [attr.aria-expanded]="source === item"
               (click)="open(source === item ? null : item)">
               {{ label(item) }}
+              @if (item.autoName) { <small class="accent">Автоматическое имя</small> }
+              @else if (item.evidence?.length) { <small>Есть варианты имени</small> }
               <span class="samples">
                 @for (face of item.samples; track face.faceId) {
                   <img [src]="'data:image/jpeg;base64,' + face.jpeg" alt="" [title]="time(face.timeMs)" />
@@ -75,19 +106,45 @@
         <div class="row">
           <input #title aria-label="Имя персонажа" placeholder="Без имени — только ID"
             [value]="name()" [disabled]="busy" (input)="name.set(title.value)" />
-          <button [disabled]="busy || reading() || name().trim() === source.name"
+          <button [disabled]="busy || reading() || !name().trim() || name().trim() === source.name"
             (click)="edit({ action: 'rename', name: name().trim() })">
-            {{ name().trim() ? 'Сохранить имя' : 'Убрать имя' }}
+            Сохранить имя
           </button>
+          @if (source.name) {
+            <button [disabled]="busy || reading()" (click)="edit({ action: 'rename', name: '' })">Убрать имя</button>
+          }
           <button [disabled]="busy || reading()" (click)="edit({ action: 'exclude', excluded: !source.excluded })">
             {{ source.excluded ? 'Вернуть в разметку' : 'Исключить из разметки' }}
           </button>
         </div>
+        <!-- @requirement REQ-CAST-009 -->
+        @if (source.evidence?.length) {
+          <details>
+            <summary>{{ source.autoName ? 'Автоматическое имя' : 'Имя не установлено' }} · Основания ({{ source.evidence?.length }})</summary>
+            @for (row of source.evidence; track $index) {
+              <article class="evidence">
+                <img [src]="'data:image/jpeg;base64,' + row.jpeg" [alt]="'Лицо в кадре ' + row.frameId" />
+                <div>
+                  <strong>{{ row.name }}</strong>
+                  @if (row.conflict) { <strong class="error"> · Противоречие</strong> }
+                  <p>{{ time(row.timeMs) }} · {{ row.segmentId }} · кадр {{ row.frameId }}</p>
+                  <p>«{{ row.text }}»</p>
+                  <p>Говорит: {{ row.speaker || 'неизвестно' }} · Адресат: {{ row.addressee || 'неизвестно' }} · О ком говорят: {{ row.subject || 'неизвестно' }}</p>
+                  <p>{{ row.reason }}</p>
+                </div>
+              </article>
+            }
+          </details>
+        }
+        @if (hasAnalysis()) {
+          <p>При изменении состава групп или их участия в разметке удалятся автоматические имена и основания
+            этих групп. Это затронет и другие группы, чьи основания на них ссылаются.</p>
+        }
         @if (destination) {
           <p>Цель: <strong>{{ label(destination) }}</strong></p>
           @if (confirming()) {
             <p>Объединить всю группу «{{ label(source) }}» с «{{ label(destination) }}»?
-              Сохранится {{ destination.name ? 'имя «' + destination.name + '»' : 'только ID ' + destination.id }}.
+              Сохранится {{ destination.name && !destination.autoName ? 'имя «' + destination.name + '»' : 'только ID ' + destination.id }}.
               Отдельной исходной группы больше не будет.</p>
             <div class="row">
               <button [disabled]="busy || reading() || !!count"

@@ -7,6 +7,11 @@ section { padding: 1rem; }
 p { margin: .75rem 0 0; }
 p + .row { margin-top: .6rem; }
 progress { accent-color: #65e5c4; }
+select { max-width: 100%; font: inherit; background: #11161c; color: inherit; border: 1px solid #70849b; padding: .4rem; border-radius: .45rem; }
+details { margin-top: .8rem; }
+summary { cursor: pointer; color: #65e5c4; }
+.evidence { display: grid; grid-template-columns: min(25%, 6rem) 1fr; gap: .75rem; margin-top: .6rem; padding: .65rem; }
+.evidence p { margin-top: .3rem; }
 .expanded { display: grid; grid-template-columns: minmax(17rem, 2fr) minmax(0, 3fr); gap: .8rem; align-items: start; }
 .cards, .faces { display: grid; gap: .6rem; overflow: auto; padding: .3rem; align-content: start; }
 .cards { grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr)); max-height: 65vh; }

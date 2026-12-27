@@ -1,7 +1,9 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Cast, CastEdit, CastGroup, Face, Problem, Project, RunEvent } from '../../bridge';
+import { BRIDGE, Cast, CastEdit, CastGroup, Face, Operations, Problem, Project, RunEvent, SpeechModelEntry } from '../../bridge';
 import { timecode } from '../generation/dialogue';
+import { Draft } from '../materials/draft';
+import { Profiles } from '../models/profiles';
 
 @Component({
   selector: 'app-cast',
@@ -10,11 +12,19 @@ import { timecode } from '../generation/dialogue';
 })
 export class CastView {
   private readonly bridge = inject(BRIDGE);
+  private readonly draft = inject(Draft);
+  private readonly profiles = inject(Profiles);
+  readonly eventsModel = computed(() => this.profiles.assignments().events);
+  private speechModels: SpeechModelEntry[] = [];
+  readonly transcripts = signal<{ id: string; label: string }[]>([]);
+  readonly transcriptId = signal('');
+  private task = '';
   readonly project = input.required<Project>();
   readonly models = output();
   readonly recognized = output();
   readonly time = timecode;
   readonly catalog = signal<Cast | null>(null);
+  readonly hasAnalysis = computed(() => this.catalog()?.groups.some(g => g.autoName || g.evidence?.length));
   readonly installed = signal(false);
   readonly loading = signal(false);
   readonly active = signal(false);
@@ -75,6 +85,8 @@ export class CastView {
     if (this.active() || this.reading()) return;
     const request = ++this.request;
     this.loading.set(true);
+    this.transcripts.set([]);
+    this.transcriptId.set('');
     this.error.set('');
     this.status.set('Чтение каталога…');
     const [models, catalog] = await Promise.allSettled([
@@ -83,6 +95,7 @@ export class CastView {
     ]);
     if (request !== this.request) return;
     this.finish('');
+    this.speechModels = models.status === 'fulfilled' ? models.value.speechModels ?? [] : [];
     this.installed.set(models.status === 'fulfilled' &&
       !!models.value.faceModels?.some(m => m.state === 'downloaded'));
     if (catalog.status === 'fulfilled') this.accept(catalog.value.cast);
@@ -113,15 +126,64 @@ export class CastView {
     this.open(null);
   }
 
+  // @requirement REQ-CAST-007
+  async findTranscripts() {
+    if (this.active() || this.loading() || this.reading()) return;
+    const request = ++this.request;
+    this.loading.set(true);
+    this.error.set('');
+    this.status.set('Поиск сохранённых расшифровок…');
+    this.transcripts.set([]);
+    this.transcriptId.set('');
+    try {
+      const tracks = await this.draft.recognitionTracks(this.project());
+      const found = [];
+      for (const track of tracks) {
+        for (const { bundleId, revision, title } of this.speechModels) {
+          if (request !== this.request) return;
+          const { transcript } = await this.bridge.call('transcript', {
+            ...this.revision(), streamIndex: track.index, bundleId, revision,
+          });
+          if (!transcript?.segments.length || transcript.streamIndex !== track.index ||
+              transcript.bundleId !== bundleId || transcript.revision !== revision) continue;
+          const label = [`Дорожка ${track.index}`, track.language, track.title, title].filter(Boolean).join(' · ');
+          found.push({ id: transcript.transcriptId, label });
+        }
+      }
+      if (request !== this.request) return;
+      this.transcripts.set(found);
+      this.finish(found.length ? '' : 'Нет непустых расшифровок. Подготовьте речь на вкладке «Распознавание».');
+    } catch (problem) {
+      if (request === this.request) this.finish('', (problem as Problem).message);
+    }
+  }
+
   // @requirement REQ-CAST-002
-  async start() {
-    if (this.active() || this.loading() || this.reading() || !this.installed()) return;
+  // @requirement REQ-CAST-007
+  async start(operation?: 'names' | 'regroup') {
+    if (this.active() || this.loading() || this.reading()) return;
+    const cast = this.catalog();
+    let params: Operations['recognizeCast'][0] = this.revision();
+    if (operation === 'names') {
+      const target = this.eventsModel();
+      const transcriptId = this.transcriptId();
+      if (!cast || !target || !transcriptId) return;
+      params = { ...this.revision(), operation, castId: cast.castId, transcriptId, target };
+    } else {
+      if (!this.installed()) return;
+      if (operation === 'regroup') {
+        if (!cast?.canRegroup) return;
+        params = { ...this.revision(), operation, castId: cast.castId };
+      }
+    }
     const request = ++this.request;
     this.active.set(true);
-    this.status.set('Поиск и сравнение лиц…');
+    this.task = operation === 'names' ? 'Определение имён' :
+      operation === 'regroup' ? 'Повторное сопоставление лиц' : 'Поиск и сравнение лиц';
+    this.status.set(`${this.task}…`);
     this.error.set('');
     try {
-      const { runId } = await this.bridge.call('recognizeCast', this.revision());
+      const { runId } = await this.bridge.call('recognizeCast', params);
       if (request === this.request) this.runId.set(runId);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
@@ -156,10 +218,10 @@ export class CastView {
     switch (event.event) {
       case 'progress':
         this.status.set(event.current != null && event.total != null
-          ? `Поиск лиц · ${event.current} из ${event.total}` : 'Поиск и сравнение лиц…');
+          ? `${this.task} · ${event.current} из ${event.total}` : `${this.task}…`);
         return;
       case 'failed': return this.finish('', event.error.message);
-      case 'stopped': return this.finish('Распознавание остановлено');
+      case 'stopped': return this.finish(`${this.task}: остановлено`);
       case 'castReady': {
         const request = ++this.request;
         this.runId.set('');
@@ -172,7 +234,7 @@ export class CastView {
             this.reset(null);
             return this.finish('', 'Готовый каталог не найден. Обновите список.');
           }
-          this.finish('Распознавание завершено');
+          this.finish(`${this.task}: готово`);
           this.accept(cast);
         } catch (problem) {
           if (request === this.request) this.finish('', (problem as Problem).message);
@@ -224,6 +286,7 @@ export class CastView {
   }
 
   // @requirement REQ-CAST-004
+  // @requirement REQ-CAST-008
   async edit(change: CastEdit) {
     const group = this.group();
     const current = this.catalog();
@@ -249,7 +312,7 @@ export class CastView {
         this.group.set(updated);
         const target = this.target();
         if (target) this.target.set(cast.groups.find(g => g.id === target.id) ?? null);
-        if (change.action === 'rename') this.name.set(updated.name);
+        if (change.action === 'rename' || this.name().trim() === group.name) this.name.set(updated.name);
       } else {
         this.open(updated);
       }

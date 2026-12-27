@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import { BRIDGE, Cast, Command, Message, Project } from '../../../bridge';
 import { testBridge } from '../../../bridge/testing';
 import { App } from '../../app';
+import { Profiles } from '../../models/profiles';
 import { CastView } from '../cast';
 
 const faces = Array.from({ length: 49 }, (_, i) => ({ faceId: `f${i}`, timeMs: i * 500, jpeg: 'AA==' }));
@@ -12,6 +13,12 @@ const groups = Array.from({ length: 25 }, (_, i) => ({
   count: faces.length, samples: faces.slice(0, 3),
 }));
 const saved = { castId: 'v1', groups };
+const speech = { bundleId: 'asr', revision: 'r1', title: 'Whisper' };
+const target = { baseUrl: 'http://127.0.0.1:8080/v1', context: 65536, reasoning: 'off', model: 'vision' } as const;
+const evidence = {
+  name: 'Аня', segmentId: 's1', text: 'Я Аня', timeMs: 1800, frameId: 'f45', jpeg: 'AQ==',
+  speaker: 'p1', addressee: '', subject: 'p1', reason: 'Представление.', conflict: false,
+};
 const project: Project = {
   path: 'D:\\Проект', name: 'Серия', film: 'film.mkv', inputRevision: 'input', csv: '', voiceDir: '',
   mode: 'narration', radiusSeconds: 15, readingSpeed: 15, lineLimit: 42, audioStream: null,
@@ -27,7 +34,10 @@ async function setup(cast: Cast | null = saved, installed = true) {
   const bridge = testBridge((cmd, emit) => {
     send = emit;
     commands.push(cmd);
-    if (cmd.method === 'models') reply(cmd, { models: [], faceModels: installed ? [{ state: 'downloaded' }] : [] });
+    if (cmd.method === 'models') reply(cmd, { models: [], speechModels: [speech], faceModels: installed ? [{ state: 'downloaded' }] : [] });
+    if (cmd.method === 'audioTracks') reply(cmd, {
+      film: project.film, inputRevision: project.inputRevision, tracks: [{ index: 2, language: 'rus' }],
+    });
     if (cmd.method === 'cast' && calls('cast').length === 1) reply(cmd, { cast });
     if (cmd.method === 'recognizeCast') reply(cmd, { runId: `run${calls('recognizeCast').length}` });
   });
@@ -167,6 +177,7 @@ it.each(['Распознать персонажей', 'Обновить спис
 it('ограничивает список, фильтрует и отбрасывает запоздалую страницу другой группы без моделей', async () => {
   const { root, calls, click, button, buttons, page, reply, settle } = await setup(saved, false);
   expect(button('Распознать персонажей').disabled).toBe(true);
+  expect(button('Повторно сопоставить лица').disabled).toBe(true);
   expect(button('Перейти к моделям').disabled).toBe(false);
   expect(buttons('.group')).toHaveLength(24);
   expect(buttons('.group')[0].textContent).toContain('Лиц: 49 · с 00:00:01.250');
@@ -184,6 +195,94 @@ it('ограничивает список, фильтрует и отбрасы�
   await settle();
   expect(buttons('.faces button')).toHaveLength(48);
   expect(root.textContent).not.toContain('Обновите каталог');
+});
+
+// @verifies REQ-CAST-007
+it('сопоставляет отдельно от поиска лиц, выбирает расшифровку без сюжета и останавливает определение имён', async () => {
+  const { root, calls, click, button, emit, reply, settle, app } = await setup({ ...saved, canRegroup: true });
+  await click('Повторно сопоставить лица');
+  expect(calls('recognizeCast')[0].params).toEqual({ inputRevision: 'input', castId: 'v1', operation: 'regroup' });
+  const run = { type: 'event', stage: 'cast', runId: 'run1' } as const;
+  emit({ ...run, event: 'castReady' });
+  await settle();
+  reply(calls('cast')[1], { cast: { ...saved, castId: 'v2', canRegroup: false } });
+  await settle();
+  expect(button('Повторно сопоставить лица').disabled).toBe(true);
+  TestBed.inject(Profiles).assignments.set({});
+  await click('Найти расшифровки');
+  expect(calls('transcript')[0].params).toEqual({ inputRevision: 'input', streamIndex: 2, bundleId: 'asr', revision: 'r1' });
+  reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
+  await settle();
+  const select = root.querySelector<HTMLSelectElement>('app-cast select')!;
+  expect(select.textContent).toContain('Дорожка 2 · rus · Whisper');
+  select.value = 't2';
+  select.dispatchEvent(new Event('change'));
+  await settle();
+  expect(button('Определить имена').disabled).toBe(true);
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await settle();
+  await click('Определить имена');
+  expect(calls('recognizeCast')[1].params).toEqual({
+    inputRevision: 'input', operation: 'names', castId: 'v2', transcriptId: 't2', target,
+  });
+  expect(calls('sceneSources')).toHaveLength(0);
+  expect(app.locked()).toBe(true);
+  await click('Остановить');
+  expect(calls('stop')[0].params).toEqual({ runId: 'run2' });
+  emit({ ...run, runId: 'run2', event: 'stopped' });
+  await settle();
+  expect(root.textContent).toContain('Определение имён: остановлено');
+  expect(root.textContent).toContain('Аня');
+  expect(app.locked()).toBe(false);
+  expect(root.querySelector<HTMLSelectElement>('app-cast select')!.value).toBe('t2');
+});
+
+// @verifies REQ-CAST-007
+it('не предлагает пустую расшифровку и не переносит запоздавший ответ в другой проект', async () => {
+  const { app, calls, click, button, root, reply, settle } = await setup();
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  const transcript = { ...speech, streamIndex: 2, transcriptId: 'old', segments: [] };
+  reply(calls('transcript')[0], { transcript });
+  await settle();
+  expect(root.textContent).toContain('Нет непустых расшифровок');
+  expect(button('Определить имена').disabled).toBe(true);
+  await click('Найти расшифровки');
+  app.restore({ ...project, path: 'D:\\Другой' });
+  await settle();
+  reply(calls('cast')[1], { cast: saved });
+  reply(calls('transcript')[1], { transcript: { ...transcript, segments: [{}] } });
+  await settle();
+  expect(root.querySelector('app-cast select')).toBeNull();
+  expect(button('Определить имена').disabled).toBe(true);
+  expect(button('Повторно сопоставить лица').disabled).toBe(true);
+});
+
+// @verifies REQ-CAST-008
+// @verifies REQ-CAST-009
+it('показывает основания автоматического и спорного имени, позволяет отклонить назначение', async () => {
+  const disputed = { ...groups[0], evidence: [{ ...evidence, conflict: true, subject: 'p0' }] };
+  const named = { ...groups[1], autoName: true, evidence: [evidence] };
+  const { root, calls, click, buttons, page, reply, settle } = await setup({ castId: 'v1', groups: [disputed, named] });
+  expect(buttons('.group')[1].textContent).toContain('Автоматическое имя');
+  await click(buttons('.group')[1]);
+  await page();
+  root.querySelector('summary')!.click();
+  const row = root.querySelector('.evidence')!;
+  expect(row.querySelector('img')?.getAttribute('src')).toBe('data:image/jpeg;base64,AQ==');
+  for (const text of ['00:00:01.800', 's1', 'f45', 'Я Аня', 'Говорит: p1', 'Адресат: неизвестно', 'О ком говорят: p1', 'Представление.']) {
+    expect(row.textContent).toContain(text);
+  }
+  await click('Убрать имя');
+  expect(calls('editCast')[0].params).toEqual({ inputRevision: 'input', castId: 'v1', id: 'p1', action: 'rename', name: '' });
+  reply(calls('editCast')[0], { cast: { castId: 'v2', groups: [disputed, { ...groups[1], name: '' }] } });
+  await settle();
+  expect(root.textContent).not.toContain('Автоматическое имя');
+  expect(root.querySelector('.evidence')).toBeNull();
+  await click(buttons('.group')[0]);
+  await page();
+  expect(buttons('.group')[0].textContent).not.toContain('Аня');
+  expect(root.querySelector('.evidence')?.textContent).toContain('Противоречие');
 });
 
 // @verifies REQ-CAST-004
@@ -214,12 +313,54 @@ it('не теряет выбор между страницами, при иск�
   expect(calls('editCast')[2].params).toEqual({ ...source, action: 'split' });
 });
 
-// @verifies REQ-CAST-004
-it('после переименования требует проверить оба имени перед объединением', async () => {
-  const { root, calls, click, buttons, page, reply, settle } = await setup();
+// @verifies REQ-CAST-008
+// @verifies REQ-CAST-009
+it('перед объединением предупреждает о снятии автоимени цели и зависимых оснований', async () => {
+  const { root, click, buttons, page } = await setup({
+    castId: 'v1', groups: [groups[0], { ...groups[1], autoName: true, evidence: [evidence] }],
+  });
+  await click(buttons('.group')[0]);
+  await page();
+  await click(buttons('.target')[0]);
+  await click('Объединить группы…');
+  expect(root.textContent).toContain('Сохранится только ID p1');
+  expect(root.textContent).not.toContain('Сохранится имя «Аня»');
+  expect(root.textContent).toContain('удалятся автоматические имена и основания');
+  expect(root.textContent).toContain('чьи основания на них ссылаются');
+});
+
+// @verifies REQ-CAST-008
+it.each(['Аня', 'Нина'])('после исключения сохраняет в поле «%s» только ручной черновик', async value => {
+  const { root, click, buttons, button, page, reply, calls, settle } = await setup({
+    castId: 'v1', groups: [{ ...groups[1], autoName: true, evidence: [evidence] }],
+  });
   await click(buttons('.group')[0]);
   await page();
   const input = root.querySelector<HTMLInputElement>('input[aria-label="Имя персонажа"]')!;
+  expect(input.value).toBe('Аня');
+  if (value !== input.value) {
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    await settle();
+  }
+  await click('Исключить из разметки');
+  reply(calls('editCast')[0], { cast: { castId: 'v2', groups: [{ ...groups[1], name: '', excluded: true }] } });
+  await settle();
+  expect(input.value).toBe(value === 'Аня' ? '' : value);
+  expect(button('Сохранить имя').disabled).toBe(value === 'Аня');
+  expect(root.querySelector('.evidence')).toBeNull();
+});
+
+// @verifies REQ-CAST-004
+// @verifies REQ-CAST-008
+it('после переименования требует проверить оба имени перед объединением', async () => {
+  const { root, calls, click, buttons, page, reply, settle } = await setup({
+    castId: 'v1', groups: [{ ...groups[0], name: 'Инна', autoName: true }, groups[1]],
+  });
+  await click(buttons('.group')[0]);
+  await page();
+  const input = root.querySelector<HTMLInputElement>('input[aria-label="Имя персонажа"]')!;
+  expect(input.value).toBe('Инна');
   input.value = 'Нина';
   input.dispatchEvent(new Event('input'));
   await settle();
@@ -227,9 +368,11 @@ it('после переименования требует проверить о
   expect(calls('editCast')[0].params).toMatchObject({ action: 'rename', name: 'Нина' });
   reply(calls('editCast')[0], { cast: { castId: 'v2', groups: [{ ...groups[0], name: 'Нина' }, groups[1]] } });
   await settle();
+  expect(root.textContent).not.toContain('Автоматическое имя');
   await click(buttons('.target')[0]);
   await click('Объединить группы…');
   expect(root.textContent).toContain('«Нина · p0» с «Аня · p1»');
+  expect(root.textContent).toContain('Сохранится имя «Аня»');
   expect(calls('editCast')).toHaveLength(1);
   await click('Подтвердить объединение');
   expect(calls('editCast')[1].params).toEqual({

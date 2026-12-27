@@ -53,8 +53,20 @@ type Model = { bundleId: string; revision: string };
 type Recognition = Model & Revision & { streamIndex: number };
 export type Face = { faceId: string; timeMs: number; jpeg: string };
 type Character = { id: string; name: string };
-export type CastGroup = Character & { excluded: boolean; firstMs: number; count: number; samples: Face[] };
-export type Cast = { castId: string; groups: CastGroup[] };
+type NameEvidence = {
+  name: string; segmentId: string; text: string; timeMs: number; frameId: string; jpeg: string;
+  speaker: string; addressee: string; subject: string; reason: string; conflict: boolean;
+};
+export type CastGroup = Character & {
+  excluded: boolean; firstMs: number; count: number; samples: Face[];
+  autoName?: boolean; evidence?: NameEvidence[];
+};
+export type Cast = { castId: string; groups: CastGroup[]; canRegroup?: boolean };
+type CastRequest = Revision & (
+  | { operation?: never }
+  | { operation: 'regroup'; castId: string }
+  | { operation: 'names'; castId: string; transcriptId: string; target: Target }
+);
 type GroupSource = Revision & { castId: string; id: string };
 export type CastEdit =
   | { action: 'rename'; name: string }
@@ -217,7 +229,7 @@ export type Operations = {
   validate: [Revision, Revision & { phraseIds: string[] }];
   preview: [Revision & Phrase, Revision & Phrase & { anchorMs: number }];
   build: [Revision, Attempt];
-  recognizeCast: [Revision, Attempt];
+  recognizeCast: [CastRequest, Attempt];
   cast: [Revision, { cast: Cast | null }];
   castFaces: [GroupSource & { offset: number }, { faces: Face[]; total: number }];
   editCast: [GroupSource & CastEdit, { cast: Cast | null }];
