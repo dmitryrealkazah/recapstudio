@@ -246,17 +246,28 @@ def regroup(
         check()
         for y in ids[i + 1 :]:
             check()
-            continuity = adjacent.get((x, y), 0)
-            if not continuity and (x not in reliable or y not in reliable):
-                continue
             if seen[x].isdisjoint(seen[y]):
-                score = _score(samples[x], samples[y], continuity)
+                score = _score(samples[x], samples[y], adjacent.get((x, y), 0))
                 if score:
                     edges.append((score, x, y))
         if i + 1 < len(ids):
             progress(count + i + 1, total)
     check()
-    result = _merges(edges, check)
+    # Не убираем конкурентов до разрешения неоднозначности. Качество
+    # может только отменить уже выбранную компоненту, не создать новую.
+    chosen = _merges(edges, check)
+    roots = dict(chosen)
+    rejected: set[str] = set()
+    # Благодаря полной связи в edges есть каждая пара внутри компоненты,
+    # в том числе пары, не содержащие её итоговый ID.
+    for _, x, y in edges:
+        check()
+        root = roots.get(x, x)
+        if root != roots.get(y, y):
+            continue
+        if (x not in reliable or y not in reliable) and (x, y) not in adjacent:
+            rejected.add(root)
+    result = [(source, root) for source, root in chosen if root not in rejected]
     check()
     progress(total, total)
     check()

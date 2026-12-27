@@ -89,6 +89,30 @@ def test_distant_groups_each_need_one_reliable_sample(small: str) -> None:
 
 
 # @verifies REQ-CAST-002
+def test_low_quality_competitor_still_blocks_ambiguous_merge() -> None:
+    groups = {"A": [_row("A", 0, 0)], "B": [_row("B", 50, 20)]}
+    assert _run(groups) == [("B", "A")]
+    # B и C видны одновременно и одинаково похожи на A.
+    groups["C"] = [_row("C", 50, 20)]
+    assert _run(groups) == []
+    groups["C"][0]["quality"] = 0.05
+    assert _run(groups) == []
+
+
+# @verifies REQ-CAST-002
+def test_low_quality_requires_continuity_even_between_noncentral_members() -> None:
+    groups = {
+        "A": [_row("A", 5, 0)],
+        "B": [_row("B", 0, 0)],
+        "C": [_row("C", 10, 0)],
+    }
+    assert _run(groups) == [("B", "A"), ("C", "A")]
+    # У A есть соседство с B и C, но между B и C его нет.
+    groups["C"][0]["quality"] = 0.05
+    assert _run(groups) == []
+
+
+# @verifies REQ-CAST-002
 def test_shared_frame_outside_both_samples_blocks_merge() -> None:
     groups = {
         key: [_row(key, start + i, 0) for i in range(23)] + [_row(key, 100, 0)]
