@@ -183,8 +183,15 @@ _NEUTRAL_START = re.compile(
 _VOICE = re.compile(r"\b(?:v|speaker_)\d+\b", re.IGNORECASE)
 
 
-def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) -> bool:
-    """Очищаем ответ; при вымышленном имени не восстанавливаем даже вид факта."""
+def _ground(
+    row: Json,
+    quote: str,
+    candidates: set[str],
+    voice_ids: set[str],
+    *,
+    check_roles: bool = False,
+) -> bool:
+    """Очищаем ответ; при вымышленном имени не доверяем даже виду факта."""
     words = set(_norm(quote).split())
 
     def supported(value: str) -> bool:
@@ -225,7 +232,13 @@ def _ground(row: Json, quote: str, candidates: set[str], voice_ids: set[str]) ->
             raise _InvalidFact("неизвестная метка голоса")
     # Не превращаем догадку в утверждение, даже если модель оставила роли пустыми.
     prose = _VOICE.sub("", row["text"])
-    unsupported = ungrounded(prose, prose=True)
+    unsupported = ungrounded(prose, prose=True) or (
+        check_roles
+        and any(
+            ungrounded(_VOICE.sub("", value))
+            for value in (*row["knownBy"], *row["roles"].values())
+        )
+    )
     if prose != row["text"] or unsupported:
         row["text"] = quote
         row["kind"] = "uncertain"
@@ -316,6 +329,14 @@ def _parse(
             if re.fullmatch(r"[sefpр]\d+", person.strip(), re.IGNORECASE):
                 raise _InvalidFact("идентификатор вместо имени")
         claimed_kind = row["kind"]
+        # Отдельная проверка первоисточника запрещена для смеси чужого
+        # имени с меткой, даже если сама метка знакома.
+        direct_suspicion = claimed_kind == "suspicion" and links.direct_suspicion(
+            ordered
+        )
+        check_suspicion = direct_suspicion and not any(
+            _VOICE.search(value) for value in (row["text"], *roles.values(), *known)
+        )
         # Номера полных карт не выдаём модели. В старом ответе разрешаем
         # распознать и убрать только метку самой фразы, не соседнего голоса.
         anchor = row["evidence"].get("speaker")
@@ -326,6 +347,7 @@ def _parse(
             " ".join(sources[key]["text"] for key in ordered),
             candidates,
             allowed,
+            check_roles=direct_suspicion,
         )
         evidence = row.pop("evidence")
         fact = {
@@ -337,7 +359,12 @@ def _parse(
                 dict.fromkeys(e for key in ordered for e in links.events.get(key, []))
             ),
         }
-        links.bind(fact, evidence, claimed_kind=claimed_kind if grounded else None)
+        links.bind(
+            fact,
+            evidence,
+            claimed_kind=claimed_kind if grounded else None,
+            check_suspicion=check_suspicion,
+        )
         if (
             not (fact["roles"]["action"] or fact["roles"]["state"])
             and row["kind"] != "uncertain"

@@ -551,6 +551,145 @@ def test_full_voice_map_is_private_and_suspicion_survives_a_label() -> None:
             generate_facts(story, speech, None, Event(), Mock(), hints, faces=faces)
 
 
+# @verifies REQ-FACT-001
+# @verifies REQ-FACT-006
+def test_suspicion_uses_only_direct_quote_after_invented_names() -> None:
+    quote = "Но вот подозреваю, что ребенок не от меня"
+    first = _claim(
+        "s0",
+        "Собеседник подозревает, что ребёнок Аллы не от него",
+        kind="suspicion",
+        speaker="Собеседник (s0)",
+        actor="я",
+        subject="ребенок",
+        action="быть",
+        state="не от меня",
+    )
+    first["knownBy"] = ["я"]
+    first["evidence"].update(actor="", subject="")
+    second = _claim(
+        "s0",
+        "Максим подозревает, что ребёнок не от него",
+        kind="suspicion",
+        speaker="Максим",
+        actor="Максим",
+        subject="ребёнок",
+        action="подозревать",
+    )
+    second["knownBy"] = ["Максим"]
+    for row in _saved(quote, first, second):
+        assert row["text"] == quote and row["kind"] == "suspicion"
+        assert row["certainty"] == "uncertain" and not row["important"]
+        assert row["roles"] == {
+            "speaker": "говорящий",
+            "actor": "говорящий",
+            "subject": "",
+            "addressee": "",
+            "state": "",
+            "action": "подозревать",
+        }
+        assert row["participants"]["actor"]["characterId"] == "P001"
+        assert row["knownBy"] == ["говорящий"]
+        assert row["knowledge"] == [
+            {
+                "kind": "suspicion",
+                "person": "говорящий",
+                "characterId": "P001",
+                "sinceMs": 80,
+            }
+        ]
+        assert (
+            not row["eventTime"] and "Максим" not in str(row) and "Аллы" not in str(row)
+        )
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("invented", ["text", "actor", "conflict"])
+def test_only_suspicion_survives_bad_name_or_conflicting_roles(invented: str) -> None:
+    quote = "Я подозреваю, что вчера Оля потеряла ключ."
+    claim = _claim(
+        "s0",
+        "Пётр подозревает Олю." if invented == "text" else quote,
+        kind="suspicion",
+        certainty="confirmed",
+        time="вчера",
+        speaker="Оля" if invented == "conflict" else "",
+        actor="Пётр" if invented == "actor" else "Оля",
+        subject="Оля",
+        action="потерять",
+        state="вчера",
+    )
+    claim["knownBy"] = ["Оля"]
+    (row,) = _saved(quote, claim)
+    assert row["text"] == quote and row["eventTime"] is None and not row["important"]
+    assert row["knowledge"] == [
+        {"kind": "suspicion", "person": "Я", "characterId": "P001", "sinceMs": 80}
+    ]
+    assert row["roles"]["actor"] == "Я" and row["roles"]["action"] == "подозревать"
+    assert not row["roles"]["subject"] and not row["roles"]["state"]
+    assert "P002" not in str(row) and "Пётр" not in str(row)
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "quote,kind",
+    [
+        ("Я знаю, что дверь закрыта.", "knowledge"),
+        ("Я подозреваю, что дверь закрыта.", "knowledge"),
+        ("Я подозреваю, что дверь закрыта.", "fact"),
+        ("Я не подозреваю, что дверь закрыта.", "suspicion"),
+        ("Я подозреваю, что дверь закрыта?", "suspicion"),
+        ("«Подозреваю, что дверь закрыта».", "suspicion"),
+        ("Он сказал, что я подозреваю, что дверь закрыта.", "suspicion"),
+    ],
+)
+def test_foreign_name_does_not_authorise_other_statements(
+    quote: str, kind: str
+) -> None:
+    claim = _claim(
+        "s0", "Пётр проверил дверь.", kind=kind, actor="Пётр", action="проверить"
+    )
+    (row,) = _saved(quote, claim)
+    assert row["kind"] == "uncertain" and row["text"] == quote
+    assert (
+        not row["knowledge"] and not row["knownBy"] and not any(row["roles"].values())
+    )
+
+
+# @verifies REQ-FACT-006
+def test_untrusted_suspicion_needs_one_direct_source_and_valid_references() -> None:
+    story, speech = _sources(2)
+    first, second = speech["segments"]
+    first["text"] = "Подозреваю, что поезд ушёл."
+    second["text"] = "Я подозреваю, что поезд ушёл."
+    story["events"][0]["segmentIds"] = ["s0", "s1"]
+    story["events"][0]["speakers"] = [
+        SpeechSource(
+            **first, basis="profile", faceId="P001", name="", reason="", frameIds=[]
+        ),
+        SpeechSource(
+            **second, basis="direct", faceId="P002", name="", reason="", frameIds=["f0"]
+        ),
+    ]
+    faces = {0: [{"id": "P001", "name": ""}, {"id": "P002", "name": ""}]}
+    profile = _claim(
+        "s0", "Михаил подозревает.", kind="suspicion", action="подозревать"
+    )
+    direct = _claim("s1", "Михаил подозревает.", kind="suspicion", action="подозревать")
+    with patch("backend.generation.facts.connect") as conn:
+        chat = conn.return_value.__enter__.return_value.chat
+        chat.return_value = _reply(profile, {**direct, "segmentIds": ["s0", "s1"]})
+        for row in generate_facts(story, speech, None, Event(), Mock(), faces=faces)[
+            "facts"
+        ]:
+            assert row["kind"] == "uncertain" and not row["knowledge"]
+    for bad in ({"actor": "foreign"}, {"time": "завтра"}):
+        with pytest.raises(ServerError):
+            _saved(
+                first["text"], {**profile, "evidence": {**profile["evidence"], **bad}}
+            )
+
+
 # @verifies REQ-FACT-003
 @pytest.mark.parametrize(
     "verb,action", [("знаю", "знать"), ("понял", "понять"), ("узнала", "узнать")]
@@ -585,9 +724,10 @@ def test_direct_speech_does_not_authorise_a_foreign_name_or_label() -> None:
         actor="v1",
         action="подозревать",
     )
-    (row,) = _saved(quote, claim)
-    assert "Аркадий" not in str(row) and "v1" not in str(row)
-    assert row["kind"] == "uncertain" and not row["knowledge"]
+    mixed = {**claim, "text": "v1 подозревает потерю письма.", "knownBy": ["Аркадий"]}
+    for row in _saved(quote, claim, mixed):
+        assert "Аркадий" not in str(row) and "v1" not in str(row)
+        assert row["kind"] == "uncertain" and not row["knowledge"]
     with pytest.raises(ServerError, match="метка лица"):
         _saved(quote, {**claim, "knownBy": ["P002"]})
 

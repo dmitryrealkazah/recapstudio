@@ -565,9 +565,26 @@ class Sources:
         return "uncertain" if claimed_kind == "suspicion" else "reported"
 
     # @requirement REQ-FACT-001
+    def direct_suspicion(self, ids: list[str]) -> bool:
+        if len(ids) != 1 or self.hints.get(ids[0], {}).get("basis") != "direct":
+            return False
+        text = self.segments[ids[0]]["text"]
+        statement = _SELF_REPORT.fullmatch(text)
+        return (
+            statement is not None
+            and statement["verb"].casefold() == "подозреваю"
+            and not _QUOTED.search(text)
+        )
+
+    # @requirement REQ-FACT-001
     # @requirement REQ-FACT-003
     def bind(
-        self, fact: Json, evidence: Json, *, claimed_kind: str | None = None
+        self,
+        fact: Json,
+        evidence: Json,
+        *,
+        claimed_kind: str | None = None,
+        check_suspicion: bool = False,
     ) -> None:
         ids = fact["segmentIds"]
         if evidence.keys() != {*PEOPLE, "time", "certainty"} or any(
@@ -643,6 +660,18 @@ class Sources:
             fact["text"] = " ".join(self.segments[s]["text"] for s in ids)
             fact["kind"] = certainty = "uncertain"
             fact["knownBy"] = []
+        # После проверки всех ссылок оставляем только саму реплику и
+        # прямую артикуляцию. Имя, предмет, время события и оценку важности
+        # из недостоверного разбора не используем.
+        if check_suspicion and (claimed_kind is None or conflict):
+            roles.update(dict.fromkeys(roles, ""))
+            for role in PEOPLE:
+                if role != "speaker":
+                    people[role] = self._person(role, "", key, ids)
+            fact.update(important=False, knownBy=[], text=text)
+            event_time = None
+            claimed_kind = "suspicion"
+            conflict = False
         if claimed_kind:
             certainty = (
                 self._mental_statement(fact, people, claimed_kind, conflict)
