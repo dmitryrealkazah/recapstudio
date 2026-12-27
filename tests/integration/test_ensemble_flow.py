@@ -16,14 +16,18 @@ from tests.integration.test_cast_store_flow import _faces, _save
 
 # @verifies REQ-CAST-002
 # @verifies REQ-CAST-005
-def test_both_models_before_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("quality", [0.8, 0.13])
+def test_both_models_before_commit(tmp_path: Path, quality: float) -> None:
     film = tmp_path / "film.mkv"
     film.write_bytes(b"film")
     project = create_project(tmp_path, Draft("Серия", 5, film))
     cv = import_module("cv2")
     ok, jpeg = cv.imencode(".jpg", np.full((112, 112, 3), 90, np.uint8))
     assert ok
-    rows = [dict(row, jpeg=b64encode(jpeg).decode("ascii")) for row in _faces()]
+    rows = [
+        dict(row, quality=quality, jpeg=b64encode(jpeg).decode("ascii"))
+        for row in _faces()
+    ]
     _save(project, rows)
     original = store.catalog(project)
     version = store.cast_id(project)
@@ -62,9 +66,14 @@ def test_both_models_before_commit(tmp_path: Path) -> None:
         progress = Mock()
         merges, suggestions = compare(groups, paths, mobile, Event(), progress)
         assert [c.args for c in progress.call_args_list] == [(i, 10) for i in range(11)]
-        assert merges == [("P002", "P001")] and not suggestions
         assert store.catalog(project) == original
-    store.automate(project, version, os.replace, merges=merges)
+    store.automate(project, version, os.replace, merges=merges, suggestions=suggestions)
     after = store.catalog(open_project(tmp_path))
+    if quality == 0.13:
+        assert not merges and len(suggestions) == 1
+        assert after and after["suggestions"] == suggestions
+        assert store.annotations(project)[1][300][0]["id"] == "P002"
+        return
+    assert merges == [("P002", "P001")] and not suggestions
     assert after and [group["count"] for group in after["groups"]] == [4]
     assert store.annotations(project)[1][300][0]["id"] == "P001"

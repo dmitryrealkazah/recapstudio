@@ -1,6 +1,7 @@
 """Сопоставление сохранённых появлений одновременно по двум моделям."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib import import_module
 from itertools import pairwise
 from pathlib import Path
@@ -16,14 +17,37 @@ type Pair = tuple[str, str]
 type Views = tuple[Vector, Vector]
 
 
+@dataclass
+class _Transitions:
+    best: float = 0
+    first_track: str | None = None
+    first_ms: int = 0
+    repeated: bool = False
+
+    def add(
+        self, track: str, time_ms: int, stable: bool, joint: float, weaker: float
+    ) -> None:
+        self.best = max(self.best, joint + 0.05 * stable)
+        if not stable or weaker < 0.36 or joint < 0.41:
+            return
+        # Границы приходят по времени. Чередование ID внутри одного трека
+        # и несколько разрывов на соседних кадрах не независимы.
+        if self.first_track is None:
+            self.first_track, self.first_ms = track, time_ms
+        elif track != self.first_track and time_ms - self.first_ms >= 1000:
+            self.repeated = True
+
+
 def _boundaries(
     frames: dict[int, list[Face]], seen: dict[str, set[int]], check: Callable[[], None]
-) -> list[tuple[Face, Face, bool]]:
+) -> tuple[list[tuple[Face, Face, bool, str]], set[str]]:
     # Продолжение трека должно быть однозначным в обе стороны. При пересечении
     # рамок двух героев не даём бонус даже ближайшему из них.
     links: list[tuple[Face, Face]] = []
     starts: set[str] = set()
     ends: set[str] = set()
+    tracks: dict[str, str] = {}
+    internal = {key: 0 for key in seen}
     for first, second in pairwise(sorted(frames)):
         check()
         matches = []
@@ -38,13 +62,20 @@ def _boundaries(
         for a, b in matches:
             if any((u is a) != (v is b) for u, v in matches):
                 continue
+            origin: str = a["faceId"]
+            tracks[b["faceId"]] = tracks.get(origin, origin)
             x, y = a["groupId"], b["groupId"]
             if x == y:
+                internal[x] += 1
                 starts.add(a["faceId"])
                 ends.add(b["faceId"])
             elif seen[x].isdisjoint(seen[y]):
                 links.append((a, b))
-    return [(a, b, a["faceId"] in ends or b["faceId"] in starts) for a, b in links]
+    whole = {key for key, count in internal.items() if count + 1 == len(seen[key])}
+    return [
+        (a, b, a["faceId"] in ends or b["faceId"] in starts, tracks[b["faceId"]])
+        for a, b in links
+    ], whole
 
 
 def _joint(s: Vector, m: Vector) -> Vector:
@@ -86,6 +117,9 @@ def _evidence(
 def _resolve(
     candidates: dict[Pair, tuple[float, bool, str]],
     seen: dict[str, set[int]],
+    transitions: dict[Pair, _Transitions],
+    large: set[str],
+    short_tracks: set[str],
     check: Callable[[], None],
 ) -> tuple[list[Pair], list[dict[str, Any]]]:
     # Учитываем и менее качественных конкурентов, не разрешая им самим
@@ -99,26 +133,61 @@ def _resolve(
             strong[a].add(b)
             strong[b].add(a)
     edges = []
-    for (a, b), (score, confident, _) in candidates.items():
+    ranked = candidates.copy()
+    restricted = []
+    for pair, (score, confident, _) in candidates.items():
         check()
-        if confident and not any(
-            other != y and weight >= score - 0.04 and other not in strong[y]
+        a, b = pair
+        signal = transitions.get(pair)
+        repeated = signal is not None and signal.repeated
+        stable = signal is not None and signal.first_track is not None
+        if stable:
+            # Бонус только для очереди ручной проверки, не для конкуренции.
+            reason = (
+                "Сходство по двум моделям на разных треках"
+                if repeated
+                else "Устойчивое продолжение трека по двум моделям"
+            )
+            ranked[pair] = (
+                min(1.0, score + (0.12 if repeated else 0.07)),
+                confident,
+                reason,
+            )
+        if not confident and not repeated:
+            continue
+        # Не расширяем исходное множество совместимых конкурентов. При
+        # слабой медиане не вытесняем даже менее близкую уверенную пару.
+        if any(
+            other != y
+            and other not in strong[y]
+            and (weight >= score - 0.04 or (not confident and other in strong[x]))
             for x, y in ((a, b), (b, a))
             for other, weight in neighbors[x].items()
         ):
-            edges.append((score, a, b))
+            continue
+        edges.append((score, a, b))
+        continuous = stable and a in short_tracks and b in short_tracks
+        if a not in large and b not in large and not repeated and not continuous:
+            restricted.append(pair)
     merges = _merges(edges, check)
+    roots = dict(merges)
+    # Отменяем компоненту целиком: исключение слабого ребра до разрешения
+    # конфликтов могло бы незаметно сделать другой выбор однозначным.
+    rejected = {
+        roots.get(a, a) for a, b in restricted if roots.get(a, a) == roots.get(b, b)
+    }
+    merges = [(a, b) for a, b in merges if b not in rejected]
     roots = dict(merges)
     for source, target in merges:
         seen[target].update(seen[source])
     suggestions: list[dict[str, Any]] = []
     used: set[Pair] = set()
-    for a, b in sorted(candidates, key=lambda pair: -candidates[pair][0]):
+    for a, b in sorted(ranked, key=lambda pair: -ranked[pair][0]):
         check()
         target, source = sorted((roots.get(a, a), roots.get(b, b)))
         if (source, target) in used or not seen[source].isdisjoint(seen[target]):
             continue
-        score, _, reason = candidates[a, b]
+        score, _, reason = ranked[a, b]
         used.add((source, target))
         suggestions.append(
             {"id": source, "targetId": target, "score": score, "reason": reason}
@@ -152,8 +221,12 @@ def compare(
     samples: dict[str, list[Face]] = {}
     needed: dict[str, Face] = {}
     reliable: set[str] = set()
+    large: set[str] = set()
+    short: set[str] = set()
     for key in ids:
         rows = sorted(groups[key], key=lambda f: f["frame"])
+        if rows[-1]["timeMs"] - rows[0]["timeMs"] <= 2000:
+            short.add(key)
         seen[key] = {row["frame"] for row in rows}
         for row in rows:
             check()
@@ -161,10 +234,12 @@ def compare(
         good = [row for row in rows if row["quality"] >= 0.1]
         if good:
             reliable.add(key)
+        if any(row["quality"] >= 0.15 for row in good):
+            large.add(key)
         samples[key] = _samples(good or rows)
         needed.update((row["faceId"], row) for row in samples[key])
-    links = _boundaries(frames, seen, check)
-    for a, b, _ in links:
+    links, whole = _boundaries(frames, seen, check)
+    for a, b, _, _ in links:
         needed[a["faceId"]] = a
         needed[b["faceId"]] = b
 
@@ -192,13 +267,15 @@ def compare(
             np.stack([s[row["faceId"]] for row in sample]),
             np.stack([m[row["faceId"]] for row in sample]),
         )
-    adjacent: dict[Pair, float] = {}
-    for a, b, stable in links:
+    adjacent: dict[Pair, _Transitions] = {}
+    for a, b, stable, track in links:
         check()
         u, v = a["faceId"], b["faceId"]
-        similarity = float(_joint(s[u] @ s[v], m[u] @ m[v]))
         x, y = sorted((a["groupId"], b["groupId"]))
-        adjacent[x, y] = max(adjacent.get((x, y), 0), similarity + 0.05 * stable)
+        sf, mf = s[u] @ s[v], m[u] @ m[v]
+        adjacent.setdefault((x, y), _Transitions()).add(
+            track, a["timeMs"], stable, float(_joint(sf, mf)), float(min(sf, mf))
+        )
     candidates = {}
     for i, x in enumerate(ids):
         for y in ids[i + 1 :]:
@@ -208,14 +285,14 @@ def compare(
             evidence = _evidence(
                 views[x],
                 views[y],
-                adjacent.get((x, y), 0),
+                adjacent[x, y].best if (x, y) in adjacent else 0,
                 x in reliable and y in reliable,
             )
             if evidence and evidence[0] >= 0.33:
                 candidates[x, y] = evidence
         if i + 1 < len(ids):
             progress(count + i + 1, total)
-    result = _resolve(candidates, seen, check)
+    result = _resolve(candidates, seen, adjacent, large, short & whole, check)
     check()
     progress(total, total)
     check()

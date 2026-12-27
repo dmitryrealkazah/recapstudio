@@ -89,3 +89,64 @@ def test_ranked_unique_limit() -> None:
     assert pairs == sorted(pairs, key=lambda row: -row["score"])
     assert all(0 <= row["score"] <= 1 and row["reason"] for row in pairs)
     assert _run(*reversed(rows)) == (merges, pairs)
+
+
+# @verifies REQ-CAST-002
+def test_small_faces_need_more_than_one_boundary() -> None:
+    track = [_row("A", 50, 0, 0.13), _row("B", 55, 60, 0.13), _row("B", 60, 60, 0.13)]
+    assert _run(*track) == ([("B", "A")], [])
+    rows = [_row("A", 0, 0, 0.13), *track, _row("B", 100, 60, 0.13)]
+    merges, pairs = _run(*rows)
+    assert not merges and len(pairs) == 1
+    assert pairs[0]["score"] > 0.55 and "трек" in pairs[0]["reason"]
+    # Слабая пара A/B не должна исчезнуть до проверки конкурента C.
+    # C одновременно с B и лишь немного ближе к A.
+    assert not _run(*rows, _row("C", 100, 56))[0]
+    # В полной тройке нельзя обойти отказ A/B через крупное C.
+    assert not _run(*rows, _row("C", 200, 30))[0]
+
+
+def _outliers() -> list[Face]:
+    # Большинство ракурсов двух групп не совпадают даже с лучшим ракурсом
+    # противоположной группы, поэтому обычный порог медианы не пройдёт.
+    return [
+        _row(key, start + 10 * i, angle)
+        for key, start, angle in (("A", 200, -90), ("B", 400, 150))
+        for i in range(8)
+    ]
+
+
+def _transition(start: int) -> list[Face]:
+    return [_row("A", start, 0), _row("B", start + 5, 60), _row("B", start + 10, 60)]
+
+
+# @verifies REQ-CAST-002
+def test_independent_tracks_can_recover_weak_median() -> None:
+    first = _transition(0)
+    second = _transition(50)
+    rows = [*_outliers(), *first]
+    assert not _run(*rows)[0]
+    assert _run(*rows, *second) == ([("B", "A")], [])
+    assert not _run(*rows, *_transition(18))[0]  # слишком близко по времени
+    assert not _run(*rows, *second[:2])[0]  # нет устойчивого продолжения
+    assert not _run(*rows, dict(second[0], mobile=-30), *second[1:])[0]
+    # Геометрическая неоднозначность на второй границе.
+    assert not _run(*rows, *second, _row("C", 55, 120))[0]
+    # Отдельные подтверждения не должны вытеснить сильного конкурента.
+    competitor = [_row("C", 400, -90)]
+    merges, _ = _run(*rows, *second, *competitor)
+    assert merges == [("C", "A")]
+    # При близости оценок бонус очереди не разрешает исходную неоднозначность.
+    merges, pairs = _run(*rows, *second, _row("C", 400, -148))
+    assert not merges and len(pairs) == 2
+    assert pairs[0]["id"] == "B" and "разных треках" in pairs[0]["reason"]
+
+
+# @verifies REQ-CAST-002
+def test_alternating_labels_on_one_track_do_not_count_twice() -> None:
+    track = [
+        *_transition(0),
+        *[_row("B", i, 60) for i in range(15, 35, 5)],
+        *_transition(35),
+    ]
+    assert not _run(*_outliers(), *track)[0]
