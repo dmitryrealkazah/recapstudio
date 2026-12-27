@@ -1,0 +1,177 @@
+"""Повторное сопоставление выровненных лиц без чтения кадров фильма."""
+
+from base64 import b64decode
+from collections.abc import Callable
+from importlib import import_module
+from itertools import pairwise
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+import numpy as np
+
+from backend.cast.detect import Vector, _overlap
+from backend.project import ProjectFile
+
+type Face = dict[str, Any]
+
+
+def _feature(cv: Any, model: Any, face: Face) -> Vector:
+    data = np.frombuffer(b64decode(face["jpeg"], validate=True), np.uint8)
+    image = cv.imdecode(data, cv.IMREAD_COLOR) if data.size else None
+    if image is None:
+        raise ValueError("Не удалось прочитать миниатюру лица")
+    vector = np.array(model.feature(image), dtype=np.float32).reshape(-1)
+    length = np.linalg.norm(vector)
+    if not np.isfinite(length) or length == 0:
+        raise ValueError("SFace не вернул признаки лица")
+    return vector / length
+
+
+def _samples(rows: list[Face], features: dict[str, Vector]) -> Vector:
+    # Не даём длинному непрерывному появлению вытеснить все прочие ракурсы.
+    n = len(rows)
+    parts = min(n, 12)
+    selected = [
+        max(rows[i * n // parts : (i + 1) * n // parts], key=lambda f: f["quality"])
+        for i in range(parts)
+    ]
+    return np.stack([features[row["faceId"]] for row in selected])
+
+
+def _score(left: Vector, right: Vector, adjacent: float) -> float:
+    # Каждый образец ищет свой ракурс в другой группе. Одного удачного
+    # совпадения недостаточно, если остальные образцы противоречат ему.
+    if len(left) == len(right) == 1:
+        similarity = float(left[0] @ right[0])
+        return similarity if adjacent or similarity >= 0.55 else 0
+    scores = left @ right.T
+    best = [scores.max(axis=i) for i in (0, 1)]
+    if any(np.count_nonzero(matches >= 0.38) <= len(matches) // 2 for matches in best):
+        return 0
+    support = min(float(matches.mean()) for matches in best)
+    if support < 0.38:
+        return 0
+    if adjacent:
+        return max(support, adjacent)
+    return support if support >= (0.55 if min(scores.shape) == 1 else 0.46) else 0
+
+
+# @requirement REQ-CAST-002
+def _merges(
+    edges: list[tuple[float, str, str]], check: Callable[[], None]
+) -> list[tuple[str, str]]:
+    # Полная связь: каждая исходная группа должна иметь собственное
+    # подтверждение со всеми участниками другой компоненты. В частности,
+    # отсутствие ребра из-за общего кадра нельзя обойти цепочкой слияний.
+    candidates: dict[str, dict[str, float]] = {}
+    for score, a, b in edges:
+        check()
+        candidates.setdefault(a, {})[b] = score
+        candidates.setdefault(b, {})[a] = score
+    # Не выбираем по порядку ID между почти равными, но несовместимыми
+    # кандидатами (например, двумя похожими героями в одном кадре).
+    neighbors: dict[str, set[str]] = {key: set() for key in candidates}
+    for score, a, b in edges:
+        check()
+        if any(
+            other != y and weight >= score - 0.03 and other not in candidates[y]
+            for x, y in ((a, b), (b, a))
+            for other, weight in candidates[x].items()
+        ):
+            continue
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+    members = {key: {key} for key in neighbors}
+    for _, a, b in sorted(edges, reverse=True):
+        check()
+        left, right = members[a], members[b]
+        if left is right or not all(right <= neighbors[key] for key in left):
+            continue
+        combined = left | right
+        for key in combined:
+            members[key] = combined
+    return [
+        (key, min(component))
+        for key, component in sorted(members.items())
+        if key != min(component)
+    ]
+
+
+# @requirement REQ-CAST-005
+def regroup(
+    project: ProjectFile,
+    groups: dict[str, list[dict[str, Any]]],
+    paths: tuple[Path, Path],
+    stop: Event,
+    progress: Callable[[int, int], None],
+) -> list[tuple[str, str]]:
+    """Вернуть только ID; проверка версии и решений автора остаётся у store."""
+
+    def check() -> None:
+        if stop.is_set():
+            raise InterruptedError("Повторное сопоставление отменено")
+
+    check()
+    ids = sorted(key for key, rows in groups.items() if rows)
+    if len(ids) < 2:
+        return []
+    count = sum(map(len, groups.values()))
+    total = count + len(ids)
+    progress(0, total)
+    check()
+    cv = import_module("cv2")
+    cv.setNumThreads(2)
+    model = cv.FaceRecognizerSF.create(
+        framework="onnx",
+        bufferModel=np.frombuffer(paths[1].read_bytes(), np.uint8),
+        bufferConfig=b"",
+    )
+    features: dict[str, Vector] = {}
+    frames: dict[int, list[Face]] = {}
+    seen: dict[str, set[int]] = {}
+    samples: dict[str, Vector] = {}
+    for key in ids:
+        rows = sorted(groups[key], key=lambda f: f["frame"])
+        seen[key] = {row["frame"] for row in rows}
+        for row in rows:
+            check()
+            features[row["faceId"]] = _feature(cv, model, row)
+            frames.setdefault(row["frame"], []).append(row)
+            progress(len(features), total)
+        samples[key] = _samples(rows, features)
+
+    # В кэше нет границ планов. Близость рамок учитываем только при
+    # самостоятельном уверенном сходстве лиц на соседних шагах сетки.
+    adjacent: dict[tuple[str, str], float] = {}
+    for first, second in pairwise(sorted(frames)):
+        check()
+        for a in frames[first]:
+            for b in frames[second]:
+                if (
+                    a["groupId"] == b["groupId"]
+                    or not 0 < b["timeMs"] - a["timeMs"] <= 250
+                ):
+                    continue
+                similarity = float(features[a["faceId"]] @ features[b["faceId"]])
+                if similarity >= 0.43 and _overlap(a["box"], b["box"]) >= 0.5:
+                    x, y = sorted((a["groupId"], b["groupId"]))
+                    adjacent[x, y] = max(adjacent.get((x, y), 0), similarity)
+
+    edges = []
+    for i, x in enumerate(ids):
+        check()
+        for y in ids[i + 1 :]:
+            check()
+            if seen[x].isdisjoint(seen[y]):
+                score = _score(samples[x], samples[y], adjacent.get((x, y), 0))
+                if score:
+                    edges.append((score, x, y))
+        if i + 1 < len(ids):
+            progress(count + i + 1, total)
+    check()
+    result = _merges(edges, check)
+    check()
+    progress(total, total)
+    check()
+    return result
