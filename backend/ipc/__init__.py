@@ -234,7 +234,7 @@ def serve(
                 )
         elif attempt.model:
             result = model_commands.download(
-                attempt.model, attempt.run_id, attempt.stop, progress
+                attempt.model, attempt.run_id, attempt.stop, progress, params
             )
         else:
             result = run_build(params, attempt)
@@ -392,11 +392,13 @@ def serve(
 
             diagnostics.submit(diagnose)
         elif method == "models":
-            if params:
-                fail("invalidParams", "Список моделей не принимает параметров")
+            if params and (
+                params.keys() != {"locations"} or params["locations"] is not True
+            ):
+                fail("invalidParams", "Допускается только locations: true")
                 return
             try:
-                catalog = model_commands.catalog()
+                catalog = model_commands.catalog(locations=bool(params))
             except models.ModelError as exc:
                 fail("modelsUnavailable", str(exc))
                 return
@@ -647,7 +649,7 @@ def serve(
                 if model is None:
                     fail(
                         "invalidModel",
-                        "Укажите только bundleId и revision комплекта из каталога",
+                        "Укажите bundleId и revision из каталога и не более одного полного пути destination или existing",
                     )
                     return
             elif build is None or (accepts_build and not accepts_build(params)):

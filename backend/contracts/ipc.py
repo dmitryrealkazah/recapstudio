@@ -58,13 +58,18 @@ class ModelFile(TypedDict):
     sizeBytes: int
 
 
-class ModelEntry(Model):
+class LocatedModel(Model):
+    directory: NotRequired[str]
+    defaultDirectory: NotRequired[str]
+
+
+class ModelEntry(LocatedModel):
     state: Literal["available", "downloaded", "damaged"]
     language: ModelFile
     mmproj: ModelFile
 
 
-class SpeechModelEntry(Model):
+class SpeechModelEntry(LocatedModel):
     title: str
     files: list[ModelFile]
     state: Literal["available", "downloaded", "damaged"]

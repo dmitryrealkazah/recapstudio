@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -12,7 +13,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPMessage, HTTPResponse, IncompleteRead
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event
 from typing import IO, Literal
 from urllib.error import HTTPError, URLError
@@ -23,7 +24,7 @@ from backend.contracts import ModelVersion, Weights
 from backend.models import _staging
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
 from backend.models.face_catalog import FACE, FaceBundle
-from backend.models.speech_catalog import SPEECH_BUNDLES, SpeechBundle
+from backend.models.speech_catalog import GIGAAM, SPEECH_BUNDLES, SpeechBundle
 
 Stage = Literal["download", "verify"]
 Progress = Callable[[Stage, int, int, str], None]
@@ -85,19 +86,86 @@ def _directory(bundle: InstallBundle) -> Path:
     return root / "RecapStudio/models" / bundle.model.revision
 
 
+@dataclass(frozen=True)
+class Location:
+    directory: Path | None
+    default: Path
+    snapshot: bytes | None = None
+
+
+def _record(bundle: InstallBundle) -> Path:
+    model = bundle.model
+    key = hashlib.blake2b(model.bundle_id.encode(), digest_size=16).hexdigest()
+    return _directory(bundle).parent.parent / f"model-{key}-{model.revision}.json"
+
+
+# @requirement REQ-MDL-012
+def location(bundle: InstallBundle) -> Location:
+    default = _directory(bundle)
+    record = _record(bundle)
+    try:
+        if not stat.S_ISREG(record.lstat().st_mode):
+            raise ValueError
+        data = json.loads(record.read_bytes())
+        if not isinstance(data["directory"], str):
+            raise TypeError
+        path = Path(data["directory"])
+        if not path.is_absolute() or "\0" in str(path):
+            raise ValueError
+        return Location(path, default, bytes.fromhex(data["snapshot"]))
+    except FileNotFoundError:
+        return Location(default, default)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        # Не подменяем нечитаемую привязку даже исправной стандартной копией.
+        return Location(None, default)
+
+
+def _remember(
+    bundle: InstallBundle, directory: Path, snapshot: bytes, cancel: Event
+) -> None:
+    record = _record(bundle)
+    data = {"directory": str(directory), "snapshot": snapshot.hex()}
+    with NamedTemporaryFile(dir=record.parent, delete_on_close=False) as stream:
+        stream.write(json.dumps(data).encode())
+        stream.close()
+        _check(cancel)
+        Path(stream.name).replace(record)
+
+
 def _snapshot(directory: Path, bundle: InstallBundle) -> bytes:
     if not stat.S_ISDIR(directory.lstat().st_mode) or directory.is_junction():
         raise Damaged("Некорректный каталог комплекта.")
+    # Как в generation.gigaam._verified_code: комплект содержит исполняемый код.
+    if bundle.model.bundle_id == GIGAAM.model.bundle_id:
+        allowed = {directory / file.filename for file in bundle.files}
+        if set(directory.iterdir()) - allowed - {directory / ".verified"}:
+            raise Damaged("Посторонние файлы в каталоге GigaAM.")
     records = []
     for weights in bundle.files:
-        info = (directory / weights.filename).lstat()
+        try:
+            info = (directory / weights.filename).lstat()
+        except FileNotFoundError:
+            raise Damaged(f"Отсутствует файл {weights.filename}.") from None
         if not stat.S_ISREG(info.st_mode) or info.st_size != weights.size_bytes:
             raise Damaged(f"Неверный размер или тип файла {weights.filename}.")
         records.append((weights, info.st_ino, info.st_mtime_ns))
     return repr(records).encode()
 
 
-def _status(bundle: InstallBundle) -> Status:
+def status(bundle: InstallBundle, selected: Location) -> Status:
+    if selected.directory is None:
+        return "damaged"
+    if selected.snapshot is None:
+        return _default_status(bundle)
+    try:
+        if _snapshot(selected.directory, bundle) == selected.snapshot:
+            return "downloaded"
+    except (OSError, Damaged):
+        pass
+    return "damaged"
+
+
+def _default_status(bundle: InstallBundle) -> Status:
     directory = _directory(bundle)
     try:
         try:
@@ -116,16 +184,21 @@ def _status(bundle: InstallBundle) -> Status:
 
 
 def list_models() -> tuple[Entry, ...]:
-    return tuple(Entry(bundle, _status(bundle)) for bundle in CANDIDATES)
+    return tuple(
+        Entry(bundle, status(bundle, location(bundle))) for bundle in CANDIDATES
+    )
 
 
 # @requirement REQ-ASR-002
 def list_speech_models() -> tuple[SpeechEntry, ...]:
-    return tuple(SpeechEntry(bundle, _status(bundle)) for bundle in SPEECH_BUNDLES)
+    return tuple(
+        SpeechEntry(bundle, status(bundle, location(bundle)))
+        for bundle in SPEECH_BUNDLES
+    )
 
 
 def face_model() -> FaceEntry:
-    return FaceEntry(FACE, _status(FACE))
+    return FaceEntry(FACE, status(FACE, location(FACE)))
 
 
 def install_bundles() -> tuple[InstallBundle, ...]:
@@ -285,12 +358,19 @@ def _process_file(
 
 
 def _verify(
-    directory: Path, bundle: InstallBundle, cancel: Event, progress: Progress | None
+    directory: Path,
+    bundle: InstallBundle,
+    cancel: Event,
+    progress: Progress | None,
+    *,
+    managed: bool = False,
 ) -> bytes:
     before = _snapshot(directory, bundle)
     try:
         _process(directory, bundle, "verify", cancel, progress)
     except Damaged:
+        if not managed:
+            raise
         # Подмена с сохранённым временем записи обманывает быструю проверку.
         marker = directory / ".verified"
         if marker.is_file() and not marker.is_symlink():
@@ -306,15 +386,30 @@ def _verify(
 
 def _verified_directory(bundle: InstallBundle, cancel: Event) -> Path:
     model = bundle.model
-    directory = _directory(bundle)
-    if _status(bundle) == "available":
+    selected = location(bundle)
+    directory = selected.directory
+    if directory is None:
+        raise Damaged("Не удалось прочитать расположение модели. Укажите папку заново.")
+    if selected.snapshot is None and _default_status(bundle) == "available":
         raise ModelError(
             f"Скачайте {model.bundle_id} ({model.revision}) в разделе «Модели»."
         )
     try:
-        _verify(directory, bundle, cancel, None)
+        _verify(directory, bundle, cancel, None, managed=selected.snapshot is None)
+    except Damaged:
+        if selected.snapshot:
+            # Не трогаем чужой .verified даже при подмене с сохранением mtime.
+            try:
+                with _staging.exclusive(selected.default.parent):
+                    if location(bundle) == selected:
+                        _remember(bundle, directory, b"", cancel)
+            except (OSError, _staging.Busy):
+                logger.warning("Не удалось отметить повреждение модели.")
+        raise
     except OSError:
-        raise Damaged("Не удалось прочитать комплект модели.") from None
+        raise Damaged(
+            "Не удалось прочитать комплект модели. Укажите папку заново."
+        ) from None
     return directory
 
 
@@ -370,7 +465,12 @@ def _publish(staging: Path, directory: Path, bundle: InstallBundle) -> Path | No
 # @requirement REQ-MDL-001
 # @requirement REQ-ASR-002
 def download(
-    model: ModelVersion, cancel: Event, progress: Progress | None = None
+    model: ModelVersion,
+    cancel: Event,
+    progress: Progress | None = None,
+    *,
+    destination: Path | None = None,
+    existing: Path | None = None,
 ) -> Entry | SpeechEntry | FaceEntry:
     candidates = install_bundles()
     bundle = _find(model, candidates)
@@ -381,25 +481,39 @@ def download(
         result = SpeechEntry(bundle, "downloaded")
     else:
         result = FaceEntry(bundle, "downloaded")
+    if destination is not None and existing is not None:
+        raise ModelError("Выберите только одну папку.")
+    for path in (destination, existing):
+        if path is not None and (not path.is_absolute() or "\0" in str(path)):
+            raise ModelError("Укажите полный путь к папке.")
     directory = _directory(bundle)
     _check(cancel)
     installed = False
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(_staging.exclusive(directory.parent))
-            # @requirement REQ-CAST-001
-            for candidate in candidates:
-                try:
-                    _staging.recover(directory.parent, (candidate,))
-                except OSError:
-                    if candidate is bundle:
-                        raise
-                    logger.warning(
-                        "Отложено восстановление комплекта %s.",
-                        candidate.model.bundle_id,
-                    )
-            _check(cancel)
-            _install(directory, bundle, cancel, progress, cleanup)
+            if existing is not None:
+                _attach(existing, bundle, cancel, progress)
+            elif destination is not None:
+                _download_to(destination, bundle, cancel, progress, cleanup)
+            elif _protected_default(bundle):
+                _attach(directory, bundle, cancel, progress)
+            else:
+                # @requirement REQ-CAST-001
+                for candidate in candidates:
+                    try:
+                        _staging.recover(directory.parent, (candidate,))
+                    except OSError:
+                        if candidate is bundle:
+                            raise
+                        logger.warning(
+                            "Отложено восстановление комплекта %s.",
+                            candidate.model.bundle_id,
+                        )
+                _check(cancel)
+                _install(directory, bundle, cancel, progress, cleanup)
+                _protection(bundle).unlink(missing_ok=True)
+                _record(bundle).unlink(missing_ok=True)
             # С этого момента остаётся только очистка, в том числе при позднем stop.
             installed = True
     except _staging.Busy:
@@ -421,6 +535,73 @@ def download(
     return result
 
 
+def _protection(bundle: InstallBundle) -> Path:
+    # Не часть текущей привязки: выбор другой папки не передаёт нам старую.
+    return _record(bundle).with_suffix(".external")
+
+
+def _protected_default(bundle: InstallBundle) -> bool:
+    selected = location(bundle)
+    try:
+        selected.default.lstat()
+    except FileNotFoundError:
+        return False
+    try:
+        _protection(bundle).lstat()
+    except FileNotFoundError:
+        return selected.directory is None or (
+            selected.snapshot is not None and selected.directory == selected.default
+        )
+    return True
+
+
+# @requirement REQ-MDL-011
+def _attach(
+    directory: Path, bundle: InstallBundle, cancel: Event, progress: Progress | None
+) -> None:
+    try:
+        snapshot = _verify(directory, bundle, cancel, progress)
+    except Damaged:
+        selected = location(bundle)
+        if selected.directory == directory and selected.snapshot:
+            _remember(bundle, directory, b"", cancel)
+        raise
+    except OSError:
+        raise Damaged("Папка комплекта недоступна. Укажите путь заново.") from None
+    try:
+        is_default = _directory(bundle).samefile(directory)
+    except FileNotFoundError:
+        is_default = False
+    if is_default:
+        try:
+            _protection(bundle).touch(exist_ok=False)
+        except FileExistsError:
+            pass
+    _remember(bundle, directory, snapshot, cancel)
+
+
+# @requirement REQ-MDL-010
+def _download_to(
+    root: Path,
+    bundle: InstallBundle,
+    cancel: Event,
+    progress: Progress | None,
+    cleanup: ExitStack,
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    if not stat.S_ISDIR(root.lstat().st_mode) or root.is_junction():
+        raise ModelError("Некорректная папка назначения.")
+    directory = root / bundle.model.revision
+    # В выбранной папке совпадение имён не означает владение файлами.
+    if os.path.lexists(directory):
+        _attach(directory, bundle, cancel, progress)
+        return
+    staging, snapshot = _fetch(root, bundle, cancel, progress, cleanup)
+    _check(cancel)
+    staging.rename(directory)
+    _remember(bundle, directory, snapshot, cancel)
+
+
 # @requirement REQ-ASR-004
 def _install(
     directory: Path,
@@ -429,23 +610,19 @@ def _install(
     progress: Progress | None,
     cleanup: ExitStack,
 ) -> None:
-    if _status(bundle) != "available":
+    if _default_status(bundle) != "available":
         try:
-            snapshot = _verify(directory, bundle, cancel, progress)
+            snapshot = _verify(directory, bundle, cancel, progress, managed=True)
         except (Damaged, FileNotFoundError):
             pass
         else:
-            if _status(bundle) != "downloaded":
+            if _default_status(bundle) != "downloaded":
                 temp = cleanup.enter_context(TemporaryDirectory(dir=directory.parent))
                 marker = Path(temp) / ".verified"
                 marker.write_bytes(snapshot)
                 marker.replace(directory / marker.name)
             return
-    if shutil.disk_usage(directory.parent).free < bundle.size_bytes:
-        raise ModelError("Недостаточно места для комплекта модели.")
-    staging = cleanup.enter_context(_staging.attempt(directory.parent, bundle))
-    _process(staging, bundle, "download", cancel, progress)
-    snapshot = _verify(staging, bundle, cancel, progress)
+    staging, snapshot = _fetch(directory.parent, bundle, cancel, progress, cleanup)
     try:
         (staging / ".verified").write_bytes(snapshot)
         _check(cancel)
@@ -456,3 +633,17 @@ def _install(
         ) from None
     if backup is not None:
         cleanup.callback(_staging.remove_pair, backup, bundle)
+
+
+def _fetch(
+    root: Path,
+    bundle: InstallBundle,
+    cancel: Event,
+    progress: Progress | None,
+    cleanup: ExitStack,
+) -> tuple[Path, bytes]:
+    if shutil.disk_usage(root).free < bundle.size_bytes:
+        raise ModelError("Недостаточно места для комплекта модели.")
+    staging = cleanup.enter_context(_staging.attempt(root, bundle))
+    _process(staging, bundle, "download", cancel, progress)
+    return staging, _verify(staging, bundle, cancel, progress)

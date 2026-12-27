@@ -1,16 +1,26 @@
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from threading import Event
 
 from backend import models
 from backend.contracts import ModelVersion, Weights, ipc
+from backend.models.catalog import Bundle
+from backend.models.speech_catalog import SpeechBundle
 
 logger = logging.getLogger(__name__)
 
 
 # @requirement REQ-ASR-002
 def selection(params: dict[str, object]) -> ModelVersion | None:
-    if params.keys() == {"bundleId", "revision"}:
+    extra = params.keys() - {"bundleId", "revision"}
+    if extra:
+        if extra not in ({"destination"}, {"existing"}):
+            return None
+        path = params[next(iter(extra))]
+        if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute():
+            return None
+    if {"bundleId", "revision"} <= params.keys():
         for bundle in models.install_bundles():
             model = bundle.model
             if (
@@ -25,44 +35,56 @@ def _file(weights: Weights) -> ipc.ModelFile:
     return ipc.ModelFile(filename=weights.filename, sizeBytes=weights.size_bytes)
 
 
-def _recognition(entry: models.SpeechEntry | models.FaceEntry) -> ipc.SpeechModelEntry:
-    return ipc.SpeechModelEntry(
-        bundleId=entry.bundle.model.bundle_id,
-        revision=entry.bundle.model.revision,
-        title=entry.bundle.title,
-        files=[_file(file) for file in entry.bundle.files],
-        state=entry.status,
-    )
-
-
 # @requirement REQ-MDL-003
 # @requirement REQ-RUN-001
-def catalog() -> ipc.Models:
-    return ipc.Models(
-        models=[
-            ipc.ModelEntry(
-                bundleId=entry.bundle.model.bundle_id,
-                revision=entry.bundle.model.revision,
-                state=entry.status,
-                language=_file(entry.bundle.language),
-                mmproj=_file(entry.bundle.mmproj),
+def catalog(*, locations: bool = False) -> ipc.Models:
+    result = ipc.Models(models=[], speechModels=[], faceModels=[])
+    for bundle in models.install_bundles():
+        selected = models.location(bundle)
+        common = ipc.LocatedModel(
+            bundleId=bundle.model.bundle_id,
+            revision=bundle.model.revision,
+        )
+        if locations:
+            common["directory"] = str(selected.directory) if selected.directory else ""
+            common["defaultDirectory"] = str(selected.default)
+        state = models.status(bundle, selected)
+        if isinstance(bundle, Bundle):
+            result["models"].append(
+                ipc.ModelEntry(
+                    **common,
+                    state=state,
+                    language=_file(bundle.language),
+                    mmproj=_file(bundle.mmproj),
+                )
             )
-            for entry in models.list_models()
-        ],
-        # @requirement REQ-ASR-001
-        # @requirement REQ-ASR-004
-        speechModels=[_recognition(entry) for entry in models.list_speech_models()],
-        # @requirement REQ-CAST-001
-        faceModels=[_recognition(models.face_model())],
-    )
+        else:
+            entry = ipc.SpeechModelEntry(
+                **common,
+                state=state,
+                title=bundle.title,
+                files=[_file(file) for file in bundle.files],
+            )
+            # @requirement REQ-ASR-001
+            # @requirement REQ-ASR-004
+            if isinstance(bundle, SpeechBundle):
+                result["speechModels"].append(entry)
+            else:
+                # @requirement REQ-CAST-001
+                result["faceModels"].append(entry)
+    return result
 
 
 # @requirement REQ-MDL-001
 # @requirement REQ-ASR-003
 def download(
-    model: ModelVersion, run_id: str, stop: Event, emit: Callable[[ipc.Progress], None]
+    model: ModelVersion,
+    run_id: str,
+    stop: Event,
+    emit: Callable[[ipc.Progress], None],
+    params: dict[str, object] | None = None,
 ) -> ipc.Downloaded | ipc.Stopped | ipc.Failed:
-    stage: models.Stage = "download"
+    stage: models.Stage = "verify" if params and "existing" in params else "download"
 
     def progress(step: models.Stage, current: int, total: int, filename: str) -> None:
         nonlocal stage
@@ -80,7 +102,16 @@ def download(
         )
 
     try:
-        models.download(model, stop, progress)
+        if params and "existing" in params:
+            models.download(
+                model, stop, progress, existing=Path(str(params["existing"]))
+            )
+        elif params and "destination" in params:
+            models.download(
+                model, stop, progress, destination=Path(str(params["destination"]))
+            )
+        else:
+            models.download(model, stop, progress)
     except models.Cancelled:
         return ipc.Stopped(type="event", event="stopped", runId=run_id, stage=stage)
     except Exception as exc:  # noqa: BLE001 — нужен итог без traceback с URL

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
@@ -7,9 +8,51 @@ from urllib.request import Request
 
 import pytest
 
+from backend import models
 from backend.contracts import ModelVersion
+from backend.ipc import model_commands
 from backend.models import ModelError, _directory, _Redirect, download
 from backend.models.catalog import CANDIDATES
+
+
+# @verifies REQ-MDL-010
+# @verifies REQ-MDL-011
+def test_exclusive_absolute_paths(tmp_path: Path) -> None:
+    model = CANDIDATES[0].model
+    params = {"bundleId": model.bundle_id, "revision": model.revision}
+    path = str(tmp_path)
+    for key in ("destination", "existing"):
+        assert model_commands.selection({**params, key: path}) == model
+        for invalid in ("", "relative", path + "\0", True, None, 1):
+            assert model_commands.selection({**params, key: invalid}) is None
+    assert (
+        model_commands.selection({**params, "destination": path, "existing": path})
+        is None
+    )
+
+
+# @verifies REQ-MDL-012
+def test_location_key_and_failed_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pair = CANDIDATES[0]
+    _directory(pair).parent.mkdir(parents=True)
+    original = tmp_path / "first"
+    models._remember(pair, original, b"snapshot", Event())
+    with (
+        patch.object(Path, "replace", side_effect=PermissionError),
+        pytest.raises(PermissionError),
+    ):
+        models._remember(pair, tmp_path / "second", b"changed", Event())
+    assert models.location(pair).directory == original
+    for version in (
+        replace(pair.model, revision="a" * 40),
+        replace(pair.model, bundle_id="other"),
+    ):
+        other = replace(pair, model=version)
+        assert models.location(other).directory == _directory(other)
 
 
 def test_official_pairs() -> None:
