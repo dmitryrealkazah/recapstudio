@@ -157,6 +157,8 @@ class _Cast:
     groups: dict[str, _Group] = field(default_factory=dict)
     last_id: int = 0
     manual: bool = False
+    suggestions: list[Face] = field(default_factory=list)
+    profiles: bool = False
 
     @property
     def can_regroup(self) -> bool:
@@ -176,6 +178,7 @@ class _Cast:
         return {
             "castId": self.version,
             "groups": groups,
+            **({"suggestions": self.suggestions} if self.suggestions else {}),
             **({"canRegroup": self.can_regroup} if groups else {}),
         }
 
@@ -186,11 +189,21 @@ class _Cast:
 
     # @requirement REQ-CAST-009
     def invalidate(self, changed: set[str]) -> None:
+        self.suggestions = [
+            pair
+            for pair in self.suggestions
+            if pair["id"] not in changed and pair["targetId"] not in changed
+        ]
+        # Профиль может опираться на третью группу вне сцены знакомства.
         for group in self.groups.values():
-            if group.id in changed or any(
-                row[role] in changed
-                for row in group.evidence
-                for role in ("speaker", "addressee", "subject")
+            if (
+                self.profiles
+                or group.id in changed
+                or any(
+                    row[role] in changed
+                    for row in group.evidence
+                    for role in ("speaker", "addressee", "subject")
+                )
             ):
                 group.clear_analysis()
 
@@ -249,6 +262,7 @@ class _Cast:
     # @requirement REQ-CAST-009
     def replay(self, operation: dict[str, Any]) -> None:
         if "names" in operation:
+            self.profiles = operation.get("profiles", False)
             for gid, decision in operation["names"].items():
                 group = self.group(gid)
                 group.name = decision["name"]
@@ -263,6 +277,11 @@ class _Cast:
                     {"action": "merge", "id": source, "targetId": target},
                     automatic=True,
                 )
+            # @requirement REQ-CAST-002
+            self.suggestions = operation.get("suggestions", [])
+            for pair in self.suggestions:
+                if self.group(pair["id"]) is self.group(pair["targetId"]):
+                    raise ValueError("Предложение относится к одной группе")
         else:
             self.apply(operation)
 
@@ -420,6 +439,8 @@ def automate(
     *,
     names: dict[str, Face] | None = None,
     merges: list[tuple[str, str]] | None = None,
+    suggestions: list[Face] | None = None,
+    profiles: bool = False,
 ) -> None:
     with _edit_lock(project):
         result = _current(project, version)
@@ -428,11 +449,19 @@ def automate(
                 raise ValueError(
                     "Повторное сопоставление недоступно для этого каталога"
                 )
-            if not merges:
+            if not merges and (suggestions or []) == result.suggestions:
                 return
             operation: Fields = {"regroup": merges}
-        elif names is not None and (changes := _decisions(result, names)):
-            operation = {"names": changes}
+            if suggestions:
+                operation["suggestions"] = suggestions
+        elif names is not None:
+            changes = _decisions(result, names)
+            if not changes and (
+                profiles == result.profiles
+                or not any(g.evidence for g in result.groups.values())
+            ):
+                return
+            operation = {"names": changes, "profiles": profiles}
         else:
             return
         result.replay(operation)

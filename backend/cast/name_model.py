@@ -158,11 +158,7 @@ def literal(text: str, name: str, kind: str) -> bool:
         return False
     phrase = (match[1] or match[2]).strip(" .!?…")
     return bool(
-        re.search(
-            r"\b(?:ты|вы|тебя|тебе|тобой|вас|вам|вами|твой|твоя|ваш|ваша)\b",
-            phrase,
-            re.IGNORECASE,
-        )
+        _SECOND_PERSON.search(phrase)
         or re.fullmatch(
             r"(?:(?:очень|мне очень) приятно|привет|здравствуй(?:те)?|спасибо|"
             r"до свидания|доброе утро|добрый (?:день|вечер)|(?:послушай|скажи|постой|подожди|прости)(?:те)?)",
@@ -170,6 +166,36 @@ def literal(text: str, name: str, kind: str) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+_SECOND_PERSON = re.compile(
+    r"\b(?:ты|вы|тебя|тебе|тобой|вас|вам|вами|твой|твоя|ваш|ваша)\b", re.IGNORECASE
+)
+
+
+# @requirement REQ-CAST-007
+def addresses(
+    segments: list[Segment], candidates: dict[int, list[Json]], stop: Event
+) -> None:
+    """Дополняем только очередь визуальной проверки, а не основания имени."""
+    names = {
+        row["name"].casefold(): row["name"]
+        for rows in candidates.values()
+        for row in rows
+        if row["kind"] == "self"
+    }
+    for i, segment in enumerate(segments):
+        _check(stop)
+        text = segment["text"]
+        if not _SECOND_PERSON.search(text):
+            continue
+        folded = text.casefold()
+        present = {r["name"].casefold() for r in candidates.get(i, [])}
+        for key, name in names.items():
+            if key in folded and key not in present and literal(text, name, "address"):
+                candidates.setdefault(i, []).append(
+                    {"segmentId": segment["segmentId"], "name": name, "kind": "address"}
+                )
 
 
 # @requirement REQ-CAST-007

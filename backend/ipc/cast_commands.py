@@ -24,7 +24,8 @@ class Selection:
     version: str | None = None
     transcript_id: str | None = None
     target: Target | None = None
-    mobilefacenet: bool = False
+    face_model: str = "sface"
+    profiles: bool = False
 
     def speech(self) -> generation.Transcript:
         assert self.transcript_id is not None
@@ -53,15 +54,18 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
     if fields.get("operation") == "regroup":
         if fields.keys() == base:
             return Selection(project, key, version)
+        model = fields.get("faceModel")
         if (
             fields.keys() == base | {"faceModel"}
-            and fields["faceModel"] == "mobilefacenet"
+            and isinstance(model, str)
+            and model in ("mobilefacenet", "ensemble")
         ):
-            return Selection(project, key, version, mobilefacenet=True)
-    if fields.get("operation") == "names" and fields.keys() == base | {
-        "transcriptId",
-        "target",
-    }:
+            return Selection(project, key, version, face_model=model)
+    if fields.get("operation") == "names":
+        required = base | {"transcriptId", "target"}
+        profiles = fields.get("voiceModel") == "profiles"
+        if fields.keys() != (required | {"voiceModel"} if profiles else required):
+            raise ValueError("Неверные параметры распознавания персонажей")
         transcript = fields["transcriptId"]
         if (
             not isinstance(transcript, str)
@@ -70,7 +74,7 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
         ):
             raise ValueError("Укажите идентификатор расшифровки")
         target = targets({"events": fields["target"]}, {"events"})["events"]
-        return Selection(project, key, version, transcript, target)
+        return Selection(project, key, version, transcript, target, profiles=profiles)
     raise ValueError("Неверные параметры распознавания персонажей")
 
 
@@ -124,6 +128,8 @@ def run(
         )
 
     try:
+        if stop.is_set():
+            raise InterruptedError
         project = choice.project
         if choice.version is None:
             from backend.cast.detect import detect
@@ -146,10 +152,21 @@ def run(
                 if store.cast_id(project) != choice.version:
                     raise ValueError("Каталог устарел, обновите персонажей")
                 names = identify(
-                    project, choice.speech(), choice.target, stop, progress
+                    project,
+                    choice.speech(),
+                    choice.target,
+                    stop,
+                    progress,
+                    choice.profiles,
                 )
                 choice.speech()
-                store.automate(project, choice.version, commit, names=names)
+                store.automate(
+                    project,
+                    choice.version,
+                    commit,
+                    names=names,
+                    profiles=choice.profiles,
+                )
             else:
                 from backend.cast.regroup import regroup
 
@@ -158,14 +175,32 @@ def run(
                     raise ValueError(
                         "Повторное сопоставление недоступно для этого каталога"
                     )
-                weights = (
-                    models.verified_comparison_path("mobilefacenet", stop)
-                    if choice.mobilefacenet
-                    else models.verified_face_paths(stop)
-                )
                 groups = {gid: g.ordered() for gid, g in current.groups.items()}
-                merges = regroup(project, groups, weights, stop, progress)
-                store.automate(project, choice.version, commit, merges=merges)
+                suggestions = None
+                if choice.face_model == "ensemble":
+                    from backend.cast.ensemble import compare
+
+                    merges, suggestions = compare(
+                        groups,
+                        models.verified_face_paths(stop),
+                        models.verified_comparison_path("mobilefacenet", stop),
+                        stop,
+                        progress,
+                    )
+                else:
+                    weights = (
+                        models.verified_comparison_path("mobilefacenet", stop)
+                        if choice.face_model == "mobilefacenet"
+                        else models.verified_face_paths(stop)
+                    )
+                    merges = regroup(project, groups, weights, stop, progress)
+                store.automate(
+                    project,
+                    choice.version,
+                    commit,
+                    merges=merges,
+                    suggestions=suggestions,
+                )
             if stop.is_set():
                 raise InterruptedError
         return ipc.CastReady(

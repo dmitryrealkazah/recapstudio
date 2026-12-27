@@ -79,6 +79,13 @@ def _images(
     return images, photos
 
 
+def _profile_reason(person: str) -> str:
+    return (
+        f" Голосовой профиль указывает на {person}: движение губ подтверждено"
+        " в других репликах, но не в этой."
+    )
+
+
 # @requirement REQ-CAST-009
 def _evidence(
     row: Json,
@@ -86,6 +93,7 @@ def _evidence(
     i: int,
     frames: dict[str, tuple[int, dict[str, str]]],
     speaking: dict[int, str],
+    hints: dict[int, str] | None = None,
 ) -> tuple[Json, bool] | None:
     segment = segments[i]
     speaker, other = row["speaker"], row["addressee"]
@@ -110,7 +118,18 @@ def _evidence(
         return None
     strong = bool(confirmed and confirmed == speaker)
     reason = "Представление." if intro else "Обращение."
-    if not strong:
+    # @requirement REQ-FACT-010
+    profile = (hints or {}).get(i)
+    conflict = bool(profile and (profile == other or (speaker and profile != speaker)))
+    if profile:
+        reason += _profile_reason(profile)
+        if conflict:
+            reason += " Профиль противоречит распределению ролей."
+        strong = False
+        speaker = ""
+    elif not strong:
+        if hints is not None:
+            speaker = ""
         reason += " Говорящий не подтверждён по голосу и движению губ."
     elif (
         intro
@@ -148,7 +167,7 @@ def _evidence(
         "addressee": other,
         "subject": owner,
         "reason": reason,
-        "conflict": False,
+        "conflict": conflict,
     }, strong
 
 
@@ -159,9 +178,11 @@ def _sources(claims: list[tuple[Json, bool]]) -> Iterator[tuple[Json, bool]]:
         key = (row["subject"], row["name"].casefold(), row["segmentId"])
         grouped[key].append((row, strong))
     for variants in grouped.values():
-        source, strong = max(variants, key=lambda pair: pair[1])
+        source, strong = max(
+            variants, key=lambda pair: (pair[0].get("conflict", False), pair[1])
+        )
         item = source.copy()
-        mixed = len({v["speaker"] == v["subject"] for v, _ in variants}) > 1
+        mixed = len({v["addressee"] == v["subject"] for v, _ in variants}) > 1
         conflict = mixed
         for role in ("speaker", "addressee"):
             ids = {v[role] for v, _ in variants if v[role]}
@@ -169,7 +190,7 @@ def _sources(claims: list[tuple[Json, bool]]) -> Iterator[tuple[Json, bool]]:
             item[role] = next(iter(ids)) if len(ids) == 1 and not mixed else ""
         if conflict:
             item["conflict"] = True
-            item["reason"] = "Расходятся роли участников одной реплики."
+            item["reason"] += " Расходятся роли участников одной реплики."
         yield item, strong and not conflict
 
 
@@ -242,6 +263,7 @@ def _review_exchanges(
     segments: list[Segment],
     exchanges: dict[int, list[Json]],
     seen: dict[int, dict[str, tuple[str, str]]],
+    hints: dict[int, str] | None = None,
 ) -> None:
     """Добавляем подсказки после разрешения конфликтов, не как назначения."""
     attributed = {
@@ -255,6 +277,12 @@ def _review_exchanges(
         for i, row in enumerate(rows, start + 1):
             if row["segmentId"] in attributed:
                 continue
+            reason = (
+                "Знакомство двух участников. Неизвестно, кому принадлежит имя."
+                " Кадр из сцены для ручной проверки."
+            )
+            if hints and i in hints:
+                reason += _profile_reason(hints[i])
             for p in people:
                 nearest = min(
                     (j for j in scene if p in seen.get(j, {})), key=lambda j: abs(j - i)
@@ -271,8 +299,7 @@ def _review_exchanges(
                         "speaker": "",
                         "addressee": "",
                         "subject": "",
-                        "reason": "Знакомство двух участников. Неизвестно, кому "
-                        "принадлежит имя. Кадр из сцены для ручной проверки.",
+                        "reason": reason,
                         "conflict": False,
                     }
                 )
@@ -284,6 +311,7 @@ def identify(
     target: Target,
     stop: Event,
     progress: Callable[[int, int], None],
+    profiles: bool = False,
 ) -> dict[str, Json]:
     def check() -> None:
         _check(stop)
@@ -304,6 +332,15 @@ def identify(
     batch = 96 if target["context"] >= 32768 else 32
     blocks = range(0, len(segments), batch)
     total = len(blocks) + 2 * len(segments) + 1
+    if profiles:
+        total += len(
+            {
+                f["frame"]
+                for g in cast.groups.values()
+                if not g.excluded
+                for f in g.faces.values()
+            }
+        )
     done = 0
 
     def advance() -> None:
@@ -335,11 +372,17 @@ def identify(
                     for c in candidates[i]
                 ):
                     candidates[i].append(row)
+        name_model.addresses(segments, candidates, stop)
         if candidates:
             video = admit(project, stop)
             film = project.draft.film
             assert film is not None
-            audio = voices(film, speech, stop, advance)
+            if profiles:
+                from backend.generation import diarization
+
+                audio = diarization.voices(film, speech, stop, advance)
+            else:
+                audio = voices(film, speech, stop, advance)
             boxes: characters.Annotations = {}
             thumbs: dict[int, dict[str, str]] = {}
             for p, group in cast.groups.items():
@@ -366,6 +409,18 @@ def identify(
             story = Dialogue(
                 dialogueId="", transcriptId=speech["transcriptId"], events=[], lines=[]
             )
+            # @requirement REQ-FACT-010
+            profile_hints = None
+            if profiles:
+                from backend.generation import speaker_profiles
+
+                evidence = speaker_profiles.inspect(
+                    video, boxes, segments, audio, check, advance
+                )
+                check()
+                speaking, profile_hints = speaker_profiles.bindings(
+                    segments, audio, evidence
+                )
             for window, active in _windows(
                 segments, sorted(candidates), 9 if batch == 96 else 4
             ):
@@ -387,23 +442,24 @@ def identify(
                             selected[f] = i
                             frames[f"f{f}"] = (i, thumbs[f])
                 if selected:
-                    local = segments[window.start : window.stop]
-                    sound = audio[window.start : window.stop]
-                    evidence = speakers._inspect(
-                        video,
-                        {f: boxes[f] for f in selected},
-                        story,
-                        local,
-                        sound,
-                        check,
-                        check,
-                    )
-                    hints = speakers._summaries(local, sound, evidence)
-                    speaking = {
-                        i: h["name"]
-                        for i, h in zip(window, hints, strict=True)
-                        if h["status"] == "candidate"
-                    }
+                    if not profiles:
+                        local = segments[window.start : window.stop]
+                        sound = audio[window.start : window.stop]
+                        evidence = speakers._inspect(
+                            video,
+                            {f: boxes[f] for f in selected},
+                            story,
+                            local,
+                            sound,
+                            check,
+                            check,
+                        )
+                        hints = speakers._summaries(local, sound, evidence)
+                        speaking = {
+                            i: h["name"]
+                            for i, h in zip(window, hints, strict=True)
+                            if h["status"] == "candidate"
+                        }
                     images, photos = _images(video, selected, segments, boxes, check)
                     rows = name_model.verify(
                         server,
@@ -419,7 +475,12 @@ def identify(
                     )
                     for row in rows:
                         claim = _evidence(
-                            row, segments, index[row["segmentId"]], frames, speaking
+                            row,
+                            segments,
+                            index[row["segmentId"]],
+                            frames,
+                            speaking,
+                            profile_hints,
                         )
                         if claim:
                             claims.append(claim)
@@ -445,7 +506,7 @@ def identify(
                 return name_model.independent(server, stop, scenes)
 
             result = _resolve(groups, claims, segments, independent)
-            _review_exchanges(result, segments, exchanges, seen)
+            _review_exchanges(result, segments, exchanges, seen, profile_hints)
             _check_film(film, video)
     progress(total, total)
     check()
