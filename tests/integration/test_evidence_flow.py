@@ -124,6 +124,87 @@ def test_status_only_shows_source_without_correction(tmp_path: Path, raw: str) -
 
 
 # @verifies REQ-REV-003
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"answer": "Оля в сцене звонка (s347–s348, SPEAKER_02) говорит о себе."},
+        {"alternatives": ["Возможно, говорит speaker_03."]},
+        {"knowledge": "Об этом знал V2."},
+        {"speaker": "v2"},
+        {"fact": "Речь о Speaker_12."},
+    ],
+)
+def test_voice_hint_cannot_explain_uncertain_answer(tmp_path: Path, bad: Json) -> None:
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields.update(status="uncertain", anchor="", segmentIds=[], priorEvidence=[], **bad)
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [framing, _reply(**fields), _reply(**fields)]
+        result = _run(tmp_path, Event())
+    assert chat.call_count == 3
+    assert result["status"] == "uncertain" and not result["correction"]
+    assert result["segmentIds"] == ["s45"]
+    assert "s45: «Катя, она беременна.»" in result["answer"]
+    assert "Метка голосовой группы" in result["answer"]
+    assert not result["alternatives"] and not result["speaker"]
+    assert not result["subject"] and not result["knowledge"]
+    assert "Оля" not in str(result) and "speaker_" not in str(result).lower()
+
+
+# @verifies REQ-REV-003
+def test_voice_retry_accepts_names_and_source_ids(tmp_path: Path) -> None:
+    framing, observation, selection, claim = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields.update(answer="Речь о Лене (s347, e204).")
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            framing,
+            _reply(**(fields | {"subject": "Лена (v2)"})),
+            _reply(**fields),
+            selection,
+            claim,
+        ]
+        result = _run(tmp_path, Event())
+    assert chat.call_count == 5
+    assert fields["answer"] in result["answer"]
+    assert (
+        result["subject"] == "Лена"
+        and result["correction"] == "Предмет сообщения: Лена"
+    )
+
+
+# @verifies REQ-FACT-003
+def test_neighbor_voice_does_not_identify_unmarked_targets(tmp_path: Path) -> None:
+    story, speech, analysis = _materials()
+    story["events"][2]["segmentIds"] = ["s46", "s47"]
+    speech["segments"][45]["text"] = "Я беременна."
+    speech["segments"][46]["text"] = "А что такое v2?"
+    framing, observation, _, _ = _ordinary()
+    fields = json.loads(observation["choices"][0]["message"]["content"])
+    fields.update(
+        anchor="s46",
+        segmentIds=["s46", "s47"],
+        answer="Оля (s46–s47, SPEAKER_02) говорит, что беременна.",
+        status="uncertain",
+    )
+    with (
+        patch(f"{__name__}._materials", return_value=(story, speech, analysis)),
+        patch("backend.generation.recheck.connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [framing, _reply(**fields), _reply(**fields)]
+        result = _run(tmp_path, Event())
+        data = json.loads(chat.call_args.args[0]["messages"][1]["content"])
+    assert set(data["speakers"]) == {"s45"}
+    assert result["segmentIds"] == ["s46", "s47"]
+    assert "s46: «Я беременна.»\ns47: «А что такое v2?»" in result["answer"]
+    assert "Оля" not in str(result) and "SPEAKER_02" not in str(result)
+
+
+# @verifies REQ-REV-003
 def test_invalid_id_then_status_only_remains_error(tmp_path: Path) -> None:
     framing, observation, _, _ = _ordinary()
     fields = json.loads(observation["choices"][0]["message"]["content"])
@@ -850,6 +931,36 @@ def test_context_pressure_keeps_both_targets_and_marks_gap(tmp_path: Path) -> No
 
 
 # @verifies REQ-FACT-004
+@pytest.mark.parametrize("stage", ["alternative", "judge"])
+def test_independent_voice_label_reopens_question(tmp_path: Path, stage: str) -> None:
+    alternative = _reply(
+        support="evidence",
+        alternative="Возможна смена темы",
+        basis="Пауза" if stage == "judge" else "Говорит SPEAKER_02",
+        segmentIds=["s45"],
+        frameIds=[],
+    )
+    judge = _reply(
+        forPrimary="Есть имя",
+        forAlternative="Голос v2",
+        uncertainty="",
+        status="primary",
+        segmentIds=["s45"],
+        frameIds=[],
+    )
+    replies = [alternative] if stage == "alternative" else [alternative, judge]
+    with patch("backend.generation.recheck.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [*_ordinary(), *replies, replies[-1]]
+        result = _run(tmp_path, Event(), independent=True)
+    assert chat.call_count == 5 + len(replies)
+    assert result["status"] == "uncertain" and not result["correction"]
+    assert not result["differences"] and "не завершена" in result["challenge"]
+    assert "s45: «Катя, она беременна.»" in result["answer"]
+    assert "SPEAKER_02" not in str(result) and "v2" not in str(result)
+
+
+# @verifies REQ-FACT-004
 def test_alternative_and_judge_cannot_publish_ambiguous_fix(tmp_path: Path) -> None:
     with patch("backend.generation.recheck.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
@@ -964,6 +1075,89 @@ def test_retry_alternative_without_sources(tmp_path: Path, grounded: bool) -> No
         alternative = json.loads(judge[1]["content"])["alternative"]
         assert alternative["segmentIds"] == (["s45"] if grounded else [])
         assert ("нет основания" in result["challenge"]) == (not grounded)
+
+
+# @verifies REQ-FACT-004
+# @verifies REQ-FACT-005
+@pytest.mark.parametrize("detail", [False, True])
+def test_visual_code_v2_is_not_a_voice_label(tmp_path: Path, detail: bool) -> None:
+    story, speech, analysis = _materials()
+    story["events"][2]["text"] = "Код V2."
+    frames = [{"frameId": "f1", "timeMs": 40, "png": "frame", "original": True}]
+    reading = {
+        "crops": [{"frameId": "f1", "timeMs": 40, "png": "crop", "ocr": "V2"}],
+        "ocrStatus": "read",
+        "ocrText": "V2",
+    }
+    roles = dict.fromkeys(("speaker", "addressee", "subject", "actor"), "")
+    roles.update(action="надпись", state="V2", status="confirmed")
+    refs = {"segmentIds": [], "frameIds": ["f1"]}
+    replies = (
+        [_reply(status="confirmed", reading="V2", frameIds=["f1"])]
+        if detail
+        else [
+            _reply(kind="condition", role="state", lemma="надпись"),
+            _reply(
+                **roles,
+                **refs,
+                answer="На табличке V2.",
+                fact="Код V2.",
+                knowledge="",
+                alternatives=[],
+            ),
+        ]
+    )
+    replies.extend(
+        [
+            _reply(
+                status="confirmed", claimKey="event:e45", segmentIds=[], distinct=[]
+            ),
+            _reply(**roles, anchor="Код V2"),
+        ]
+    )
+    if not detail:
+        replies.extend(
+            [
+                _reply(**refs, support="evidence", alternative="Не V2?", basis="Блик"),
+                _reply(
+                    **refs,
+                    forPrimary="Видно V2",
+                    forAlternative="Блик не закрывает код",
+                    uncertainty="",
+                    status="primary",
+                ),
+            ]
+        )
+    with (
+        patch("backend.generation.recheck.extract", return_value=(0, 80, frames)),
+        patch("backend.generation.detail.inspect_detail", return_value=reading),
+        patch("backend.generation.recheck.connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = replies
+        result = generate_recheck(
+            create_project(tmp_path, Draft("Серия", 5)),
+            story,
+            speech,
+            "e45",
+            "Какой код?",
+            True,
+            None,
+            analysis,
+            None,
+            None,
+            Event(),
+            Mock(),
+            detail=detail,
+            independent=not detail,
+        )
+    assert chat.call_count == len(replies)
+    assert result["status"] == "confirmed" and not result["correction"]
+    if detail:
+        assert result["detail"]["ocrText"] == "V2" and "«V2»" in result["answer"]
+    else:
+        assert "На табличке V2." in result["answer"]
+        assert "Не V2?" in result["challenge"] and "Видно V2" in result["challenge"]
 
 
 # @verifies REQ-FACT-004

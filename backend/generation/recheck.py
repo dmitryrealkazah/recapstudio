@@ -557,7 +557,34 @@ def _answer(reply: Json, schema: Json) -> Json:
     return result
 
 
-def _ground_answer(data: Json, answer: Json) -> None:
+_VOICE_LABEL = re.compile(r"\b(?:speaker_|v)\d+\b", re.IGNORECASE)
+
+
+# @requirement REQ-REV-003
+# @requirement REQ-FACT-003
+def _check_voice_labels(answer: Json) -> None:
+    # Только выводы модели, не выдержка anchor из версии и не чтение надписи.
+    fields = (
+        *evidence.ROLES,
+        "fact",
+        "answer",
+        "knowledge",
+        "alternative",
+        "basis",
+        "forPrimary",
+        "forAlternative",
+        "uncertainty",
+    )
+    texts = [answer[key] for key in fields if key in answer]
+    texts.extend(answer.get("alternatives", []))
+    if any(_VOICE_LABEL.search(text) for text in texts):
+        raise _Ungrounded(
+            "Метка голосовой группы не доказывает авторство реплики. Не указывай метки.",
+            [],
+        )
+
+
+def _ground_answer(data: Json, answer: Json, *, visual: bool) -> None:
     anchor = answer["anchor"]
     if "claim" in data:
         if anchor not in data["claim"]:
@@ -577,6 +604,9 @@ def _ground_answer(data: Json, answer: Json) -> None:
     # Отсутствие действительной опоры нельзя маскировать ошибкой в пояснениях.
     if answer["status"] == "confirmed" and not re.search(r"\w", anchor):
         raise _InvalidAnswer("Без прямой опоры anchor допустим только uncertain.")
+
+    if not visual:
+        _check_voice_labels(answer)
 
     def reject(reason: str) -> None:
         if not re.search(r"\w", anchor):
@@ -685,6 +715,8 @@ def _ask(
     system: str,
     candidates: Iterator[Json],
     frames: list[Json],
+    *,
+    visual: bool = False,
 ) -> Json:
     user: str | list[Json]
     for data in candidates:
@@ -734,7 +766,9 @@ def _ask(
             _check(stop)
             answer = _answer(reply, schema)
             if "anchor" in answer:
-                _ground_answer(data, answer)
+                _ground_answer(data, answer, visual=visual)
+            elif not visual:
+                _check_voice_labels(answer)
             if "answer" in answer:
                 text = re.sub(
                     r"^(?:confirmed|uncertain|conflict)\b\s*(?:[.:;,!?…]|[—–-](?!\d))?\s*",
@@ -800,6 +834,7 @@ def _ask(
                 for text in (selected["text"], _claim_text(data, selected))
             ),
             [],
+            visual=visual,
         )
     return _comparison(data, answer, parsed)
 
@@ -982,12 +1017,16 @@ def generate_recheck(
                 evidence.FOCUS,
                 iter([{"question": fact_question}]),
                 [],
+                visual=visual,
             )
         )
         _check(stop)
         system = _DETAIL if detail else _VISUAL if visual else _SPEECH
+        challenge_started = False
         try:
-            primary = _ask(server, stop, budget, system, sources(), images)
+            primary = _ask(
+                server, stop, budget, system, sources(), images, visual=visual
+            )
             source_omitted = 0 if visual else len(speech["segments"]) - len(shown)
             if detail_result:
                 primary = evidence.checked_reading(primary, detail_result)
@@ -1007,7 +1046,45 @@ def generate_recheck(
                 _COMPARE + (_SPOKEN if visual else ""),
                 versions(supported),
                 [],
+                visual=visual,
             )
+            if primary != supported and comparison["status"] == "confirmed":
+                comparison["status"] = "uncertain"
+            _check(stop)
+            if independent:
+                # @requirement REQ-FACT-004
+                challenge_started = True
+                progress(total - 2, total)
+                _check(stop)
+                alternative = _ask(
+                    server,
+                    stop,
+                    budget,
+                    evidence.ALTERNATIVE,
+                    ({**s, "challengeStage": "alternative"} for s in sources()),
+                    images,
+                    visual=visual,
+                )
+                progress(total - 1, total)
+                _check(stop)
+                cited = primary["segmentIds"] + alternative["segmentIds"]
+                judge = _ask(
+                    server,
+                    stop,
+                    budget,
+                    evidence.JUDGE,
+                    (
+                        {
+                            **s,
+                            "challengeStage": "judge",
+                            "primary": supported,
+                            "alternative": alternative,
+                        }
+                        for s in sources(cited)
+                    ),
+                    images,
+                    visual=visual,
+                )
         except _Ungrounded as error:
             _check(stop)
             if visual or not targets:
@@ -1020,47 +1097,15 @@ def generate_recheck(
             evidence.append_mentions(result, error.refs)
             if independent:
                 result["challenge"] = (
-                    "Независимая проверка не проводилась: нет обоснованного вывода "
+                    "Независимая проверка не завершена: нет обоснованного вывода."
+                    if challenge_started
+                    else "Независимая проверка не проводилась: нет обоснованного вывода "
                     "для сравнения с альтернативой."
                 )
             progress(total, total)
             _check(stop)
             return result
-        if primary != supported and comparison["status"] == "confirmed":
-            comparison["status"] = "uncertain"
-        _check(stop)
-        challenge = ""
         if independent:
-            # @requirement REQ-FACT-004
-            progress(total - 2, total)
-            _check(stop)
-            alternative = _ask(
-                server,
-                stop,
-                budget,
-                evidence.ALTERNATIVE,
-                ({**s, "challengeStage": "alternative"} for s in sources()),
-                images,
-            )
-            progress(total - 1, total)
-            _check(stop)
-            cited = primary["segmentIds"] + alternative["segmentIds"]
-            judge = _ask(
-                server,
-                stop,
-                budget,
-                evidence.JUDGE,
-                (
-                    {
-                        **s,
-                        "challengeStage": "judge",
-                        "primary": supported,
-                        "alternative": alternative,
-                    }
-                    for s in sources(cited)
-                ),
-                images,
-            )
             if (
                 detail
                 and judge["status"] == "primary"
