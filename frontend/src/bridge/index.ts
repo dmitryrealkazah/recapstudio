@@ -203,7 +203,7 @@ export type Transcript = Model & {
   segments: { segmentId: string; startMs: number; endMs: number; text: string }[];
 };
 export type ModelFile = { filename: string; sizeBytes: number };
-type LocatedModel = Model & { directory?: string; defaultDirectory?: string };
+type LocatedModel = Model & { directory?: string; defaultDirectory?: string; discoveredDirectory?: string };
 export type SpeechModelEntry = LocatedModel & {
   title: string;
   files: ModelFile[];
@@ -265,14 +265,21 @@ export type Operations = {
   report: [Build, Build & { issues: Issue[] }];
   cache: [Revision, CacheReport];
   clearCache: [Revision, CacheReport];
+  setModelRoot: [{ root: string }, Empty];
   models: [{ locations?: true }, {
+    modelRoot?: string;
+    standardRoot?: string;
     models: ModelEntry[];
     speechModels?: SpeechModelEntry[];
     faceModels?: SpeechModelEntry[];
     comparisonModels?: SpeechModelEntry[];
     activeDownload?: Attempt & Model;
   }];
-  download: [Model & ({ destination?: string; existing?: never } | { existing: string; destination?: never }), Attempt];
+  download: [Model & (
+    | { destination?: string; existing?: never; copyTo?: never }
+    | { existing: string; destination?: never; copyTo?: never }
+    | { copyTo: string; existing?: never; destination?: never }
+  ), Attempt];
 };
 
 export type Problem = { code: string; stage: string; message: string; phraseId?: string };

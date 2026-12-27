@@ -1,11 +1,11 @@
-import { Component, inject, signal } from '@angular/core';
+import { Component, computed, inject, signal } from '@angular/core';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { LocalServer } from './local-server';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { BRIDGE, ModelEntry, Operations, Problem, RunEvent, SpeechModelEntry } from '../../bridge';
 
 type Selection = Operations['download'][0];
-type Folder = 'destination' | 'existing';
+type Folder = 'destination' | 'existing' | 'copyTo';
 type Paths = Partial<Record<Folder, string>> & { error?: string };
 type Progress = Extract<RunEvent, { event: 'progress' }>;
 type Attempt = Selection & {
@@ -18,6 +18,10 @@ type Attempt = Selection & {
 
 function key(model: Selection) {
   return `${model.bundleId}@${model.revision}`;
+}
+
+function revisionPath(parent: string, revision: string) {
+  return parent.replace(/[\\/]+$/, '') + (parent.includes('\\') ? '\\' : '/') + revision;
 }
 
 function qwen(model: ModelEntry) {
@@ -83,6 +87,13 @@ export class Models {
   readonly attempt = signal<Attempt | undefined>(undefined);
   readonly picker = isTauri() && navigator.userAgent.includes('Windows');
   readonly choosing = signal(false);
+  readonly root = signal<string | undefined>(undefined);
+  readonly standard = signal('');
+  readonly draft = signal('');
+  readonly rootError = signal('');
+  readonly saving = signal(false);
+  readonly locked = computed(() => !!this.attempt() || this.choosing() || this.saving() ||
+    this.loading() || !!this.catalogError() || !!this.disconnected());
   readonly paths = signal<Partial<Record<string, Paths>>>({});
   readonly outcomes = signal<Partial<Record<string, { error?: string; operation?: Folder }>>>({});
 
@@ -113,24 +124,60 @@ export class Models {
   }
 
   // @requirement REQ-MDL-010
-  target(model: ReturnType<typeof describe>) {
-    const parent = this.paths()[model.key]?.destination?.trim();
+  target(model: ReturnType<typeof describe>, copy = false) {
+    const parent = (copy ? this.copyParent(model) : this.paths()[model.key]?.destination)?.trim();
     if (!parent) return model.defaultDirectory ?? model.directory;
-    return parent.replace(/[\\/]+$/, '') + (parent.includes('\\') ? '\\' : '/') + model.revision;
+    return revisionPath(parent, model.revision);
+  }
+
+  standardLocation(model: ReturnType<typeof describe>) {
+    return !!this.standard() && model.directory === revisionPath(this.standard(), model.revision);
+  }
+
+  needsAttention(model: ReturnType<typeof describe>) {
+    return model.directory && model.directory !== model.defaultDirectory && !this.standardLocation(model);
+  }
+
+  // @requirement REQ-MDL-015
+  copyParent(model: ReturnType<typeof describe>) {
+    return this.paths()[model.key]?.copyTo ?? model.defaultDirectory?.replace(/[\\/][^\\/]+$/, '') ?? '';
+  }
+
+  // @requirement REQ-MDL-013
+  async saveRoot(root: string) {
+    if (this.locked()) return;
+    this.saving.set(true);
+    this.rootError.set('');
+    try {
+      await this.bridge.call('setModelRoot', { root });
+      await this.refresh();
+    } catch (error) {
+      const problem = error as Problem;
+      this.rootError.set(problem.message);
+      if (problem.code === 'busy') await this.refresh();
+    } finally {
+      this.saving.set(false);
+    }
   }
 
   edit(id: string, field: Folder, value: string) {
     this.paths.update(all => ({ ...all, [id]: { ...all[id], [field]: value, error: undefined } }));
   }
 
-  async pick(id: string, field: Folder) {
-    if (this.choosing()) return;
+  async pick(id?: string, field?: Folder) {
+    if (this.locked()) return;
     this.choosing.set(true);
     try {
       const path = await invoke<string | null>('pick_path', { kind: 'directory' });
-      if (path) this.edit(id, field, path);
+      if (!path) return;
+      if (id && field) this.edit(id, field, path);
+      else {
+        this.draft.set(path);
+        this.rootError.set('');
+      }
     } catch (error) {
-      this.paths.update(all => ({ ...all, [id]: { ...all[id], error: String(error) } }));
+      if (id) this.paths.update(all => ({ ...all, [id]: { ...all[id], error: String(error) } }));
+      else this.rootError.set(String(error));
     } finally {
       this.choosing.set(false);
     }
@@ -145,9 +192,13 @@ export class Models {
     this.loading.set(true);
     try {
       // @requirement REQ-MDL-012
-      const { models, speechModels = [], faceModels = [], comparisonModels = [], activeDownload } =
+      const { models, speechModels = [], faceModels = [], comparisonModels = [], activeDownload,
+        modelRoot, standardRoot } =
         await this.bridge.call('models', { locations: true });
       if (request !== this.request || this.disconnected()) return;
+      if (this.root() !== modelRoot) this.draft.set(modelRoot ?? '');
+      this.root.set(modelRoot);
+      this.standard.set(standardRoot ?? '');
       const outcomes = { ...this.outcomes() };
       const previousCards = this.catalog().flatMap(group => group.cards);
       for (const model of [...models, ...speechModels, ...faceModels, ...comparisonModels]) {
@@ -176,14 +227,15 @@ export class Models {
 
   // @requirement REQ-MDL-001
   // @requirement REQ-ASR-002
-  async download(model: ReturnType<typeof describe>, field: Folder = 'destination') {
-    if (this.attempt() || this.choosing() || this.loading() || this.disconnected() || this.catalogError()) return;
+  async download(model: ReturnType<typeof describe>, field: Folder = 'destination', discovered?: string) {
+    if (this.locked()) return;
     // @requirement REQ-MDL-011
-    const path = this.paths()[model.key]?.[field]?.trim();
-    if (field === 'existing' ? !path : model.state === 'downloaded') return;
+    // @requirement REQ-MDL-014
+    const path = discovered ?? (field === 'copyTo' ? this.copyParent(model) : this.paths()[model.key]?.[field])?.trim();
+    if (field === 'destination' ? model.state === 'downloaded' : !path) return;
     const { bundleId, revision } = model;
-    const selection: Selection = { bundleId, revision, ...(field === 'existing'
-      ? { existing: path! } : path ? { destination: path } : {}) };
+    const selection: Selection = { bundleId, revision, ...(field === 'existing' ? { existing: path! } :
+      field === 'copyTo' ? { copyTo: path! } : path ? { destination: path } : {}) };
     this.attempt.set({ ...selection, operation: field });
     this.outcomes.update(results => ({ ...results, [key(model)]: undefined }));
     try {
@@ -222,8 +274,13 @@ export class Models {
     if (!active || active.runId !== event.runId ||
       event.event === 'completed' || event.event === 'transcribed' || event.event === 'dialogueGenerated' ||
       event.event === 'castReady') return;
-    // У восстановленного запуска этап verify общий для скачивания и подключения.
-    const operation = active.operation ?? (event.stage === 'download' ? 'destination' : undefined);
+    // У восстановленного запуска verify общий, а download для установленного комплекта — копирование.
+    let operation = active.operation;
+    if (!operation && event.stage === 'download') {
+      const installed = this.catalog().some(group =>
+        group.cards.some(card => card.key === key(active) && card.state === 'downloaded'));
+      operation = installed ? 'copyTo' : 'destination';
+    }
     if (event.event === 'progress') {
       this.attempt.set({ ...active, operation, progress: event });
       return;

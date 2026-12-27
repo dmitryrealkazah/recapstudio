@@ -9,13 +9,34 @@
   }
 
   <app-local-server />
+  @let locked = this.locked();
+  @if (root() !== undefined) {
+    <div class="root">
+      <h2>Общая папка моделей</h2>
+      <div>Новые загрузки для всех проектов: <code>{{ root() || standard() }}</code></div>
+      <div class="folder">
+        <label>Новая папка
+          <input #folder [placeholder]="standard()" [value]="draft()" [disabled]="locked"
+            (input)="draft.set(folder.value); rootError.set('')" />
+        </label>
+        @if (picker) {
+          <button class="secondary" [disabled]="locked" (click)="pick()">Выбрать…</button>
+        }
+        <button [disabled]="locked || !draft().trim() || draft().trim() === root()"
+          (click)="saveRoot(draft().trim())">Сохранить</button>
+        <button class="secondary" [disabled]="locked || !root()" (click)="saveRoot('')">Сбросить</button>
+      </div>
+      Индивидуальная папка имеет приоритет. Смена общей папки не переносит файлы и не меняет подключения.
+      @if (saving()) { <div role="status">Сохраняем…</div> }
+      @if (rootError()) { <div role="alert">{{ rootError() }}</div> }
+    </div>
+  }
   @for (group of catalog(); track group.title) {
     <h2>{{ group.title }}</h2>
     <p>{{ group.hint }}</p>
     @for (model of group.cards; track model.key) {
       @let run = active(model);
       @let pathsForCard = paths()[model.key] ?? {};
-      @let locked = !!attempt() || choosing() || loading() || !!catalogError() || !!disconnected();
       @let outcome = outcomes()[model.key];
       @let failure = outcome?.error;
       <article [class.active]="run" [attr.aria-label]="model.title">
@@ -40,11 +61,12 @@
               <div class="file"><code>{{ file.filename }}</code><span>{{ size(file.sizeBytes) }}</span></div>
             }
           </details>
-          @if (model.directory && (model.state === 'downloaded' || model.directory !== target(model))) {
+          @if (model.directory && (model.state !== 'available' || !standardLocation(model)) &&
+              (model.state === 'downloaded' || model.directory !== target(model))) {
             <div>Папка комплекта: <code>{{ model.directory }}</code></div>
           }
           @if (model.state !== 'downloaded') {
-            @if (model.directory && model.directory !== model.defaultDirectory) {
+            @if (needsAttention(model)) {
               <span class="warning">Проверьте доступ к папке или укажите путь к файлам заново.</span>
             }
             <div class="folder">
@@ -64,7 +86,8 @@
           @if (run) {
             <span role="status" class="accent">
               {{ run.stopping ? 'Отмена…' : !run.runId ? 'Запуск…' :
-                !run.progress ? 'Подготовка…' : run.progress.stage === 'verify' ? 'Проверка' : 'Загрузка' }}
+                !run.progress ? 'Подготовка…' : run.progress.stage === 'verify' ? 'Проверка' :
+                run.operation === 'copyTo' ? 'Копирование' : 'Загрузка' }}
             </span>
             <button class="secondary" [disabled]="!run.runId || run.stopping"
               [attr.aria-label]="'Отменить ' + model.title" (click)="stop()">Отменить</button>
@@ -73,7 +96,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>
               Файлы проверены
             </span>
-            @if (outcome && !failure) { <span role="status">Подключение отменено</span> }
+            @if (outcome && !failure) {
+              <span role="status">{{ outcome.operation === 'copyTo' ? 'Копирование отменено' :
+                !outcome.operation && root() !== undefined ? 'Операция отменена' : 'Подключение отменено' }}</span>
+            }
           } @else if (!disconnected()) {
             @let damaged = model.state === 'damaged';
             @let action = failure && outcome?.operation === 'destination' ? 'Повторить' :
@@ -90,6 +116,39 @@
             </button>
           }
         </div>
+        @if (model.discoveredDirectory; as found) {
+          <div class="folder found">
+            <div>Найдена папка: <code>{{ found }}</code></div>
+            <button [disabled]="locked" [attr.aria-label]="'Проверить и подключить ' + model.title"
+              (click)="download(model, 'existing', found)">Проверить и подключить</button>
+          </div>
+        }
+        @if (root() !== undefined && model.state === 'downloaded' && model.directory && (!run || run.copyTo)) {
+          <details class="copy">
+            <summary>Перенести копированием</summary>
+            <div class="folder">
+              <label>Куда копировать
+                <input #parent [value]="copyParent(model)" placeholder="Полный путь" [disabled]="locked"
+                  (input)="edit(model.key, 'copyTo', parent.value)" />
+              </label>
+              @if (picker) {
+                <button class="secondary" [disabled]="locked" (click)="pick(model.key, 'copyTo')"
+                  [attr.aria-label]="'Выбрать папку копирования ' + model.title">Выбрать…</button>
+              }
+              <button [disabled]="locked || !copyParent(model).trim() || target(model, true) === model.directory"
+                [attr.aria-label]="'Скопировать и подключить ' + model.title"
+                (click)="download(model, 'copyTo')">Скопировать и подключить</button>
+            </div>
+            @if (copyParent(model).trim()) {
+              <div>Копировать в: <code>{{ target(model, true) }}</code></div>
+              @if (target(model, true) === model.directory) {
+                <div class="accent">Комплект уже в этой папке. Выберите другую.</div>
+              }
+            }
+            После проверки подключится копия. Исходные файлы останутся на месте.
+            Файлы в папке назначения не перезаписываются.
+          </details>
+        }
         <div class="folder existing">
           <label>Папка с готовыми файлами
             <input #existing placeholder="Полный путь" [value]="pathsForCard.existing ?? ''"
@@ -108,7 +167,8 @@
             <div class="progress">
               <code>{{ step.filename }}</code>
               <span>{{ size(step.current) }} из {{ size(step.total) }} · {{ percent(step.current, step.total) }}%</span>
-              <progress [attr.aria-label]="(step.stage === 'verify' ? 'Проверка ' : 'Загрузка ') + model.title"
+              <progress [attr.aria-label]="(step.stage === 'verify' ? 'Проверка ' :
+                run?.operation === 'copyTo' ? 'Копирование ' : 'Загрузка ') + model.title"
                 [value]="step.current" [max]="step.total"></progress>
             </div>
           }
@@ -122,6 +182,6 @@
   }
   <footer>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h8l2 2h10v13H2ZM2 10h20"/></svg>
-    Папка по умолчанию: <code>%LOCALAPPDATA%\RecapStudio\models</code>
+    Папка по умолчанию: <code>{{ standard() || '%LOCALAPPDATA%\\RecapStudio\\models' }}</code>
   </footer>
 </section>

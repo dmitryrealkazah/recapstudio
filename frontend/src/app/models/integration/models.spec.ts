@@ -195,6 +195,182 @@ const giga: SpeechModelEntry = {
 };
 const all = { ...catalog.result, speechModels: [whisper, giga] };
 
+const standardRoot = 'C:\\models';
+const modelRoot = 'D:\\Мои модели';
+const directory = 'E:\\Комплект';
+const defaultDirectory = `${modelRoot}\\other\\${model.revision}`;
+const connected = {
+  modelRoot, standardRoot, models: [{ ...model, state: 'downloaded', directory, defaultDirectory }],
+};
+
+function enter(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event('input'));
+}
+
+// @verifies REQ-MDL-013
+it('сохраняет и сбрасывает корень, не заменяя индивидуальный выбор и подключение', async () => {
+  const invoke = vi.fn().mockResolvedValueOnce(modelRoot).mockResolvedValueOnce(null);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  vi.stubGlobal('navigator', { userAgent: 'Windows' });
+  const ui = await open();
+  const initial = { ...connected, modelRoot: '', speechModels: [whisper, giga] };
+  ui.reply(initial);
+  await ui.settle();
+  const panel = ui.el.querySelector('.root')!;
+  const [pick, save, reset] = panel.querySelectorAll('button');
+  const override = 'F:\\Отдельная';
+  enter(ui.card(whisper.title).querySelector('input')!, override);
+  pick.click();
+  await ui.settle();
+  pick.click();
+  await ui.settle();
+  expect(panel.querySelector('input')!.value).toBe(modelRoot);
+  expect(ui.commands).toHaveLength(3);
+  save.click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'setModelRoot', params: { root: modelRoot } });
+  expect(ui.action('Скачать', whisper.title).disabled).toBe(true);
+  ui.reject({ ...failure, message: 'Нет доступа' });
+  await ui.settle();
+  expect(panel.textContent).toContain('Нет доступа');
+  expect(panel.querySelector('code')!.textContent).toBe(standardRoot);
+  save.click();
+  await ui.settle();
+  ui.reply({});
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'models', params: { locations: true } });
+  ui.reply({ ...connected, speechModels: [whisper, giga].map(entry =>
+    ({ ...entry, defaultDirectory: `${modelRoot}\\speech\\${entry.revision}` })) });
+  await ui.settle();
+  expect(panel.querySelector('code')!.textContent).toBe(modelRoot);
+  expect(ui.card(whisper.title).textContent).toContain(`${override}\\${whisper.revision}`);
+  expect(ui.card(giga.title).textContent).toContain(`${modelRoot}\\speech\\${giga.revision}`);
+  expect(ui.card(title).textContent).toContain(directory);
+  reset.click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'setModelRoot', params: { root: '' } });
+  ui.reply({});
+  await ui.settle();
+  ui.reply(initial);
+  await ui.settle();
+  expect(panel.querySelector('code')!.textContent).toBe(standardRoot);
+  expect(panel.querySelector('input')!.value).toBe('');
+});
+
+// @verifies REQ-MDL-013
+it.each(['available', 'downloaded', 'damaged'])('отличает стандартный путь от папки комплекта: %s', async state => {
+  const ui = await open();
+  const directory = `${standardRoot}\\${model.revision}`;
+  ui.reply({ modelRoot, standardRoot, models: [{ ...model, state, directory, defaultDirectory }] });
+  await ui.settle();
+  const text = ui.card(title).textContent;
+  if (state === 'available') {
+    expect(text).not.toContain(directory);
+    expect(text).not.toContain('Папка комплекта');
+  } else {
+    expect(text).toContain(`Папка комплекта: ${directory}`);
+  }
+  if (state !== 'downloaded') expect(text).toContain(`Скачать в: ${defaultDirectory}`);
+});
+
+// @verifies REQ-MDL-014
+it('не подключает найденную папку без команды и проверяет именно её, а не путь скачивания', async () => {
+  const ui = await open();
+  const found = `${modelRoot}\\${model.revision}`;
+  const result = { modelRoot, standardRoot, models: [{ ...model, defaultDirectory, discoveredDirectory: found }] };
+  ui.reply(result);
+  await ui.settle();
+  const card = ui.card(title);
+  expect(card.textContent).toContain(found);
+  expect(card.textContent).toContain('Не скачано');
+  expect(ui.commands).toHaveLength(3);
+  ui.action('Проверить и подключить').click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ ...download.params, existing: found });
+  ui.reply(receipt.result);
+  ui.emit({ ...downloaded, event: 'failed', error: failure });
+  await ui.settle();
+  ui.reply(result);
+  await ui.settle();
+  expect(card.textContent).toContain(failure.message);
+  expect(card.textContent).not.toContain('Файлы проверены');
+  expect(ui.action('Проверить и подключить').disabled).toBe(false);
+});
+
+// @verifies REQ-MDL-015
+it('копирует в родителя ревизии, при ошибке оставляет источник и переключает путь только по каталогу', async () => {
+  const invoke = vi.fn().mockResolvedValueOnce('F:\\Копия').mockResolvedValueOnce(null);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  vi.stubGlobal('navigator', { userAgent: 'Windows' });
+  const ui = await open();
+  ui.reply(connected);
+  await ui.settle();
+  const card = ui.card(title);
+  const copy = card.querySelector('.copy')!;
+  const input = copy.querySelector('input')!;
+  expect(input.value).toBe(`${modelRoot}\\other`);
+  expect(copy.textContent).toContain(defaultDirectory);
+  expect(copy.textContent).toContain('Исходные файлы останутся');
+  for (let i = 0; i < 2; i++) {
+    ui.action('Выбрать папку копирования').click();
+    await ui.settle();
+    expect(input.value).toBe('F:\\Копия');
+  }
+  const copyTo = 'G:\\Новая';
+  enter(input, copyTo);
+  await ui.settle();
+  const target = `${copyTo}\\${model.revision}`;
+  expect(copy.textContent).toContain(target);
+  ui.action('Скопировать и подключить').click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ ...download.params, copyTo });
+  ui.reply(receipt.result);
+  ui.emit(progress);
+  await ui.settle();
+  expect(card.textContent).toContain('Копирование');
+  ui.emit({ ...downloaded, event: 'failed', error: failure });
+  await ui.settle();
+  ui.reply(connected);
+  await ui.settle();
+  expect(card.textContent).toContain(directory);
+  expect(card.textContent).toContain(failure.message);
+  ui.action('Скопировать и подключить').click();
+  await ui.settle();
+  ui.reply({ runId: 'again' });
+  ui.emit({ ...downloaded, runId: 'again' });
+  await ui.settle();
+  expect(card.textContent).toContain(directory);
+  ui.reply({ ...connected, models: [{ ...connected.models[0], directory: target }] });
+  await ui.settle();
+  expect(card.textContent).not.toContain(directory);
+  expect(card.textContent).toContain(target);
+  expect(ui.action('Скопировать и подключить').disabled).toBe(true);
+});
+
+// @verifies REQ-MDL-015
+it('восстанавливает перенос, блокирует смену корня и ждёт итог отмены', async () => {
+  const ui = await open();
+  ui.reply({ ...connected, activeDownload: { ...download.params, ...receipt.result } });
+  ui.emit(progress);
+  await ui.settle();
+  const reset = ui.el.querySelector<HTMLButtonElement>('.root button:last-child')!;
+  expect(reset.disabled).toBe(true);
+  ui.action('Отменить').click();
+  await ui.settle();
+  expect(ui.commands.at(-1)).toMatchObject({ method: 'stop', params: receipt.result });
+  ui.reply({ accepted: true });
+  await ui.settle();
+  expect(reset.disabled).toBe(true);
+  ui.emit({ ...verify, event: 'stopped' });
+  await ui.settle();
+  ui.reply(connected);
+  await ui.settle();
+  expect(reset.disabled).toBe(false);
+  expect(ui.card(title).textContent).toContain('Копирование отменено');
+  expect(ui.card(title).textContent).toContain(directory);
+});
+
 // @verifies REQ-MDL-010
 it('показывает папку ревизии, сохраняет выбор при отмене диалога и передаёт только родителя', async () => {
   const destination = 'D:\\Мои модели';
@@ -230,6 +406,8 @@ it('проверяет новый путь установленной модел
   await ui.settle();
   const card = ui.card(title);
   expect(card.textContent).toContain(directory);
+  expect(ui.el.querySelector('.root')).toBeNull();
+  expect(card.querySelector('.copy')).toBeNull();
   expect(ui.action('Подключить').disabled).toBe(true);
   const connect = async (existing: string) => {
     const input = card.querySelector<HTMLInputElement>('.existing input')!;
