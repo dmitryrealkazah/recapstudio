@@ -23,6 +23,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from backend.contracts import ModelVersion, Weights
 from backend.models import _staging
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
+from backend.models.comparison import COMPARISON_BUNDLES
 from backend.models.face_catalog import FACE, FaceBundle
 from backend.models.speech_catalog import GIGAAM, SPEECH_BUNDLES, SpeechBundle
 
@@ -202,7 +203,7 @@ def face_model() -> FaceEntry:
 
 
 def install_bundles() -> tuple[InstallBundle, ...]:
-    return (*CANDIDATES, *SPEECH_BUNDLES, FACE)
+    return (*CANDIDATES, *SPEECH_BUNDLES, FACE, *COMPARISON_BUNDLES.values())
 
 
 class _Redirect(HTTPRedirectHandler):
@@ -428,6 +429,18 @@ def verified_speech_paths(
     bundle = _find(model, SPEECH_BUNDLES)
     directory = _verified_directory(bundle, cancel or Event())
     return tuple(directory / file.filename for file in bundle.files)
+
+
+# @requirement REQ-CAST-001
+# @requirement REQ-FACT-006
+def verified_comparison_path(key: str, stop: Event) -> Path:
+    """Проверить выбранный ONNX без сети и без загрузки остальных моделей."""
+    _check(stop)
+    bundle = COMPARISON_BUNDLES.get(key)
+    if bundle is None:
+        raise ModelError("Неизвестная модель сравнения.")
+    (weights,) = bundle.files
+    return _verified_directory(bundle, stop) / weights.filename
 
 
 # @requirement REQ-CAST-001

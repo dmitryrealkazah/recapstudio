@@ -6,6 +6,7 @@ from threading import Event
 from backend import models
 from backend.contracts import ModelVersion, Weights, ipc
 from backend.models.catalog import Bundle
+from backend.models.comparison import COMPARISON_BUNDLES
 from backend.models.speech_catalog import SpeechBundle
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,12 @@ def _file(weights: Weights) -> ipc.ModelFile:
 # @requirement REQ-RUN-001
 def catalog(*, locations: bool = False) -> ipc.Models:
     result = ipc.Models(models=[], speechModels=[], faceModels=[])
+    if locations:
+        result["comparisonModels"] = []
     for bundle in models.install_bundles():
+        comparison = bundle in COMPARISON_BUNDLES.values()
+        if comparison and not locations:
+            continue
         selected = models.location(bundle)
         common = ipc.LocatedModel(
             bundleId=bundle.model.bundle_id,
@@ -65,9 +71,13 @@ def catalog(*, locations: bool = False) -> ipc.Models:
                 title=bundle.title,
                 files=[_file(file) for file in bundle.files],
             )
+            # @requirement REQ-MDL-010
+            # @requirement REQ-MDL-012
+            if comparison:
+                result["comparisonModels"].append(entry)
             # @requirement REQ-ASR-001
             # @requirement REQ-ASR-004
-            if isinstance(bundle, SpeechBundle):
+            elif isinstance(bundle, SpeechBundle):
                 result["speechModels"].append(entry)
             else:
                 # @requirement REQ-CAST-001

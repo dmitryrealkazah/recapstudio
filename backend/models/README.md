@@ -1,5 +1,14 @@
 # Комплекты моделей
 
+## Сравнение лиц и голосов
+
+`models({locations: true})` возвращает два независимых комплекта в `comparisonModels`. Каждый устанавливается отдельно по команде `download`. RecapStudio не поставляет веса в составе приложения и не изменяет скачанные файлы.
+
+- `mobilefacenet` — [MobileFaceNet, зеркало Findly](https://huggingface.co/sangwan001/findly-mobilefacenet/tree/bf90e70d097084b45d8fd8337bec3c9d2d9ae2e7), [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Основа — [реализация foamliu](https://github.com/foamliu/MobileFaceNet) и [выпуск Qualcomm AI Hub 0.68.0](https://huggingface.co/qualcomm/MobileFaceNet/tree/c2347ba8f4c3aefab4021b93d6981fea53105677). Findly встроил внешние данные тензоров в `mobilefacenet.onnx` без изменения весов.
+- `wespeaker` — [VoxCeleb ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/tree/f0c48c298fd835726c27956a5d617bad7115627e), автор WeSpeaker, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Файл `voxceleb_resnet34_LM.onnx` используется без изменений.
+
+Перед запуском `models.verified_comparison_path(key, stop)` заново проверяет размер и SHA-256 по `comparison.py` и возвращает локальный путь к ONNX. Проверка не требует сети, YuNet или Whisper.
+
 ## Распознавание речи
 
 `speech_catalog.py` содержит кандидатов D10. Для неизвестной пары ID и ревизии из `ModelVersion` поиск `speech_bundle` вызывает `ValueError`, а загрузчик `models.download` — `ModelError`. Загрузчик проверяет все файлы и публикует их с исходными именами в одном каталоге ревизии. Пример просмотра каталога без сети и весов:

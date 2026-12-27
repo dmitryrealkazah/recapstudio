@@ -83,6 +83,7 @@ class Models(TypedDict):
     models: list[ModelEntry]
     speechModels: list[SpeechModelEntry]
     faceModels: list[SpeechModelEntry]
+    comparisonModels: NotRequired[list[SpeechModelEntry]]
     activeDownload: NotRequired[ActiveDownload]
 
 
