@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from backend.contracts import ModelVersion, Weights
-from backend.models import _staging
+from backend.models import _staging, storage
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
 from backend.models.comparison import COMPARISON_BUNDLES
 from backend.models.face_catalog import FACE, FaceBundle
@@ -74,7 +74,7 @@ def _find[B: InstallBundle](model: ModelVersion, candidates: tuple[B, ...]) -> B
 
 # @requirement REQ-MDL-003
 # @requirement REQ-ASR-005
-def _directory(bundle: InstallBundle) -> Path:
+def standard_root() -> Path:
     if os.name == "nt":
         base = os.getenv("LOCALAPPDATA")
         if not base or not Path(base).is_absolute():
@@ -84,7 +84,11 @@ def _directory(bundle: InstallBundle) -> Path:
         root = Path(os.getenv("XDG_DATA_HOME", ""))
         if not root.is_absolute():
             root = Path.home() / ".local/share"
-    return root / "RecapStudio/models" / bundle.model.revision
+    return root / "RecapStudio/models"
+
+
+def _directory(bundle: InstallBundle) -> Path:
+    return standard_root() / bundle.model.revision
 
 
 @dataclass(frozen=True)
@@ -284,6 +288,7 @@ def _process(
     stage: Stage,
     cancel: Event,
     progress: Progress | None,
+    source_directory: Path | None = None,
 ) -> None:
     current = 0
     for weights in bundle.files:
@@ -294,7 +299,14 @@ def _process(
             for attempt in range(1, _ATTEMPTS + 1):
                 try:
                     _process_file(
-                        path, bundle, weights, stage, current, cancel, progress
+                        path,
+                        bundle,
+                        weights,
+                        stage,
+                        current,
+                        cancel,
+                        progress,
+                        source_directory,
                     )
                     break
                 except _TemporaryNetworkError:
@@ -321,6 +333,7 @@ def _process_file(
     current: int,
     cancel: Event,
     progress: Progress | None,
+    source_directory: Path | None = None,
 ) -> None:
     name = weights.filename
     if progress:
@@ -333,9 +346,13 @@ def _process_file(
     with ExitStack() as stack:
         if stage == "download":
             target = stack.enter_context(path.open("xb"))
-            blocks = stack.enter_context(
-                closing(_network_blocks(bundle.url(weights), name, cancel))
-            )
+            if source_directory is None:
+                blocks = stack.enter_context(
+                    closing(_network_blocks(bundle.url(weights), name, cancel))
+                )
+            else:
+                source = stack.enter_context((source_directory / name).open("rb"))
+                blocks = iter(lambda: source.read1(_BLOCK), b"")
         else:
             source = stack.enter_context(path.open("rb"))
             blocks = iter(lambda: source.read1(_BLOCK), b"")
@@ -484,6 +501,7 @@ def download(
     *,
     destination: Path | None = None,
     existing: Path | None = None,
+    copy_to: Path | None = None,
 ) -> Entry | SpeechEntry | FaceEntry:
     candidates = install_bundles()
     bundle = _find(model, candidates)
@@ -494,9 +512,10 @@ def download(
         result = SpeechEntry(bundle, "downloaded")
     else:
         result = FaceEntry(bundle, "downloaded")
-    if destination is not None and existing is not None:
+    paths = (destination, existing, copy_to)
+    if sum(path is not None for path in paths) > 1:
         raise ModelError("Выберите только одну папку.")
-    for path in (destination, existing):
+    for path in paths:
         if path is not None and (not path.is_absolute() or "\0" in str(path)):
             raise ModelError("Укажите полный путь к папке.")
     directory = _directory(bundle)
@@ -505,8 +524,14 @@ def download(
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(_staging.exclusive(directory.parent))
+            if not any(paths):
+                root = storage.configured(directory.parent)
+                if root is not None:
+                    destination = storage.parent(root, bundle)
             if existing is not None:
                 _attach(existing, bundle, cancel, progress)
+            elif copy_to is not None:
+                _copy_to(copy_to, bundle, cancel, progress, cleanup)
             elif destination is not None:
                 _download_to(destination, bundle, cancel, progress, cleanup)
             elif _protected_default(bundle):
@@ -593,6 +618,74 @@ def _attach(
     _remember(bundle, directory, snapshot, cancel)
 
 
+def _prepare_root(root: Path) -> None:
+    resolved = root.resolve()
+    if ".." in root.parts:
+        raise ModelError("Укажите прямой путь к папке назначения.")
+    for candidate in install_bundles():
+        selected = location(candidate)
+        for path in {selected.directory, selected.default}:
+            if path is not None and resolved.is_relative_to(path.resolve()):
+                raise ModelError("Выберите папку вне комплектов моделей.")
+    root.mkdir(parents=True, exist_ok=True)
+    if not stat.S_ISDIR(root.lstat().st_mode) or root.is_junction():
+        raise ModelError("Некорректная папка назначения.")
+
+
+def _publish_external(
+    staging: Path,
+    directory: Path,
+    bundle: InstallBundle,
+    snapshot: bytes,
+    cancel: Event,
+) -> None:
+    owner = staging.lstat()
+    _check(cancel)
+    if os.path.lexists(directory):
+        raise ModelError("Папка ревизии уже существует.")
+    staging.rename(directory)
+    try:
+        _remember(bundle, directory, snapshot, cancel)
+    except Exception:
+        # Возвращаем только собственный неизменённый комплект под очистку attempt.
+        try:
+            if (
+                os.path.samestat(owner, directory.lstat())
+                and {p.name for p in directory.iterdir()}
+                == {w.filename for w in bundle.files}
+                and _snapshot(directory, bundle) == snapshot
+                and not os.path.lexists(staging)
+            ):
+                directory.rename(staging)
+        except (OSError, Damaged):
+            logger.warning("Не удалось вернуть копию во временную папку.")
+        raise
+
+
+# @requirement REQ-MDL-015
+def _copy_to(
+    root: Path,
+    bundle: InstallBundle,
+    cancel: Event,
+    progress: Progress | None,
+    cleanup: ExitStack,
+) -> None:
+    selected = location(bundle)
+    source = selected.directory
+    if source is None or status(bundle, selected) != "downloaded":
+        raise Damaged("Сначала подключите исправный комплект модели.")
+    directory = root / bundle.model.revision
+    if os.path.lexists(directory):
+        raise ModelError("Папка ревизии уже существует.")
+    _prepare_root(root)
+    # Проверяем SHA-256 именно записанных байтов, не меняя даже маркер источника.
+    before = _snapshot(source, bundle)
+    staging, snapshot = _fetch(root, bundle, cancel, progress, cleanup, source)
+    if before != _snapshot(source, bundle):
+        raise Damaged("Файлы изменились во время копирования.")
+    _publish_external(staging, directory, bundle, snapshot, cancel)
+
+
 # @requirement REQ-MDL-010
 def _download_to(
     root: Path,
@@ -601,18 +694,14 @@ def _download_to(
     progress: Progress | None,
     cleanup: ExitStack,
 ) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    if not stat.S_ISDIR(root.lstat().st_mode) or root.is_junction():
-        raise ModelError("Некорректная папка назначения.")
+    _prepare_root(root)
     directory = root / bundle.model.revision
     # В выбранной папке совпадение имён не означает владение файлами.
     if os.path.lexists(directory):
         _attach(directory, bundle, cancel, progress)
         return
     staging, snapshot = _fetch(root, bundle, cancel, progress, cleanup)
-    _check(cancel)
-    staging.rename(directory)
-    _remember(bundle, directory, snapshot, cancel)
+    _publish_external(staging, directory, bundle, snapshot, cancel)
 
 
 # @requirement REQ-ASR-004
@@ -654,9 +743,10 @@ def _fetch(
     cancel: Event,
     progress: Progress | None,
     cleanup: ExitStack,
+    source_directory: Path | None = None,
 ) -> tuple[Path, bytes]:
     if shutil.disk_usage(root).free < bundle.size_bytes:
         raise ModelError("Недостаточно места для комплекта модели.")
     staging = cleanup.enter_context(_staging.attempt(root, bundle))
-    _process(staging, bundle, "download", cancel, progress)
+    _process(staging, bundle, "download", cancel, progress, source_directory)
     return staging, _verify(staging, bundle, cancel, progress)

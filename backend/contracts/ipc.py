@@ -61,6 +61,7 @@ class ModelFile(TypedDict):
 class LocatedModel(Model):
     directory: NotRequired[str]
     defaultDirectory: NotRequired[str]
+    discoveredDirectory: NotRequired[str]
 
 
 class ModelEntry(LocatedModel):
@@ -80,6 +81,8 @@ class ActiveDownload(Model):
 
 
 class Models(TypedDict):
+    modelRoot: NotRequired[str]
+    standardRoot: NotRequired[str]
     models: list[ModelEntry]
     speechModels: list[SpeechModelEntry]
     faceModels: list[SpeechModelEntry]

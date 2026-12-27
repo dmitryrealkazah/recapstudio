@@ -5,6 +5,7 @@ from threading import Event
 
 from backend import models
 from backend.contracts import ModelVersion, Weights, ipc
+from backend.models import storage
 from backend.models.catalog import Bundle
 from backend.models.comparison import COMPARISON_BUNDLES
 from backend.models.speech_catalog import SpeechBundle
@@ -16,10 +17,10 @@ logger = logging.getLogger(__name__)
 def selection(params: dict[str, object]) -> ModelVersion | None:
     extra = params.keys() - {"bundleId", "revision"}
     if extra:
-        if extra not in ({"destination"}, {"existing"}):
+        if extra not in ({"destination"}, {"existing"}, {"copyTo"}):
             return None
         path = params[next(iter(extra))]
-        if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute():
+        if not storage.valid_path(path):
             return None
     if {"bundleId", "revision"} <= params.keys():
         for bundle in models.install_bundles():
@@ -40,13 +41,19 @@ def _file(weights: Weights) -> ipc.ModelFile:
 # @requirement REQ-RUN-001
 def catalog(*, locations: bool = False) -> ipc.Models:
     result = ipc.Models(models=[], speechModels=[], faceModels=[])
+    root = None
     if locations:
+        standard = models.standard_root()
+        root = storage.configured(standard)
+        result["standardRoot"] = str(standard)
+        result["modelRoot"] = str(root) if root else ""
         result["comparisonModels"] = []
     for bundle in models.install_bundles():
         comparison = bundle in COMPARISON_BUNDLES.values()
         if comparison and not locations:
             continue
         selected = models.location(bundle)
+        state = models.status(bundle, selected)
         common = ipc.LocatedModel(
             bundleId=bundle.model.bundle_id,
             revision=bundle.model.revision,
@@ -54,7 +61,15 @@ def catalog(*, locations: bool = False) -> ipc.Models:
         if locations:
             common["directory"] = str(selected.directory) if selected.directory else ""
             common["defaultDirectory"] = str(selected.default)
-        state = models.status(bundle, selected)
+            if root is not None:
+                common["defaultDirectory"] = str(
+                    storage.parent(root, bundle) / bundle.model.revision
+                )
+                found = storage.discover(
+                    root, bundle, selected.directory if state == "downloaded" else None
+                )
+                if found is not None:
+                    common["discoveredDirectory"] = str(found)
         if isinstance(bundle, Bundle):
             result["models"].append(
                 ipc.ModelEntry(
@@ -116,6 +131,8 @@ def download(
             models.download(
                 model, stop, progress, existing=Path(str(params["existing"]))
             )
+        elif params and "copyTo" in params:
+            models.download(model, stop, progress, copy_to=Path(str(params["copyTo"])))
         elif params and "destination" in params:
             models.download(
                 model, stop, progress, destination=Path(str(params["destination"]))

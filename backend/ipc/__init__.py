@@ -27,6 +27,7 @@ from backend.ipc import (
     scene_commands,
     transcription_commands,
 )
+from backend.models import storage
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
@@ -392,6 +393,24 @@ def serve(
                         reply(**diagnosis)
 
             diagnostics.submit(diagnose)
+        elif method == "setModelRoot":
+            if active:
+                fail("busy", "Уже выполняется другая операция")
+                return
+            root = params.get("root")
+            if (
+                params.keys() != {"root"}
+                or not isinstance(root, str)
+                or (root and not storage.valid_path(root))
+            ):
+                fail("invalidParams", "Укажите полный путь или пустую строку")
+                return
+            try:
+                storage.save(models.standard_root(), root)
+            except (models.ModelError, OSError, RuntimeError):
+                fail("modelsUnavailable", "Не удалось сохранить папку моделей")
+                return
+            reply()
         elif method == "models":
             if params and (
                 params.keys() != {"locations"} or params["locations"] is not True
