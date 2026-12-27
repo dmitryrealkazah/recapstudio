@@ -26,6 +26,8 @@ class _Turn:
     window: int = 0
     reason: str = ""
     short: bool = False
+    local: bool = False
+    region: int = 0
 
 
 def _continuous() -> diarization.Detector:
@@ -64,7 +66,219 @@ def _activity(wav: wave.Wave_read, stop: Event) -> NDArray[np.intp]:
     return np.concatenate(blocks)
 
 
+@dataclass(frozen=True)
+class _Interval:
+    indices: NDArray[np.intp]
+    profile: Vector | None = None
+    reason: str = ""
+
+
+# Как в T96, различаем противоречие и отсутствие сильной пары.
+_CONFLICT = 0.35
+_MISSING = "Неустойчивые признаки голоса WeSpeaker."
+_UNSTABLE = "Неустойчивый голос внутри участка."
+
+
+def _refine(
+    start: int,
+    end: int,
+    boundary: int,
+    vector: Callable[[int, int], Vector | None],
+) -> tuple[float, int] | None:
+    # Уточняем только подозрительный стык, вплоть до шага VAD.
+    # 800 мс с каждой стороны уменьшают примесь третьего участка в A–B–A.
+    def compare(cut: int, width: int) -> float | None:
+        left = vector(max(start, cut - width), cut)
+        right = vector(cut, min(end, cut + width))
+        if left is None or right is None:
+            return None
+        return float(left @ right)
+
+    scores: dict[int, float] = {}
+    for step in (20, 10, 5, 2, 1):
+        for cut in (boundary, boundary - step, boundary + step):
+            if cut < start + 40 or cut > end - 40 or cut in scores:
+                continue
+            score = compare(cut, 40)
+            if score is None:
+                return None
+            scores[cut] = score
+        boundary = min(scores, key=scores.__getitem__)
+    best = scores[boundary]
+    if best >= _CONFLICT:
+        return best, boundary
+
+    # У края 800 мс захватывают начало соседней реплики. Внутри A–B–A
+    # одно и то же количество B может попасть в несколько соседних окон.
+    # Только уже подтверждённую смену уточняем на меньшем контексте.
+    tied = any(cut != boundary and score == best for cut, score in scores.items())
+    if tied or min(boundary - start, end - boundary) == 40:
+        for step in (10, 5, 3, 2, 1):
+            for cut in (boundary - step, boundary + step):
+                if cut < start + 30 or cut > end - 30:
+                    continue
+                score = compare(cut, 40)
+                if score is None:
+                    return None
+                if score == best:
+                    old = compare(boundary, 30)
+                    new = compare(cut, 30)
+                    if old is None or new is None:
+                        return None
+                    if new < old:
+                        boundary = cut
+                if score < best:
+                    best, boundary = score, cut
+    return best, boundary
+
+
+def _returning_voice(
+    cuts: list[tuple[int, int, int, int]], probes: list[Vector]
+) -> int | None:
+    # В короткой вставке B даже самое непохожее окно содержит часть A.
+    # Сравниваем уже измеренные соседние опоры A–B–A: если края ближе
+    # друг к другу, чем к середине, уточняем наиболее заметный провал.
+    before: dict[int, Vector] = {}
+    best = diarization._MARGIN
+    boundary = None
+    for i, (a, cut, _, _) in enumerate(cuts):
+        middle, right = probes[2 * i : 2 * i + 2]
+        before[cut] = middle
+        if a not in before:
+            continue
+        left = before[a]
+        outside = float(left @ right)
+        contrast = outside - max(float(left @ middle), float(middle @ right))
+        if outside >= diarization._PAIR and contrast > best:
+            best, boundary = contrast, cut
+    return boundary
+
+
 # @requirement REQ-FACT-011
+def _intervals(
+    run: NDArray[np.intp], samples: Vector, embed: diarization.Embed, stop: Event
+) -> list[_Interval]:
+    """Границы в отсчётах активной речи (20 мс), не по фразам или группам."""
+    cache: dict[tuple[int, int], Vector | None] = {}
+
+    def vector(a: int, b: int) -> Vector | None:
+        _check(stop)
+        if (a, b) not in cache:
+            cache[a, b] = embed(samples[a * 320 : b * 320])
+        return cache[a, b]
+
+    result = []
+    pending = [(0, len(run))]
+    while pending:
+        start, end = pending.pop()
+        indices = run[start:end]
+        if not np.any(indices[7:] - indices[:-7] == 7):
+            result.append(_Interval(indices, reason="Недостаточно устойчивой речи."))
+            continue
+        if len(indices) < 40:
+            result.append(_Interval(indices))
+            continue
+
+        # По обе стороны пробного стыка берём до 1.2 с. При сдвиге
+        # стыка на 200 мс соседние измерения используют общий контекст.
+        # Короткий участок проверяем целиком с двух концов, не дробим.
+        if len(indices) < 80:
+            width = max(30, (len(indices) + 1) // 2)
+            cuts = [(start, start + width, end - width, end)]
+        else:
+            cuts = []
+            for cut in sorted({*range(start + 40, end - 40, 10), end - 40}):
+                size = min(60, cut - start, end - cut)
+                cuts.append((cut - size, cut, cut, cut + size))
+        scores: list[tuple[float, int]] = []
+        probes: list[Vector] = []
+        for a, cut, b, finish in cuts:
+            left = vector(a, cut)
+            right = vector(b, finish)
+            if left is None or right is None:
+                break
+            scores.append((float(left @ right), cut))
+            probes.extend((left, right))
+        if len(scores) != len(cuts):
+            result.append(_Interval(indices, reason=_MISSING))
+            continue
+
+        score, boundary = min(scores)
+        if score < _CONFLICT and len(indices) < 80:
+            result.append(_Interval(indices, reason="Возможна смена голоса."))
+            continue
+        # Короткий B в A–B–A может дать лишь неоднозначное сходство
+        # на 1.2 с. Отсутствие сильной пары — повод уточнить, не разрезать.
+        if len(indices) >= 80:
+            candidate = (
+                boundary
+                if score < diarization._PAIR
+                else _returning_voice(cuts, probes)
+            )
+        else:
+            candidate = None
+        if candidate is not None:
+            refined = _refine(start, end, candidate, vector)
+            if refined is None:
+                result.append(_Interval(indices, reason=_MISSING))
+                continue
+            best, boundary = refined
+            if best < _CONFLICT:
+                # Снова проверяем обе стороны без примеси соседнего
+                # голоса. Стек сохраняет хронологию даже для A–B–A.
+                pending.extend(((boundary, end), (start, boundary)))
+                continue
+            if score < _CONFLICT:
+                result.append(_Interval(indices, reason=_UNSTABLE))
+                continue
+
+        # Плавная цепочка переходных окон может скрыть два разных
+        # голоса. Если обе крайние пары противоречат друг другу, но
+        # найти стык не удалось, не подтверждаем даже локальный голос.
+        if len(scores) >= 4 and all(
+            head @ tail < _CONFLICT
+            for head in (probes[0], probes[2])
+            for tail in (probes[-3], probes[-1])
+        ):
+            result.append(_Interval(indices, reason=_UNSTABLE))
+            continue
+        profile = vector(start, end)
+        if profile is None:
+            result.append(_Interval(indices, reason=_MISSING))
+        elif any(profile @ probe < _CONFLICT for probe in probes):
+            result.append(_Interval(indices, reason=_UNSTABLE))
+        else:
+            result.append(_Interval(indices, profile))
+    return result
+
+
+def _analyse_run(
+    wav: wave.Wave_read, run: NDArray[np.intp], embed: diarization.Embed, stop: Event
+) -> list[_Interval]:
+    start = int(run[0])
+    wav.setpos(start * 320)
+    pcm = np.frombuffer(wav.readframes(int(run[-1] - start + 1) * 320), "<i2")
+    frames = pcm.astype(np.float64).reshape(-1, 320)
+    # Ограничиваем память спектральной проверки. Её блоки не являются
+    # границами голоса: отделяем лишь блоки с наложением, учитывая
+    # необходимые для _overlap восемь окон даже поперёк стыка.
+    mixed = np.zeros(len(run), dtype=bool)
+    for pos in range(0, len(run), 80):
+        _check(stop)
+        context = run[max(0, pos - 7) : pos + 87] - start
+        mixed[pos : pos + 80] = diarization._overlap(frames, context)
+
+    intervals: list[_Interval] = []
+    for positions in np.split(np.arange(len(run)), np.flatnonzero(np.diff(mixed)) + 1):
+        indices = run[positions]
+        if mixed[positions[0]]:
+            intervals.append(_Interval(indices, reason="Возможно наложение голосов."))
+        else:
+            samples = frames[indices - start].ravel()
+            intervals.extend(_intervals(indices, samples, embed, stop))
+    return intervals
+
+
 def _tracks(wav: wave.Wave_read, stop: Event) -> list[_Turn]:
     embed = embedder(stop, limited=True)
     active = _activity(wav, stop)
@@ -72,49 +286,25 @@ def _tracks(wav: wave.Wave_read, stop: Event) -> list[_Turn]:
     if not active.size:
         return []
     profiles: dict[int, Vector] = {}
-    windows: list[tuple[NDArray[np.intp], str]] = []
-    # Как в T96: не объединяем через 240 мс тишины. Признаки снимаем
-    # с 0.8–1.6 с активной речи, не растягивая короткую реплику тишиной.
+    windows: list[tuple[_Interval, int]] = []
+    region = 0
     for run in np.split(active, np.flatnonzero(np.diff(active) > 12) + 1):
-        for chunk in np.array_split(run, max(1, len(run) // 40)):
-            _check(stop)
-            # Захват соседних окон нужен для наложения на самом стыке.
-            left = max(0, int(chunk[0]) - 7)
-            right = int(chunk[-1]) + 8
-            lo, hi = np.searchsorted(active, [left, right])
-            context = active[lo:hi]
-            wav.setpos(left * 320)
-            pcm = np.frombuffer(wav.readframes((right - left) * 320), "<i2")
-            frames = pcm[: pcm.size // 320 * 320].astype(np.float64).reshape(-1, 320)
-            reason = ""
-            if diarization._overlap(frames, context - left):
-                reason = "Возможно наложение голосов."
-            elif not np.any(chunk[7:] - chunk[:-7] == 7):
-                reason = "Недостаточно устойчивой речи."
-            elif len(chunk) >= 40:
-                # Сверяем начало и конец окна до усреднения, иначе
-                # смена без паузы породила бы профиль третьего голоса.
-                size = max(30, (len(chunk) + 1) // 2)
-                first = embed(frames[chunk[:size] - left].ravel())
-                last = embed(frames[chunk[-size:] - left].ravel())
-                if first is None or last is None:
-                    reason = "Неустойчивые признаки голоса WeSpeaker."
-                elif first @ last < diarization._PAIR:
-                    reason = "Возможна смена голоса."
-                else:
-                    mean = first + last
-                    profiles[len(windows)] = mean / np.linalg.norm(mean)
-            windows.append((chunk, reason))
+        _check(stop)
+        for index, interval in enumerate(_analyse_run(wav, run, embed, stop)):
+            if index:
+                region += 1
+            if interval.profile is not None:
+                profiles[len(windows)] = interval.profile
+            windows.append((interval, region))
 
     labels: dict[int, str] = {}
     if profiles:
         names = diarization._labels(list(profiles.values()), stop)
         labels = dict(zip(profiles, names, strict=True))
     turns = []
-    for i, (indices, reason) in enumerate(windows):
+    for i, (interval, region) in enumerate(windows):
         _check(stop)
-        if i in labels and not labels[i]:
-            reason = "Неоднозначное сходство голосов."
+        indices = interval.indices
         for span in np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1):
             turns.append(
                 _Turn(
@@ -122,8 +312,10 @@ def _tracks(wav: wave.Wave_read, stop: Event) -> list[_Turn]:
                     int(span[-1] + 1) * 20,
                     labels.get(i, ""),
                     i,
-                    reason,
-                    short=not reason and len(indices) < 40,
+                    interval.reason,
+                    short=not interval.reason and len(indices) < 40,
+                    local=i in labels and not labels[i],
+                    region=region,
                 )
             )
     return turns
@@ -148,6 +340,8 @@ def _match(start: int, end: int, hits: list[_Turn]) -> Voice:
         return Voice("", active, "Возможно наложение или смена голосов.")
     if not active:
         return Voice("", active, "Речь не обнаружена.")
+    if hits[0].region != hits[-1].region:
+        return Voice("", active, "Возможна смена голоса.")
     labels = {turn.label for turn in hits}
     if len(labels) != 1 or ("" in labels and len({t.window for t in hits}) > 1):
         return Voice("", active, "Не исключена смена голоса.")
@@ -158,6 +352,10 @@ def _match(start: int, end: int, hits: list[_Turn]) -> Voice:
     if len(active) * 40 < end - start:
         return Voice("", active, "Недостаточное покрытие фразы речью.")
     if "" in labels:
+        if hits[0].local and stable:
+            return Voice(
+                "", active, "Неоднозначное сходство голосов.", local_speech=True
+            )
         if hits[0].short and stable:
             return Voice(
                 "", active, "Слишком мало речи для WeSpeaker.", short_speech=True

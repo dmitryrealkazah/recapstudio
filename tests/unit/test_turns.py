@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from backend.generation import community, turns
+from backend.generation.speakers_audio import Vector
 
 
 # @verifies REQ-FACT-011
@@ -42,6 +43,84 @@ def test_coverage_and_unknown_window_do_not_extend_another_voice() -> None:
     joined = turns._match(0, 900, [known, unknown])
     assert not joined.label and not joined.short_speech
     assert not turns._match(0, 900, []).active_ms
+
+
+# @verifies REQ-FACT-011
+def test_local_evidence_is_not_transferred_across_windows_or_changes() -> None:
+    first = turns._Turn(0, 400, "", local=True)
+    second = turns._Turn(440, 900, "", window=1, local=True)
+    assert turns._match(0, 400, [first]).local_speech
+    for rejected in (
+        turns._match(0, 900, [first, second]),
+        turns._match(0, 1000, [first]),
+        turns._match(0, 100, [first]),
+        turns._match(0, 400, [first, turns._Turn(200, 300, "a")]),
+    ):
+        assert not rejected.label and not rejected.short_speech
+        assert not rejected.local_speech
+    # Даже совпавшие глобальные метки не отменяют локальную смену.
+    across = turns._match(
+        0, 800, [turns._Turn(0, 400, "v1"), turns._Turn(400, 800, "v1", region=1)]
+    )
+    assert not across.label and not across.local_speech and "смена" in across.reason
+
+
+# @verifies REQ-FACT-011
+@pytest.mark.parametrize("missing", [True, False])
+def test_unstable_full_profile_cannot_support_a_local_voice(missing: bool) -> None:
+    samples = np.ones(64000)
+
+    def embed(pcm: Vector) -> Vector | None:
+        if pcm.size == samples.size:
+            return None if missing else np.array([0.0, 1.0])
+        return np.array([1.0, 0.0])
+
+    (interval,) = turns._intervals(np.arange(200), samples, embed, Event())
+    assert interval.profile is None and "Неустойчив" in interval.reason
+
+
+# @verifies REQ-FACT-011
+def test_smooth_bridge_between_incompatible_voices_is_not_local_evidence() -> None:
+    # Соседние окна похожи, и даже профиль всего участка совместим с
+    # обоими краями, но сами крайние опоры ортогональны.
+    angles = np.repeat(np.linspace(0, np.pi / 2, 400), 320)
+
+    def embed(pcm: Vector) -> Vector:
+        angle = pcm.mean()
+        return np.array([np.cos(angle), np.sin(angle)])
+
+    (interval,) = turns._intervals(np.arange(400), angles, embed, Event())
+    assert interval.profile is None and "Неустойчив" in interval.reason
+
+
+# @verifies REQ-FACT-011
+def test_ambiguous_edge_alone_does_not_trigger_short_probe_or_split() -> None:
+    samples = np.arange(120 * 320, dtype=np.float64)
+    widths: list[int] = []
+
+    def embed(pcm: Vector) -> Vector:
+        widths.append(pcm.size)
+        if pcm.size == 600 * 16:
+            return np.array([0.0, 1.0])
+        if pcm[0] == 0 and pcm.size == 800 * 16:
+            return np.array([0.5, np.sqrt(0.75)])
+        return np.array([1.0, 0.0])
+
+    (interval,) = turns._intervals(np.arange(120), samples, embed, Event())
+    assert interval.profile is not None
+    assert min(widths) == 800 * 16
+
+
+# @verifies REQ-FACT-011
+def test_cancel_inside_continuous_speech() -> None:
+    stop = Event()
+
+    def cancel(pcm: Vector) -> Vector:
+        stop.set()
+        return np.array([1.0, 0.0])
+
+    with pytest.raises(InterruptedError):
+        turns._intervals(np.arange(200), np.ones(64000), cancel, stop)
 
 
 # @verifies REQ-FACT-011
