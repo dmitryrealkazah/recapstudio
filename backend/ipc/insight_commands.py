@@ -41,9 +41,10 @@ def request(fields: dict[str, object], method: str) -> Request | None:
     options: dict[str, Any] = {"kind": kind, "target": None}
     # @requirement REQ-FACT-006
     if "voiceModel" in fields:
-        if kind != "speakers" or fields.pop("voiceModel") != "wespeaker":
+        model = fields.pop("voiceModel")
+        if kind != "speakers" or model not in ("wespeaker", "profiles"):
             raise ValueError("Неверная модель для сопоставления голосов.")
-        options["voiceModel"] = "wespeaker"
+        options["voiceModel"] = model
     if kind in ("facts", "review"):
         if "target" in fields:
             options["target"] = targets({"audit": fields.pop("target")}, {"audit"})[
@@ -167,6 +168,7 @@ def generate(
             stop,
             progress,
             wespeaker=options.get("voiceModel") == "wespeaker",
+            profiles=options.get("voiceModel") == "profiles",
         )
     if options["kind"] == "facts":
         from backend.generation.facts import generate_facts

@@ -66,7 +66,7 @@ def _align(anchor: Image, other: Image, face: Face) -> Image | None:
     return aligned
 
 
-def _mouth(first: Image, second: Image) -> bool | None:
+def _mouth(first: Image, second: Image, profiles: bool = False) -> bool | None:
     """Изменение области рта относительно остальной части совмещённого лица."""
     h, w = first.shape
     delta = cv2.absdiff(first, second)
@@ -77,11 +77,26 @@ def _mouth(first: Image, second: Image) -> bool | None:
         return None
     # При небольшом открытии рта меняется лишь часть прямоугольника.
     mouth = delta[mask]
+    if profiles:
+        # Узкая щель губ может занимать лишь несколько строк. Ищем полосу
+        # изменений по обе стороны центра, а не одиночное пятно на щеке.
+        center = delta[3 * h // 5 : 9 * h // 10, w // 3 : 2 * w // 3]
+        left, right = np.array_split(center, 2, axis=1)
+        bilateral = np.minimum(left.mean(axis=1), right.mean(axis=1))
+        return bool(
+            mouth.mean() > 2 + 1.8 * background
+            and (bilateral > 12 + 2 * background).sum() >= max(2, h // 30)
+        )
     return bool(mouth.mean() > 5 + 1.6 * background and (mouth > 22).mean() > 0.06)
 
 
 def _track(
-    images: dict[int, Image], anchor: int, positions: list[int], face: Face
+    images: dict[int, Image],
+    anchor: int,
+    positions: list[int],
+    face: Face,
+    *,
+    profiles: bool = False,
 ) -> dict[int, bool]:
     """Пары с ключом правого кадра; после потери лица не продолжаем трек."""
     reference = images[anchor]
@@ -102,7 +117,7 @@ def _track(
             current = _align(reference, images[i], face)
             if current is None:
                 break
-            moved = _mouth(previous, current)
+            moved = _mouth(previous, current, profiles)
             if moved is None:
                 break
             changes[max(prev_index, i)] = moved
@@ -113,13 +128,15 @@ def _track(
 def _inspect(
     video: AdmittedVideo,
     faces: dict[int, list[Face]],
-    story: Dialogue,
+    story: Dialogue | None,
     segments: list[Segment],
     groups: list[Voice],
     check: Callable[[], None],
     advance: Callable[[], None],
+    *,
+    profiles: bool = False,
 ) -> list[_Evidence]:
-    for event in story["events"]:
+    for event in story["events"] if story is not None else []:
         for ref in event.get("frames", []):
             key = ref["frameId"]
             i = int(key[1:])
@@ -134,6 +151,7 @@ def _inspect(
     if any(not 0 <= i < len(video.pts) for i in faces):
         raise ValueError("Кадр каталога вне видео.")
     step = max(1, round(video.film.source.fps / 12))
+    radius = (7 if profiles else 4) * step
     results = [_Evidence() for _ in segments]
     ends = [s["endMs"] for s in segments]
     pending: list[tuple[int, list[int], dict[int, list[int]]]] = []
@@ -141,7 +159,7 @@ def _inspect(
         check()
         window = [
             j
-            for j in range(i - 4 * step, i + 4 * step + 1, step)
+            for j in range(i - radius, i + radius + 1, step)
             if 0 <= j < len(video.pts)
         ]
         times = [_time_ms(video, j) for j in window]
@@ -180,7 +198,10 @@ def _inspect(
             check()
             for k in targets:
                 results[k].frames.append(f"f{i}")
-            tracks = [(_track(images, i, window, face), face) for face in faces[i]]
+            tracks = [
+                (_track(images, i, window, face, profiles=profiles), face)
+                for face in faces[i]
+            ]
             for k, pairs in targets.items():
                 result = results[k]
                 # Пропажу второго лица нельзя принять за его молчание.
@@ -301,6 +322,7 @@ def generate_speakers(
     progress: Callable[[int, int], None],
     *,
     wespeaker: bool = False,
+    profiles: bool = False,
 ) -> Json:
     def check() -> None:
         if stop.is_set():
@@ -323,14 +345,23 @@ def generate_speakers(
         progress(done, total)
         check()
 
-    classify = None
-    if wespeaker:
-        from backend.generation.speakers_wespeaker import classifier
+    if profiles:
+        from backend.generation import diarization, speaker_profiles
 
-        classify = classifier(stop)
-    groups = voices(film, speech, stop, advance, classify)
-    evidence = _inspect(video, faces, story, segments, groups, check, advance)
-    result = _summaries(segments, groups, evidence)
+        groups = diarization.voices(film, speech, stop, advance)
+        evidence = speaker_profiles.inspect(
+            video, faces, segments, groups, check, advance, story=story
+        )
+        result = speaker_profiles.summaries(segments, groups, evidence)
+    else:
+        classify = None
+        if wespeaker:
+            from backend.generation.speakers_wespeaker import classifier
+
+            classify = classifier(stop)
+        groups = voices(film, speech, stop, advance, classify)
+        evidence = _inspect(video, faces, story, segments, groups, check, advance)
+        result = _summaries(segments, groups, evidence)
     _check_film(film, video)
     progress(total, total)
     check()
