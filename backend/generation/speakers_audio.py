@@ -1,4 +1,4 @@
-"""Экспериментальная группировка по основному тону и форме спектра."""
+"""Чтение дорожки, проверка чистоты голоса и базовая группировка по спектру."""
 
 import itertools
 import wave
@@ -109,7 +109,11 @@ def _cluster(centres: list[tuple[Vector, int]], vector: Vector) -> str:
 
 # @requirement REQ-FACT-006
 def voices(
-    film: Path, speech: Transcript, stop: Event, advance: Callable[[], None]
+    film: Path,
+    speech: Transcript,
+    stop: Event,
+    advance: Callable[[], None],
+    classify: Callable[[Vector, frozenset[int]], Voice] | None = None,
 ) -> list[Voice]:
     centres: list[tuple[Vector, int]] = []
     result: list[Voice] = []
@@ -123,9 +127,15 @@ def voices(
             if not 0 <= start < end <= audio.duration_ms:
                 raise ValueError("Фраза вне выбранной звуковой дорожки.")
             wav.setpos(start * 16)
-            samples = np.frombuffer(wav.readframes((end - start) * 16), "<i2")
-            vector, active, reason = _features(samples.astype(np.float64))
-            label = _cluster(centres, vector) if vector is not None else ""
-            result.append(Voice(label, active, reason))
+            samples = np.frombuffer(wav.readframes((end - start) * 16), "<i2").astype(
+                np.float64
+            )
+            vector, active, reason = _features(samples)
+            if vector is None:
+                result.append(Voice("", active, reason))
+            elif classify is not None:
+                result.append(classify(samples, active))
+            else:
+                result.append(Voice(_cluster(centres, vector), active, reason))
             advance()
     return result

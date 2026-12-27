@@ -299,6 +299,8 @@ def generate_speakers(
     speech: Transcript,
     stop: Event,
     progress: Callable[[int, int], None],
+    *,
+    wespeaker: bool = False,
 ) -> Json:
     def check() -> None:
         if stop.is_set():
@@ -321,7 +323,12 @@ def generate_speakers(
         progress(done, total)
         check()
 
-    groups = voices(film, speech, stop, advance)
+    classify = None
+    if wespeaker:
+        from backend.generation.speakers_wespeaker import classifier
+
+        classify = classifier(stop)
+    groups = voices(film, speech, stop, advance, classify)
     evidence = _inspect(video, faces, story, segments, groups, check, advance)
     result = _summaries(segments, groups, evidence)
     _check_film(film, video)
