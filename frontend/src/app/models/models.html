@@ -21,6 +21,14 @@
       <article [class.active]="run" [attr.aria-label]="model.title">
         <div>
           <h3>{{ model.title }}</h3>
+          @switch (model.bundleId.toLowerCase()) {
+            @case ('sangwan001/findly-mobilefacenet') {
+              <p>Лица · MobileFaceNet · {{ model.bundleId }} · Apache-2.0</p>
+            }
+            @case ('wespeaker/wespeaker-voxceleb-resnet34-lm') {
+              <p>Голоса · WeSpeaker · {{ model.bundleId }} · CC BY 4.0</p>
+            }
+          }
           <div class="meta">
             <strong>{{ size(model.sizeBytes) }}</strong>
             @if (model.vision) { <span>{{ model.vision }}</span> }

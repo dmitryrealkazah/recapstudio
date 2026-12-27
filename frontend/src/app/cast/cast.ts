@@ -26,6 +26,10 @@ export class CastView {
   readonly catalog = signal<Cast | null>(null);
   readonly hasAnalysis = computed(() => this.catalog()?.groups.some(g => g.autoName || g.evidence?.length));
   readonly installed = signal(false);
+  readonly mobile = signal(false);
+  readonly mobileInstalled = signal(false);
+  readonly canRegroup = computed(() => this.catalog()?.canRegroup &&
+    (this.mobile() ? this.mobileInstalled() : this.installed()));
   readonly loading = signal(false);
   readonly active = signal(false);
   readonly runId = signal('');
@@ -90,7 +94,7 @@ export class CastView {
     this.error.set('');
     this.status.set('Чтение каталога…');
     const [models, catalog] = await Promise.allSettled([
-      this.bridge.call('models', {}),
+      this.bridge.call('models', { locations: true }),
       this.bridge.call('cast', this.revision()),
     ]);
     if (request !== this.request) return;
@@ -98,6 +102,8 @@ export class CastView {
     this.speechModels = models.status === 'fulfilled' ? models.value.speechModels ?? [] : [];
     this.installed.set(models.status === 'fulfilled' &&
       !!models.value.faceModels?.some(m => m.state === 'downloaded'));
+    this.mobileInstalled.set(models.status === 'fulfilled' && !!models.value.comparisonModels?.some(
+      m => m.bundleId.toLowerCase() === 'sangwan001/findly-mobilefacenet' && m.state === 'downloaded'));
     if (catalog.status === 'fulfilled') this.accept(catalog.value.cast);
     else this.error.set(catalog.reason.message);
     if (models.status === 'rejected' && !this.error()) this.error.set(models.reason.message);
@@ -169,13 +175,12 @@ export class CastView {
       const transcriptId = this.transcriptId();
       if (!cast || !target || !transcriptId) return;
       params = { ...this.revision(), operation, castId: cast.castId, transcriptId, target };
-    } else {
-      if (!this.installed()) return;
-      if (operation === 'regroup') {
-        if (!cast?.canRegroup) return;
-        params = { ...this.revision(), operation, castId: cast.castId };
-      }
-    }
+    } else if (operation === 'regroup') {
+      // @requirement REQ-CAST-002
+      if (!cast || !this.canRegroup()) return;
+      params = { ...this.revision(), operation, castId: cast.castId,
+        ...(this.mobile() ? { faceModel: 'mobilefacenet' as const } : {}) };
+    } else if (!this.installed()) return;
     const request = ++this.request;
     this.active.set(true);
     this.task = operation === 'names' ? 'Определение имён' :

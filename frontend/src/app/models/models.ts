@@ -40,12 +40,18 @@ function describe(entry: ModelEntry | SpeechModelEntry) {
 }
 
 // @requirement REQ-CAST-001
-function groups(models: ModelEntry[], speech: SpeechModelEntry[], faces: SpeechModelEntry[] = []) {
+function groups(models: ModelEntry[], speech: SpeechModelEntry[], faces: SpeechModelEntry[] = [],
+  comparison: SpeechModelEntry[] = []) {
   const result = [{
     title: 'Комплекты GGUF',
     hint: 'Оба комплекта проверены с llama.cpp b13604. Выберите модель в параметрах проекта.',
     cards: models.map(describe),
   }];
+  if (comparison.length) result.unshift({
+    title: 'Модели для сравнения',
+    hint: 'Для сопоставления лиц и голосов на процессоре установите зависимости Python: uv sync --locked --extra speech.',
+    cards: comparison.map(describe),
+  });
   if (faces.length) result.unshift({
     title: 'Персонажи',
     hint: 'YuNet находит лица в кадре, SFace сравнивает их. Распознавание работает локально на процессоре.',
@@ -139,12 +145,12 @@ export class Models {
     this.loading.set(true);
     try {
       // @requirement REQ-MDL-012
-      const { models, speechModels = [], faceModels = [], activeDownload } =
+      const { models, speechModels = [], faceModels = [], comparisonModels = [], activeDownload } =
         await this.bridge.call('models', { locations: true });
       if (request !== this.request || this.disconnected()) return;
       const outcomes = { ...this.outcomes() };
       const previousCards = this.catalog().flatMap(group => group.cards);
-      for (const model of [...models, ...speechModels, ...faceModels]) {
+      for (const model of [...models, ...speechModels, ...faceModels, ...comparisonModels]) {
         const id = key(model);
         const previous = previousCards.find(card => card.key === id);
         if (model.state === 'downloaded' &&
@@ -154,7 +160,7 @@ export class Models {
       }
       if (activeDownload) delete outcomes[key(activeDownload)];
       this.outcomes.set(outcomes);
-      this.catalog.set(groups(models, speechModels, faceModels));
+      this.catalog.set(groups(models, speechModels, faceModels, comparisonModels));
       this.catalogError.set('');
       if (activeDownload?.runId !== this.attempt()?.runId) {
         this.attempt.set(activeDownload);

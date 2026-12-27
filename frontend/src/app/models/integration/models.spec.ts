@@ -63,6 +63,38 @@ async function open(project?: Project) {
   };
 }
 
+// @verifies REQ-MDL-010
+// @verifies REQ-MDL-011
+it('показывает отдельные комплекты сравнения с лицензиями и независимыми путями', async () => {
+  const ui = await open();
+  const face = { ...whisper, title: 'MobileFaceNet', bundleId: 'sangwan001/findly-mobilefacenet' };
+  const voice = { ...giga, title: 'WeSpeaker', bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM' };
+  expect(ui.commands.at(-1)?.params).toEqual({ locations: true });
+  ui.reply({ models: [], comparisonModels: [face, voice] });
+  await ui.settle();
+  expect(ui.text()).toContain('Модели для сравнения');
+  expect(ui.text()).not.toContain('Распознавание речи');
+  expect(ui.card(face.title).textContent).toContain('Apache-2.0');
+  expect(ui.card(voice.title).textContent).toContain('CC BY 4.0');
+  const folder = ui.card(face.title).querySelector('input')!;
+  folder.value = 'D:\\faces';
+  folder.dispatchEvent(new Event('input'));
+  await ui.settle();
+  expect(ui.card(face.title).textContent).toContain(`${folder.value}\\${face.revision}`);
+  ui.action('Скачать', face.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ bundleId: face.bundleId, revision: face.revision, destination: folder.value });
+  ui.reject(failure);
+  await ui.settle();
+  const existing = ui.card(voice.title).querySelector<HTMLInputElement>('.existing input')!;
+  existing.value = 'D:\\voice';
+  existing.dispatchEvent(new Event('input'));
+  await ui.settle();
+  ui.action('Подключить', voice.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ bundleId: voice.bundleId, revision: voice.revision, existing: existing.value });
+});
+
 // @verifies REQ-LLM-001
 // @verifies REQ-LLM-002
 it('проверяет адрес и обе пробы, сохраняет раздельные назначения без подключения при чтении', async () => {

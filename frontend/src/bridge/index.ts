@@ -64,7 +64,7 @@ export type CastGroup = Character & {
 export type Cast = { castId: string; groups: CastGroup[]; canRegroup?: boolean };
 type CastRequest = Revision & (
   | { operation?: never }
-  | { operation: 'regroup'; castId: string }
+  | { operation: 'regroup'; castId: string; faceModel?: 'mobilefacenet' }
   | { operation: 'names'; castId: string; transcriptId: string; target: Target }
 );
 type GroupSource = Revision & { castId: string; id: string };
@@ -149,6 +149,7 @@ export type ReviewRow = {
   factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
 };
 export type InsightSummary = InsightInputs & {
+  voiceModel?: 'wespeaker';
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
@@ -254,7 +255,7 @@ export type Operations = {
     { target?: Target; detail?: boolean }, Attempt];
   insights: [RecheckKey, { items: InsightSummary[] }];
   insight: [RecheckKey & { insightId: string }, { result: Insight | null }];
-  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft'> & { target?: Target }, Attempt];
+  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'voiceModel'> & { target?: Target }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];
@@ -268,6 +269,7 @@ export type Operations = {
     models: ModelEntry[];
     speechModels?: SpeechModelEntry[];
     faceModels?: SpeechModelEntry[];
+    comparisonModels?: SpeechModelEntry[];
     activeDownload?: Attempt & Model;
   }];
   download: [Model & ({ destination?: string; existing?: never } | { existing: string; destination?: never }), Attempt];

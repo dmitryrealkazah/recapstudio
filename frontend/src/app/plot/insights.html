@@ -7,7 +7,9 @@
     <select #voice class="voices" [disabled]="locked()" (change)="voices.set(voice.value)">
       <option value="" [selected]="!voices()">Без голосов</option>
       @for (i of items(); track i.insightId) {
-        @if (i.kind === 'speakers') { <option [value]="i.insightId" [selected]="voices() === i.insightId">{{ i.insightId }}</option> }
+        @if (i.kind === 'speakers') {
+          <option [value]="i.insightId" [selected]="voices() === i.insightId">{{ i.insightId }} · {{ i.voiceModel ? 'WeSpeaker' : 'Встроенный способ' }}</option>
+        }
       }
     </select>
   </label>
@@ -21,6 +23,16 @@
   </label>
   <small>Память и проверка: {{ describe(profiles.assignments().audit) }}</small>
   <small>Отдельный вариант: {{ profile('scenes', models()) }} / {{ profile('story', models()) }}</small>
+  <label>Способ сопоставления голосов
+    <select #algorithm class="voice-model" [disabled]="locked()" (change)="wespeaker.set(algorithm.value === 'wespeaker')">
+      <option value="" [selected]="!wespeaker()">Встроенный способ</option>
+      <option value="wespeaker" [selected]="wespeaker()">WeSpeaker</option>
+    </select>
+  </label>
+  @if (wespeaker()) {
+    <small>Для работы на процессоре установите зависимости Python: <code>uv sync --locked --extra speech</code>.
+      Скачайте или подключите WeSpeaker в «Модели» → «Модели для сравнения».</small>
+  }
   <div class="row">
     <button class="speakers" [disabled]="locked()" (click)="generate('speakers')">Сопоставить голоса</button>
     <button class="facts" [disabled]="locked()" (click)="generate('facts')">Создать память</button>
@@ -39,6 +51,7 @@
     <button class="saved" [attr.data-kind]="i.kind" [disabled]="locked()" (click)="open(i)"
       [attr.aria-pressed]="result()?.insightId === i.insightId">
       {{ labels[i.kind] }} · {{ i.insightId }} · {{ i.elapsedMs / 1000 }} с
+      @if (i.kind === 'speakers') { · {{ i.voiceModel ? 'WeSpeaker' : 'Встроенный способ' }} }
       @if (i.memoryId) { · Память: {{ i.memoryId }} }
       @if (i.speakersId) { · Голоса: {{ i.speakersId }} }
       @if (i.kind === 'review' || i.kind === 'facts') { <small>{{ describe(i.target ?? undefined) }}</small> }
@@ -49,6 +62,7 @@
     <h3>{{ labels[r.kind] }} · {{ r.insightId }}</h3>
     @switch (r.kind) {
       @case ('speakers') {
+        <p>Способ сопоставления: {{ r.voiceModel ? 'WeSpeaker' : 'Встроенный способ' }}</p>
         @for (s of r.speakers; track $index) {
           <article>
             <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>

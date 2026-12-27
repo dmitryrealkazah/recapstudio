@@ -13,7 +13,16 @@
     } @else {
       <button class="primary" [disabled]="loading() || reading() || !installed()" (click)="start()">Распознать персонажей</button>
       @if (catalog()?.groups?.length) {
-        <button [disabled]="loading() || reading() || !installed() || !catalog()?.canRegroup"
+        @if (catalog()?.canRegroup) {
+          <label>Повторное сопоставление
+            <select #faceModel class="face-model" [disabled]="loading() || reading()"
+              (change)="mobile.set(faceModel.value === 'mobilefacenet')">
+              <option value="sface" [selected]="!mobile()">SFace</option>
+              <option value="mobilefacenet" [selected]="mobile()">MobileFaceNet</option>
+            </select>
+          </label>
+        }
+        <button [disabled]="loading() || reading() || !canRegroup()"
           (click)="start('regroup')">Повторно сопоставить лица</button>
       }
       <button (click)="models.emit()">Перейти к моделям</button>
@@ -24,6 +33,11 @@
     <p>Для поиска лиц скачайте исправный комплект «Персонажи» в разделе «Модели».</p>
   }
   @if (catalog()?.groups?.length && !active()) {
+    @if (catalog()?.canRegroup && mobile()) {
+      <p>MobileFaceNet работает на процессоре. Установите зависимости Python: <code>uv sync --locked --extra speech</code>.
+        @if (!mobileInstalled()) { Скачайте или подключите MobileFaceNet в «Модели» → «Модели для сравнения». }
+      </p>
+    }
     @if (!catalog()?.canRegroup) {
       <p>Повторное сопоставление недоступно для этого каталога.</p>
     }

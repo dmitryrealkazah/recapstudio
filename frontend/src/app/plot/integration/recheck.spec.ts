@@ -288,6 +288,36 @@ const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревае
   roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
 
 // @verifies REQ-FACT-006
+it('отличает WeSpeaker от прежних голосов и отклоняет результат другого способа', async () => {
+  const { click, field, change, calls, reply, settle, emit } = await setup();
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [voices] });
+  await settle();
+  change('.voice-model', 'wespeaker');
+  expect(field('app-insights').textContent).toContain('Скачайте или подключите WeSpeaker');
+  await click('app-insights .speakers');
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers', voiceModel: 'wespeaker' });
+  emit({ ...insight, event: 'failed', error: { code: 'model', stage: 'insight', message: 'Нет весов' } });
+  await settle();
+  expect(field('app-insights [role=alert]').textContent).toContain('Нет весов');
+  expect(calls('generateInsight')).toHaveLength(1);
+  await click('app-insights .speakers');
+  emit({ ...insight, runId: 'i2', event: 'insightReady', insightId: 'new' });
+  await settle();
+  const result = { ...voices, insightId: 'new', speakers: [] };
+  reply(calls('insight')[0], { result: { ...result, voiceModel: 'wespeaker' } });
+  await settle();
+  change('.voice-model', '');
+  expect(field('app-insights .saved').textContent).toContain('WeSpeaker');
+  expect(field('.voices').textContent).toMatch(/new.*WeSpeaker.*voices.*Встроенный способ/s);
+  expect(field('.voices').value).toBe('new');
+  await click('app-insights .saved');
+  reply(calls('insight')[1], { result });
+  await settle();
+  expect(field('app-insights [role=alert]').textContent).toContain('Анализ не соответствует');
+});
+
+// @verifies REQ-FACT-006
 // @verifies REQ-FACT-001
 it('получает подсказку и память до разбора и использует только ссылки на сохранённые результаты', async () => {
   const { click, field, calls, reply, settle, emit } = await setup();

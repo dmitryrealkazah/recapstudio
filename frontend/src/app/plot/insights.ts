@@ -40,6 +40,7 @@ export class Insights {
   readonly result = signal<Insight | null>(null);
   readonly memory = signal('');
   readonly voices = signal('');
+  readonly wespeaker = signal(false);
   readonly inputs = computed<InsightInputs>(() => ({
     ...(this.memory() ? { memoryId: this.memory() } : {}),
     ...(this.voices() ? { speakersId: this.voices() } : {}),
@@ -117,6 +118,7 @@ export class Insights {
     const target = kind === 'facts' || kind === 'review' ? this.profiles.assignments().audit : undefined;
     const options = {
       kind,
+      ...(kind === 'speakers' && this.wespeaker() ? { voiceModel: 'wespeaker' as const } : {}),
       ...(kind === 'facts' && this.voices() ? { speakersId: this.voices() } : {}),
       ...(kind === 'draft' || kind === 'review' ? { memoryId: this.memory() } : {}),
       ...(kind === 'draft' ? { modelsForDraft: this.models() } : {}),
@@ -148,6 +150,7 @@ export class Insights {
       });
       if (request !== this.request) return;
       if (!result || result.insightId !== expected.insightId || result.kind !== expected.kind ||
+        result.voiceModel !== expected.voiceModel ||
         (result.memoryId ?? '') !== (expected.memoryId ?? '') || (result.speakersId ?? '') !== (expected.speakersId ?? '') ||
         !same(result.modelsForDraft ?? {}, expected.modelsForDraft ?? {}) ||
         !same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }) ||

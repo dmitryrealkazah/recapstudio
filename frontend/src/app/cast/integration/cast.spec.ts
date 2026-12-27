@@ -25,7 +25,7 @@ const project: Project = {
   allowSilent: false, unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
 };
 
-async function setup(cast: Cast | null = saved, installed = true) {
+async function setup(cast: Cast | null = saved, installed = true, mobile = false) {
   const commands: Command[] = [];
   let send!: (message: Message) => void;
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -34,7 +34,10 @@ async function setup(cast: Cast | null = saved, installed = true) {
   const bridge = testBridge((cmd, emit) => {
     send = emit;
     commands.push(cmd);
-    if (cmd.method === 'models') reply(cmd, { models: [], speechModels: [speech], faceModels: installed ? [{ state: 'downloaded' }] : [] });
+    if (cmd.method === 'models') reply(cmd, {
+      models: [], speechModels: [speech], faceModels: installed ? [{ state: 'downloaded' }] : [],
+      comparisonModels: mobile ? [{ bundleId: 'sangwan001/findly-mobilefacenet', state: 'downloaded' }] : [],
+    });
     if (cmd.method === 'audioTracks') reply(cmd, {
       film: project.film, inputRevision: project.inputRevision, tracks: [{ index: 2, language: 'rus' }],
     });
@@ -70,6 +73,45 @@ async function setup(cast: Cast | null = saved, installed = true) {
   const view: CastView = fixture.debugElement.query(By.directive(CastView)).componentInstance;
   return { app, view, root, calls, click, buttons, button, page, reply, settle, emit: (m: Message) => send(m) };
 }
+
+// @verifies REQ-CAST-002
+it('сопоставляет MobileFaceNet без YuNet и SFace, не подменяет модель после ошибки', async () => {
+  const { root, calls, click, button, emit, settle, reply } = await setup({ ...saved, canRegroup: true }, false, true);
+  expect(calls('models')[0].params).toEqual({ locations: true });
+  const select = root.querySelector<HTMLSelectElement>('.face-model')!;
+  expect(select.value).toBe('sface');
+  expect(button('Повторно сопоставить лица').disabled).toBe(true);
+  select.value = 'mobilefacenet';
+  select.dispatchEvent(new Event('change'));
+  await settle();
+  expect(button('Распознать персонажей').disabled).toBe(true);
+  await click('Повторно сопоставить лица');
+  expect(calls('recognizeCast')[0].params).toEqual({
+    inputRevision: 'input', castId: 'v1', operation: 'regroup', faceModel: 'mobilefacenet',
+  });
+  emit({ type: 'event', stage: 'cast', runId: 'run1', event: 'failed',
+    error: { code: 'model', stage: 'cast', message: 'Нет весов' } });
+  await settle();
+  expect(root.textContent).toContain('Нет весов');
+  expect(calls('recognizeCast')).toHaveLength(1);
+  expect(root.querySelector<HTMLSelectElement>('.face-model')!.value).toBe('mobilefacenet');
+  await click('Найти расшифровки');
+  reply(calls('transcript')[0], { transcript: null });
+  await settle();
+  expect(calls('transcript')).toHaveLength(1);
+  expect(calls('transcript')[0].params).toMatchObject({ bundleId: 'asr' });
+});
+
+// @verifies REQ-CAST-002
+it('не использует SFace вместо отсутствующей MobileFaceNet', async () => {
+  const { root, button, settle } = await setup({ ...saved, canRegroup: true });
+  const select = root.querySelector<HTMLSelectElement>('.face-model')!;
+  select.value = 'mobilefacenet';
+  select.dispatchEvent(new Event('change'));
+  await settle();
+  expect(button('Повторно сопоставить лица').disabled).toBe(true);
+  expect(root.textContent).toContain('Скачайте или подключите MobileFaceNet');
+});
 
 // @verifies REQ-CAST-003
 it('отличает отсутствие каталога от проверки без лиц и ведёт к комплекту моделей', async () => {
