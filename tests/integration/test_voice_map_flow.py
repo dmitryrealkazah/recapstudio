@@ -66,6 +66,36 @@ def _keys(project: ProjectFile) -> list[str]:
     return files.keys("voicemap")
 
 
+# @verifies REQ-FACT-012
+# @verifies REQ-FACT-013
+@pytest.mark.parametrize("model", ["community", "tracks"])
+def test_noise_and_cache_revision(
+    project: ProjectFile, speech: Transcript, model: str
+) -> None:
+    for segment in speech["segments"]:
+        segment["text"] = "Мария возвращается."
+    faces: Annotations = {
+        i: [{"id": face, "name": "", "box": [0.1, 0.2, 0.3, 0.4]}]
+        for i, face in enumerate(["P001"] * 6 + ["P002"])
+    }
+    evidence = [
+        _Evidence([f"f{i}"], {boxes[0]["id"]: ""}) for i, boxes in faces.items()
+    ]
+    with (
+        patch.object(
+            turns, "voices", return_value=[Voice("A", frozenset({0}), "")] * 7
+        ),
+        patch.object(active_faces, "inspect", return_value=evidence) as inspect,
+    ):
+        with patch.object(voice_map, "_VERSION", "voice-map-v2"):
+            rows = voice_map.analyze(project, speech, faces, model, Event(), Mock())
+        assert [r["basis"] for r in rows] == ["direct"] * 6 + ["unknown"]
+        inspect.return_value = [_Evidence([f"f{i}"]) for i in range(6)] + evidence[-1:]
+        rows = voice_map.analyze(project, speech, faces, model, Event(), Mock())
+        assert [r["basis"] for r in rows] == ["narrator"] * 6 + ["unknown"]
+        assert len(_keys(project)) == 2
+
+
 # @verifies REQ-FACT-010
 # @verifies REQ-FACT-012
 def test_local_speech_replaces_v1_refusal(

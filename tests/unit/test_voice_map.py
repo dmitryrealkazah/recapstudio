@@ -22,6 +22,169 @@ VOICE = Voice("A", frozenset(range(0, 900, 20)), "")
 
 # @verifies REQ-FACT-010
 # @verifies REQ-FACT-012
+def test_repeated_rival_blocks_only_transfer_for_dominant_face() -> None:
+    segments = _segments(13)
+    evidence = [_seen(i) for i in range(8)] + [
+        _seen(8, "P002"),
+        _seen(9, "P003"),
+        _Evidence(["f10"], partial={"P004"}),
+        _Evidence(["f11"], competing=True),
+        _Evidence(),
+    ]
+    rows = _summaries(segments, [VOICE] * 13, evidence)
+    assert [r["basis"] for r in rows] == ["direct"] * 8 + ["unknown"] * 4 + ["profile"]
+    assert rows[-1]["faceId"] == "P001"
+    assert all(not r["faceId"] for r in rows[8:12])
+    evidence[7] = _seen(0)
+    assert all(
+        r["basis"] == "unknown" for r in _summaries(segments, [VOICE] * 13, evidence)
+    )
+    evidence[7] = _seen(7)
+    evidence[9] = _seen(9, "P002")
+    rows = _summaries(segments, [VOICE] * 13, evidence)
+    assert [r["basis"] for r in rows] == ["direct"] * 8 + ["unknown"] * 5
+
+
+# @verifies REQ-FACT-010
+# @verifies REQ-FACT-012
+def test_multiple_repeated_outliers_do_not_erase_local_matches() -> None:
+    ids = ["P001"] * 38 + ["P002"] * 2 + ["P003"] * 2
+    evidence = [_seen(i, face) for i, face in enumerate(ids)] + [_Evidence()]
+    rows = _summaries(_segments(43), [VOICE] * 43, evidence)
+    assert [r["basis"] for r in rows] == ["direct"] * 38 + ["unknown"] * 5
+    assert [r["faceId"] for r in rows] == ["P001"] * 38 + [""] * 5
+
+
+# @verifies REQ-FACT-010
+def test_dominant_face_blocks_other_voice_even_without_own_transfer() -> None:
+    groups = [VOICE] * 3 + [Voice("B", VOICE.active_ms, "")] * 41
+    evidence = [_seen(0), _seen(1), _Evidence()]
+    evidence.extend(_seen(i) for i in range(3, 41))
+    evidence.extend([_seen(41, "P002"), _seen(42, "P002"), _Evidence()])
+    rows = _summaries(_segments(44), groups, evidence)
+    assert [r["basis"] for r in rows[:3]] == ["direct", "direct", "unknown"]
+    assert [r["basis"] for r in rows[3:]] == ["direct"] * 38 + ["unknown"] * 3
+    assert not rows[2]["faceId"] and not rows[-1]["faceId"]
+
+
+# @verifies REQ-FACT-010
+def test_repeated_outliers_are_not_a_second_profile() -> None:
+    groups = [VOICE] * 3 + [Voice("B", VOICE.active_ms, "")] * 10
+    first = [_seen(0), _seen(1), _Evidence(), _seen(3), _seen(4)]
+    for rest in (
+        [_Evidence([f"f{i}"]) for i in range(5, 13)],
+        [_seen(i, "P002") for i in range(5, 13)],
+    ):
+        rows = _summaries(_segments(13), groups, first + rest)
+        assert rows[2]["basis"] == "profile" and rows[2]["faceId"] == "P001"
+        assert all(r["basis"] == "unknown" for r in rows[3:5])
+
+
+# @verifies REQ-FACT-013
+# @verifies REQ-CAST-011
+def test_large_narrative_group_does_not_confirm_faces_or_pairs() -> None:
+    evidence = [_Evidence([f"f{i}"]) for i in range(60)]
+    evidence.extend(_seen(i) for i in range(60, 66))
+    for split in (False, True):
+        if split:
+            evidence[-2:] = [_seen(64, "P002"), _seen(65, "P002")]
+        rows = _summaries(_segments(67), [VOICE] * 67, evidence + [_Evidence()])
+        assert [r["basis"] for r in rows] == ["narrator"] * 60 + ["unknown"] * 7
+        assert all(not r["faceId"] and not r["name"] for r in rows)
+        faces = {
+            i: [{"id": next(iter(item.moving))}]
+            for i, item in enumerate(evidence)
+            if item.moving
+        }
+        pairs = [{"id": "P002", "targetId": "P001"}]
+        assert support(rows, pairs, faces) == pairs
+
+
+# @verifies REQ-FACT-013
+def test_compound_addresses_do_not_confirm_or_receive_narration() -> None:
+    segments = _segments(4)
+    segments[0]["text"] = "Он уходит, Анна Ивановна."
+    segments[1]["text"] = "Она вернулась, Иван Петрович."
+    segments[2]["text"] = "Она узнала, что он ушёл."
+    segments[3]["text"] = "Он ушёл, когда стемнело."
+    evidence = [_Evidence([f"f{i}"]) for i in range(4)]
+    rows = _summaries(segments[:3], [VOICE] * 3, evidence[:3])
+    assert all(r["basis"] == "unknown" for r in rows)
+    rows = _summaries(segments, [VOICE] * 4, evidence)
+    assert [r["basis"] for r in rows] == ["unknown", "unknown", "narrator", "narrator"]
+
+
+# @verifies REQ-FACT-013
+def test_compound_subjects_but_not_addresses_confirm_narration() -> None:
+    segments = _segments(5)
+    for segment, text in zip(
+        segments,
+        [
+            "Он уходит, Маша.",
+            "Она возвращается, Петя.",
+            "Брат и Анна отправились домой.",
+            "Её сестра была врачом.",
+            "Его брат ушёл, мама.",
+        ],
+        strict=True,
+    ):
+        segment["text"] = text
+    evidence = [_Evidence([f"f{i}"]) for i in range(5)]
+    rows = _summaries(segments[:3], [VOICE] * 3, evidence[:3])
+    assert all(r["basis"] == "unknown" for r in rows)
+    rows = _summaries(segments, [VOICE] * 5, evidence)
+    assert [r["basis"] for r in rows] == [
+        "unknown",
+        "unknown",
+        "narrator",
+        "narrator",
+        "unknown",
+    ]
+
+
+# @verifies REQ-FACT-010
+# @verifies REQ-FACT-012
+def test_other_voice_blocks_transfer_only_when_independent() -> None:
+    groups = [VOICE] * 3 + [Voice("B", VOICE.active_ms, "")] * 3
+    evidence = [_seen(0), _seen(1), _Evidence(), _seen(3), _seen(3), _Evidence()]
+    rows = _summaries(_segments(6), groups, evidence)
+    assert rows[2]["basis"] == "profile" and rows[5]["basis"] == "unknown"
+    evidence[4] = _seen(4)
+    rows = _summaries(_segments(6), groups, evidence)
+    assert [r["basis"] for r in rows] == ["direct", "direct", "unknown"] * 2
+    evidence[4] = _Evidence(["f4"], partial={"P002"})
+    assert _summaries(_segments(6), groups, evidence)[3]["basis"] == "direct"
+
+
+# @verifies REQ-FACT-013
+# @verifies REQ-FACT-010
+def test_narrative_dominance_rejects_spurious_profile_and_dialogue() -> None:
+    segments = _segments(16)
+    for segment in segments[:8]:
+        segment["text"] = "И Вера уходит домой."
+    for i, text in enumerate(
+        [
+            "Вера, иди сюда.",
+            "Он ушёл?",
+            "Она ждёт тебя.",
+            "— Он идёт.",
+            "Он ушёл, знаешь.",
+        ],
+        start=10,
+    ):
+        segments[i]["text"] = text
+    evidence = [_Evidence([f"f{i}"]) for i in range(15)] + [_Evidence()]
+    evidence[8:10] = [_seen(8), _seen(9)]
+    rows = _summaries(segments, [VOICE] * 16, evidence)
+    assert [r["basis"] for r in rows] == ["narrator"] * 8 + ["unknown"] * 8
+    assert all(not r["faceId"] and not r["name"] for r in rows)
+    evidence[0] = _Evidence(["f1"])
+    rows = _summaries(segments, [VOICE] * 16, evidence)
+    assert not any(r["basis"] in ("narrator", "profile") for r in rows)
+
+
+# @verifies REQ-FACT-010
+# @verifies REQ-FACT-012
 def test_suspect_timing_cannot_seed_or_receive_profile() -> None:
     segments = _segments(5)
     segments[0] = Segment(

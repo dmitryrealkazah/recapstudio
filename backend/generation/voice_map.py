@@ -5,19 +5,18 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict
 from hashlib import sha256
-from itertools import combinations
 from threading import Event
 
 from backend.cache.files import Files, project_lock
 from backend.contracts.generation import Segment, Transcript
-from backend.generation import characters, source
-from backend.generation.speakers import Json, _Evidence, _narrative
+from backend.generation import characters, source, voice_profiles
+from backend.generation.speakers import Json, _Evidence
 from backend.generation.speakers_audio import Voice
 from backend.project import ProjectFile
 from backend.project.admission import admit
 from backend.shots import _check_film
 
-_VERSION = "voice-map-v2"
+_VERSION = "voice-map-v3"
 
 
 # @requirement REQ-FACT-011
@@ -26,15 +25,6 @@ def _suspect_timing(segment: Segment) -> bool:
     # и строго больше 10 гласных в секунду по времени расшифровки.
     vowels = sum(char in "аеёиоуыэюя" for char in segment["text"].lower())
     return vowels >= 12 and vowels * 1000 > 10 * (segment["endMs"] - segment["startMs"])
-
-
-def _repeated(rows: list[Json]) -> bool:
-    return any(
-        a["segmentId"] != b["segmentId"]
-        and (a["endMs"] <= b["startMs"] or b["endMs"] <= a["startMs"])
-        and set(a["frameIds"]).isdisjoint(b["frameIds"])
-        for a, b in combinations(rows, 2)
-    )
 
 
 # @requirement REQ-FACT-012
@@ -79,64 +69,39 @@ def _observe(segment: Segment, group: Voice, item: _Evidence) -> Json:
 
 # @requirement REQ-FACT-010
 def _summaries(
-    segments: list[Segment], groups: list[Voice], evidence: list[_Evidence]
+    segments: list[Segment],
+    groups: list[Voice],
+    evidence: list[_Evidence],
+    check: Callable[[], None] = lambda: None,
 ) -> list[Json]:
-    rows = [_observe(*args) for args in zip(segments, groups, evidence, strict=True)]
-    people: dict[str, set[str]] = defaultdict(set)
-    voices: dict[str, set[str]] = defaultdict(set)
-    direct: dict[str, list[Json]] = defaultdict(list)
-    narration: dict[str, list[Json]] = defaultdict(list)
-    competing: set[str] = set()
+    rows = []
+    for args in zip(segments, groups, evidence, strict=True):
+        check()
+        rows.append(_observe(*args))
+    decisions = voice_profiles.decisions(rows, evidence, check)
     for row, item in zip(rows, evidence, strict=True):
-        if not (label := row["voice"]):
-            continue
-        if row.get("competing"):
-            competing.add(label)
-        for face in item.moving.keys() | item.partial:
-            people[label].add(face)
-            voices[face].add(label)
-        if row.get("observedFaceId"):
-            direct[label].append(row)
-        elif (
-            item.frames
-            and not item.unstable
-            and not item.partial
-            and not item.moving
-            and not item.competing
-            and _narrative(row["text"])
-        ):
-            narration[label].append(row)
-
-    profiles = {label for label, items in direct.items() if _repeated(items)}
-    narrators = {label for label, items in narration.items() if _repeated(items)}
-    # Две чистые привязки одного голоса — особый случай для ручной
-    # проверки. Другие противоречия блокируют даже такую подсказку.
-    for label, ids in people.items():
-        if len(ids) > 2 or any(len(voices[face]) > 1 for face in ids):
-            competing.add(label)
-    for row, item in zip(rows, evidence, strict=True):
+        check()
         label = row["voice"]
-        if label and (label in competing or len(people[label]) > 1):
-            row["reason"] = "Противоречивые соответствия голосов и лиц."
-            if label in competing:
-                row["competing"] = True
-        elif observed := row.get("observedFaceId"):
-            row.update(status="candidate", basis="direct", faceId=observed)
+        decision = decisions.get(label, voice_profiles.Decision())
+        if decision.block_pair and row.get("observedFaceId"):
+            row["competing"] = True
+        if observed := row.get("observedFaceId"):
+            if not label or decision.direct == observed:
+                row.update(status="candidate", basis="direct", faceId=observed)
+            else:
+                row["reason"] = "Противоречивые соответствия голосов и лиц."
         elif item.unstable or item.partial or item.moving or item.competing:
             continue
-        elif label in profiles:
+        elif decision.profile:
             row.update(
                 status="candidate",
                 basis="profile",
-                faceId=direct[label][0]["observedFaceId"],
+                faceId=decision.profile,
                 reason="По голосовому профилю: артикуляция подтверждена в других фрагментах.",
             )
         # @requirement REQ-FACT-013
         elif (
-            label in narrators
-            and not people[label]
-            and item.frames
-            and _narrative(row["text"])
+            decision.narrator and item.frames and voice_profiles.narrative(row["text"])
         ):
             row.update(
                 status="narrator",
@@ -184,8 +149,8 @@ def support(
             and voices[a] == voices[b]
             and not voices[a] & blocked
             and people[next(iter(voices[a]))] == {a, b}
-            and _repeated(observations[a])
-            and _repeated(observations[b])
+            and voice_profiles.repeated(observations[a])
+            and voice_profiles.repeated(observations[b])
         ):
             copy["voiceSupport"] = True
         result.append(copy)
@@ -253,7 +218,7 @@ def analyze(
                 advance,
             )
         check()
-        rows = _summaries(segments, groups, evidence)
+        rows = _summaries(segments, groups, evidence, check)
     else:
         rows = json.loads(data)
     progress(total, total)
