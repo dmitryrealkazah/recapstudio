@@ -25,7 +25,7 @@ def _check(stop: Event) -> None:
 
 
 # @requirement REQ-FACT-006
-def classifier(stop: Event) -> Callable[[Vector, frozenset[int]], Voice]:
+def embedder(stop: Event, *, limited: bool) -> Callable[[Vector], Vector | None]:
     _check(stop)
     path = models.verified_comparison_path("wespeaker", stop)
     _check(stop)
@@ -36,8 +36,15 @@ def classifier(stop: Event) -> Callable[[Vector, frozenset[int]], Voice]:
     except (ImportError, OSError) as exc:
         raise ValueError("Для WeSpeaker нужны зависимости speech.") from exc
     _check(stop)
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    centres: list[Vector] = []
+    options = {}
+    if limited:
+        settings = ort.SessionOptions()
+        settings.intra_op_num_threads = 2
+        settings.inter_op_num_threads = 1
+        options["sess_options"] = settings
+    session = ort.InferenceSession(
+        str(path), providers=["CPUExecutionProvider"], **options
+    )
 
     def embedding(pcm: Vector) -> Vector | None:
         _check(stop)
@@ -63,6 +70,14 @@ def classifier(stop: Event) -> Callable[[Vector, frozenset[int]], Voice]:
         if not np.isfinite(norm) or norm < 1e-8:
             return None
         return vector / norm
+
+    return embedding
+
+
+# @requirement REQ-FACT-006
+def classifier(stop: Event) -> Callable[[Vector, frozenset[int]], Voice]:
+    embedding = embedder(stop, limited=False)
+    centres: list[Vector] = []
 
     def candidate(vector: Vector) -> int | None:
         """Индекс существующей или следующей группы; None при сомнении."""
