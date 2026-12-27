@@ -1,9 +1,9 @@
 """Повторное сопоставление выровненных лиц без чтения кадров фильма."""
 
 from base64 import b64decode
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from importlib import import_module
-from itertools import pairwise
+from itertools import batched, pairwise
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -16,16 +16,82 @@ from backend.project import ProjectFile
 type Face = dict[str, Any]
 
 
-def _feature(cv: Any, model: Any, face: Face) -> Vector:
+def _image(cv: Any, face: Face) -> Any:
     data = np.frombuffer(b64decode(face["jpeg"], validate=True), np.uint8)
     image = cv.imdecode(data, cv.IMREAD_COLOR) if data.size else None
     if image is None:
         raise ValueError("Не удалось прочитать миниатюру лица")
-    vector = np.array(model.feature(image), dtype=np.float32).reshape(-1)
+    return image
+
+
+def _feature(cv: Any, model: Any, face: Face) -> Vector:
+    vector = np.array(model.feature(_image(cv, face)), dtype=np.float32).reshape(-1)
     length = np.linalg.norm(vector)
     if not np.isfinite(length) or length == 0:
         raise ValueError("SFace не вернул признаки лица")
     return vector / length
+
+
+# @requirement REQ-CAST-002
+def _mobile_features(
+    cv: Any, path: Path, faces: Iterator[Face], check: Callable[[], None]
+) -> Iterator[tuple[Face, Vector]]:
+    try:
+        ort = import_module("onnxruntime")
+    except ImportError as exc:
+        raise ValueError("Для MobileFaceNet установите зависимости speech") from exc
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    session = ort.InferenceSession(
+        str(path), sess_options=options, providers=["CPUExecutionProvider"]
+    )
+    for pair in batched(faces, 2):
+        inputs: dict[str, Vector] = {}
+        for i, face in enumerate(pair, 1):
+            check()
+            image = _image(cv, face)
+            if image.shape != (112, 112, 3):
+                raise ValueError("Для MobileFaceNet нужно выровненное лицо 112×112")
+            rgb = image[:, :, ::-1].transpose(2, 0, 1)
+            tensor = np.ascontiguousarray(rgb[None], np.float32)
+            tensor /= 255
+            inputs[f"img{i}"] = tensor
+        # У последнего одиночного лица дублируем вход, но не результат.
+        if len(pair) == 1:
+            inputs["img2"] = inputs["img1"]
+        check()
+        (output,) = session.run(["embeddings"], inputs)
+        check()
+        vectors = np.asarray(output, dtype=np.float32)
+        if vectors.shape != (2, 128):
+            raise ValueError("Неверная форма признаков MobileFaceNet")
+        for face, vector in zip(pair, vectors[: len(pair)], strict=True):
+            check()
+            length = np.linalg.norm(vector)
+            if not np.isfinite(length) or length == 0:
+                raise ValueError("MobileFaceNet не вернул признаки лица")
+            yield face, vector / length
+
+
+def _features(
+    cv: Any,
+    paths: tuple[Path, Path] | Path,
+    faces: Iterator[Face],
+    check: Callable[[], None],
+) -> Iterator[tuple[Face, Vector]]:
+    check()
+    if isinstance(paths, Path):
+        yield from _mobile_features(cv, paths, faces, check)
+        return
+    model = cv.FaceRecognizerSF.create(
+        framework="onnx",
+        bufferModel=np.frombuffer(paths[1].read_bytes(), np.uint8),
+        bufferConfig=b"",
+    )
+    for row in faces:
+        check()
+        yield row, _feature(cv, model, row)
 
 
 def _samples(rows: list[Face], features: dict[str, Vector]) -> Vector:
@@ -102,7 +168,7 @@ def _merges(
 def regroup(
     project: ProjectFile,
     groups: dict[str, list[dict[str, Any]]],
-    paths: tuple[Path, Path],
+    paths: tuple[Path, Path] | Path,
     stop: Event,
     progress: Callable[[int, int], None],
 ) -> list[tuple[str, str]]:
@@ -122,23 +188,19 @@ def regroup(
     check()
     cv = import_module("cv2")
     cv.setNumThreads(2)
-    model = cv.FaceRecognizerSF.create(
-        framework="onnx",
-        bufferModel=np.frombuffer(paths[1].read_bytes(), np.uint8),
-        bufferConfig=b"",
-    )
+    ordered = {k: sorted(groups[k], key=lambda f: f["frame"]) for k in ids}
+    faces = (row for rows in ordered.values() for row in rows)
     features: dict[str, Vector] = {}
     frames: dict[int, list[Face]] = {}
     seen: dict[str, set[int]] = {}
     samples: dict[str, Vector] = {}
-    for key in ids:
-        rows = sorted(groups[key], key=lambda f: f["frame"])
+    for row, vector in _features(cv, paths, faces, check):
+        features[row["faceId"]] = vector
+        frames.setdefault(row["frame"], []).append(row)
+        progress(len(features), total)
+    for key, rows in ordered.items():
+        check()
         seen[key] = {row["frame"] for row in rows}
-        for row in rows:
-            check()
-            features[row["faceId"]] = _feature(cv, model, row)
-            frames.setdefault(row["frame"], []).append(row)
-            progress(len(features), total)
         samples[key] = _samples(rows, features)
 
     # В кэше нет границ планов. Близость рамок учитываем только при

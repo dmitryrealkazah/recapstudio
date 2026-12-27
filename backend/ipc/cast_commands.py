@@ -24,6 +24,7 @@ class Selection:
     version: str | None = None
     transcript_id: str | None = None
     target: Target | None = None
+    mobilefacenet: bool = False
 
     def speech(self) -> generation.Transcript:
         assert self.transcript_id is not None
@@ -49,8 +50,14 @@ def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
     if not isinstance(version, str) or not version:
         raise ValueError("Укажите версию каталога")
     base = {"operation", "castId"}
-    if fields.get("operation") == "regroup" and fields.keys() == base:
-        return Selection(project, key, version)
+    if fields.get("operation") == "regroup":
+        if fields.keys() == base:
+            return Selection(project, key, version)
+        if (
+            fields.keys() == base | {"faceModel"}
+            and fields["faceModel"] == "mobilefacenet"
+        ):
+            return Selection(project, key, version, mobilefacenet=True)
     if fields.get("operation") == "names" and fields.keys() == base | {
         "transcriptId",
         "target",
@@ -151,9 +158,13 @@ def run(
                     raise ValueError(
                         "Повторное сопоставление недоступно для этого каталога"
                     )
-                paths = models.verified_face_paths(stop)
+                weights = (
+                    models.verified_comparison_path("mobilefacenet", stop)
+                    if choice.mobilefacenet
+                    else models.verified_face_paths(stop)
+                )
                 groups = {gid: g.ordered() for gid, g in current.groups.items()}
-                merges = regroup(project, groups, paths, stop, progress)
+                merges = regroup(project, groups, weights, stop, progress)
                 store.automate(project, choice.version, commit, merges=merges)
             if stop.is_set():
                 raise InterruptedError
