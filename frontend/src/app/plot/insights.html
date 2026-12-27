@@ -28,13 +28,19 @@
       <option value="" [selected]="!method()">{{ voiceLabels.builtin }}</option>
       <option value="wespeaker" [selected]="method() === 'wespeaker'">{{ voiceLabels.wespeaker }}</option>
       <option value="profiles" [selected]="method() === 'profiles'">{{ voiceLabels.profiles }}</option>
+      <option value="tracks" [selected]="method() === 'tracks'">{{ voiceLabels.tracks }}</option>
+      <option value="community" [selected]="method() === 'community'">{{ voiceLabels.community }}</option>
     </select>
   </label>
   @if (method()) {
     @if (modelError()) { <p role="alert">{{ modelError() }}</p> }
     <small>Для работы на процессоре установите зависимости Python: <code>uv sync --locked --extra speech</code>.
-      @if (voiceInstalled()) { WeSpeaker подключён. }
-      @else { Скачайте или подключите WeSpeaker в «Модели» → «Модели для сравнения». }
+      @if (needsVoice()) {
+        @if (voiceInstalled()) { WeSpeaker подключён. }
+        @else { Скачайте или подключите WeSpeaker в «Модели» → «Модели для сравнения». }
+      }
+      @if (fullTrack() && !talkNet()) { Подключите TalkNet в «Модели» → «Модели для сравнения». }
+      @if (method() === 'community') { Community-1 требует отдельной установки по инструкции в карточке TalkNet. }
     </small>
     @if (method() === 'profiles') {
       <small>Silero VAD из faster-whisper выделяет речь. Профиль связывает голос с движением губ в разных фрагментах фильма.
@@ -42,7 +48,7 @@
     }
   }
   <div class="row">
-    <button class="speakers" [disabled]="locked() || (!!method() && !voiceInstalled())" (click)="generate('speakers')">Сопоставить голоса</button>
+    <button class="speakers" [disabled]="locked() || missing()" (click)="generate('speakers')">Сопоставить голоса</button>
     <button class="facts" [disabled]="locked()" (click)="generate('facts')">Создать память</button>
     <button class="draft" [disabled]="locked() || !memory()" (click)="generate('draft')">Создать отдельный вариант</button>
     @if (source().narrativeId) {
@@ -71,14 +77,19 @@
     @switch (r.kind) {
       @case ('speakers') {
         <p>Способ сопоставления: {{ voiceLabels[r.voiceModel ?? 'builtin'] }}</p>
-        @for (s of r.speakers; track $index) {
-          <article>
-            <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>
-            <p>{{ segments().get(s.segmentId)?.text }}</p>
-            Группа: {{ s.voice || 'не определена' }} · {{ speaker[s.status] }} {{ s.name }}
-            <p>{{ s.reason }}</p>
-            @if (s.frameIds.length) { <small>Кадры: {{ s.frameIds.join(', ') }}</small> }
-          </article>
+        @if (r.voiceModel === 'tracks' || r.voiceModel === 'community') {
+          <p>Расшифровка: {{ source().transcriptId }}</p>
+          <app-speaker-rows [rows]="r.speakers" />
+        } @else {
+          @for (s of r.speakers; track $index) {
+            <article>
+              <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>
+              <p>{{ segments().get(s.segmentId)?.text }}</p>
+              Группа: {{ s.voice || 'не определена' }} · {{ speaker[s.status] }} {{ s.name }}
+              <p>{{ s.reason }}</p>
+              @if (s.frameIds.length) { <small>Кадры: {{ s.frameIds.join(', ') }}</small> }
+            </article>
+          }
         }
       }
       @case ('facts') {

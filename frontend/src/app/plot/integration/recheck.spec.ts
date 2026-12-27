@@ -290,6 +290,51 @@ const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревае
   kind: 'suspicion', startMs: 2300, endMs: 2400, knownBy: ['Ира'], eventIds: ['e2'], segmentIds: ['s'],
   roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
 
+// @verifies REQ-FACT-011
+it.each(['tracks', 'community'])('передаёт %s без подмены и не требует WeSpeaker для Community-1', async voiceModel => {
+  const { click, field, change, calls, reply, settle } = await setup(false, ['models']);
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [] });
+  reply(calls('models')[0], { models: [], comparisonModels: [
+    { bundleId: 'taaranath/TalkNet_ASD', state: 'downloaded' },
+    { bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: voiceModel === 'tracks' ? 'downloaded' : 'damaged' },
+  ] });
+  await settle();
+  change('.voice-model', 'tracks');
+  expect(field('app-insights .speakers').disabled).toBe(voiceModel !== 'tracks');
+  change('.voice-model', voiceModel);
+  await click('app-insights .speakers');
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, kind: 'speakers', voiceModel });
+});
+
+// @verifies REQ-FACT-012
+// @verifies REQ-FACT-013
+it.each([
+  ['direct', 'candidate', 'P001', 'Совпала артикуляция: P001'],
+  ['profile', 'candidate', 'P002', 'По голосовому профилю: P002'],
+  ['narrator', 'narrator', '', 'Возможный рассказчик'],
+  ['unknown', 'unknown', '', 'Говорящий не установлен'],
+])('открывает и фильтрует %s без TalkNet', async (basis, status, faceId, label) => {
+  const { click, field, change, calls, reply, settle } = await setup(false, ['models']);
+  await click('app-insights .toggle');
+  const saved = { ...voices, voiceModel: 'community' };
+  reply(calls('insights')[0], { items: [saved] });
+  reply(calls('models')[0], { models: [], comparisonModels: [] });
+  await settle();
+  change('.voice-model', 'community');
+  expect(field('app-insights .speakers').disabled).toBe(true);
+  await click('app-insights .saved');
+  reply(calls('insight')[0], { result: { ...saved, speakers: [{ segmentId: 's', startMs: 2300, endMs: 2400,
+    text: 'Теперь знаю.', voice: 'V1', name: '', status, basis, faceId, reason: 'Основание', frameIds: [] }] } });
+  await settle();
+  expect(field('app-insights article').textContent).toContain(label);
+  expect(field('app-insights article').textContent).toContain('s · 00:00:02.300 — 00:00:02.400');
+  change('app-speaker-rows input', 'v2');
+  expect(field('app-insights article')).toBeNull();
+  change('app-speaker-rows input', 'знаю');
+  expect(field('app-insights article').textContent).toContain('Теперь знаю.');
+});
+
 // @verifies REQ-FACT-010
 it('показывает основания профиля без весов, отличает прежние способы и блокирует только новый расчёт голосов', async () => {
   const { click, field, change, calls, reply, settle } = await setup(false, ['models']);

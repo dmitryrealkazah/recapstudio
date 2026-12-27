@@ -56,20 +56,31 @@
         </label>
         <label>Определение имён
           <select #voice class="name-model" [disabled]="loading() || reading()"
-            (change)="useProfiles.set(voice.value === 'profiles')">
-            <option value="" [selected]="!useProfiles()">Без голосовых профилей</option>
-            <option value="profiles" [selected]="useProfiles()">Голосовые профили · Silero VAD + WeSpeaker</option>
+            (change)="chooseVoice(voice.value)">
+            <option value="" [selected]="!voiceModel()">Без голосовых профилей</option>
+            <option value="profiles" [selected]="voiceModel() === 'profiles'">Голосовые профили · Silero VAD + WeSpeaker</option>
+            <option value="tracks" [selected]="voiceModel() === 'tracks'">{{ dialogueLabels.tracks }}</option>
+            <option value="community" [selected]="voiceModel() === 'community'">{{ dialogueLabels.community }}</option>
           </select>
         </label>
-        @if (useProfiles()) {
+        @if (voiceModel() === 'profiles' || voiceModel() === 'tracks') {
           <small>Профиль помогает различать говорящих, но не подтверждает имя сам по себе.
             Silero VAD входит в faster-whisper: <code>uv sync --locked --extra speech</code>.
             @if (!voiceInstalled()) { Скачайте или подключите WeSpeaker в «Модели» → «Модели для сравнения». }
           </small>
         }
+        @if (fullTrack() && !talkNet()) { <small>Подключите TalkNet в «Модели» → «Модели для сравнения».</small> }
+        @if (voiceModel() === 'community') {
+          <small>Для TalkNet в основном окружении выполните <code>uv sync --locked --extra speech</code>.
+            Для Community-1 подготовьте отдельное окружение с pyannote.audio 4.0.4 по инструкции в карточке TalkNet.</small>
+        }
+        @if (catalog()?.dialogues && !fullTrack()) {
+          <small class="accent">После успешного определения имён сохранённые диалоги и голосовые подсказки
+            для спорных пар исчезнут. Чтобы обновить их вместе с именами, выберите «Вся дорожка».</small>
+        }
       }
-      <button [disabled]="loading() || reading() || !transcriptId() || !eventsModel() || (useProfiles() && !voiceInstalled())"
-        (click)="start('names')">Определить имена</button>
+      <button [disabled]="loading() || reading() || !transcriptId() || !eventsModel() || missing()"
+        (click)="start('names')">{{ fullTrack() ? 'Распознать персонажей и диалоги' : 'Определить имена' }}</button>
       @if (eventsModel(); as model) {
         <small>События: {{ model.model }}</small>
       } @else {
@@ -85,6 +96,12 @@
     <p>Лица не обнаружены.</p>
   }
 </section>
+@if (catalog()?.dialogues; as report) {
+  <details>
+    <summary>Диалоги · {{ dialogueLabels[report.voiceModel] }} · Расшифровка: {{ report.transcriptId }}</summary>
+    <app-speaker-rows [rows]="report.speakers" />
+  </details>
+}
 @if (catalog()?.groups?.length) {
   @if (pairs().length) {
     <details class="pairs" #list>
@@ -102,7 +119,11 @@
               </span>
             </div>
           }
-          <div>Сходство: {{ pair.score.toFixed(2).replace('.', ',') }} · {{ pair.reason }}</div>
+          <div>Сходство: {{ pair.score.toFixed(2).replace('.', ',') }} · {{ pair.reason }}
+            @if (pair.voiceSupport) {
+              <p class="accent">Совпал голос с подтверждённой артикуляцией в обеих группах. Проверьте лица вручную.</p>
+            }
+          </div>
           <button [disabled]="pairLocked()" (click)="compare(pair.source, pair.target, list)">Открыть объединение</button>
         </article>
       }
@@ -187,7 +208,10 @@
             }
           </details>
         }
-        @if (hasAnalysis()) {
+        @if (catalog()?.dialogues) {
+          <p>При изменении состава групп или их участия в разметке удалятся диалоги, голосовые подсказки,
+            автоматические имена и основания всех групп. Переименование сохранит связь по ID.</p>
+        } @else if (hasAnalysis()) {
           <p>При изменении состава групп, исключении из разметки или возврате в неё удалятся автоматические имена и основания.
             Если имена определялись с голосовыми профилями, это затронет <strong>все группы</strong>.
             Без профилей — только изменённые группы и те, чьи основания на них ссылаются.</p>

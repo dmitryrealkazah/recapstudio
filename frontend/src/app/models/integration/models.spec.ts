@@ -69,13 +69,17 @@ it('показывает отдельные комплекты сравнени�
   const ui = await open();
   const face = { ...whisper, title: 'MobileFaceNet', bundleId: 'sangwan001/findly-mobilefacenet' };
   const voice = { ...giga, title: 'WeSpeaker', bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM' };
+  const talk = { ...giga, title: 'TalkNet', bundleId: 'taaranath/TalkNet_ASD' };
   expect(ui.commands.at(-1)?.params).toEqual({ locations: true });
-  ui.reply({ models: [], comparisonModels: [face, voice] });
+  ui.reply({ models: [], comparisonModels: [face, voice, talk] });
   await ui.settle();
   expect(ui.text()).toContain('Модели для сравнения');
   expect(ui.text()).not.toContain('Распознавание речи');
   expect(ui.card(face.title).textContent).toContain('Apache-2.0');
   expect(ui.card(voice.title).textContent).toContain('CC BY 4.0');
+  expect(ui.card(talk.title).textContent).toMatch(/TalkSet.*MIT.*uv sync --locked --extra speech/s);
+  expect(ui.card(talk.title).textContent).toContain('git -c core.autocrlf=false clone https://huggingface.co/pyannote/speaker-diarization-community-1');
+  expect(ui.card(talk.title).textContent).toMatch(/git lfs pull.*RECAP_PYANNOTE_PYTHON.*pyannote\.audio 4\.0\.4/s);
   const folder = ui.card(face.title).querySelector('input')!;
   folder.value = 'D:\\faces';
   folder.dispatchEvent(new Event('input'));

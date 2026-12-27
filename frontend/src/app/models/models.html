@@ -49,6 +49,22 @@
             @case ('wespeaker/wespeaker-voxceleb-resnet34-lm') {
               <p>Голоса · WeSpeaker · {{ model.bundleId }} · CC BY 4.0</p>
             }
+            @case ('taaranath/talknet_asd') {
+              <p>Говорящее лицо · TalkNet · веса TalkSet · {{ model.bundleId }} · MIT</p>
+              <p>Для TalkNet в основном окружении выполните <code>uv sync --locked --extra speech</code>.
+                Дополнительно подключите WeSpeaker или отдельно подготовьте Community-1.</p>
+              <details>
+                <summary>Как установить pyannote Community-1</summary>
+                <p>Лично примите условия на Hugging Face для <code>pyannote/speaker-diarization-community-1</code>.
+                  Чтобы на Windows сохранить окончания строк LF в config.yaml, выполните
+                  <code>git -c core.autocrlf=false clone https://huggingface.co/pyannote/speaker-diarization-community-1</code>.
+                  В папке клона выполните <code>git -c core.autocrlf=false checkout 3533c8cf8e369892e6b79ff1bf80f7b0286a54ee</code>,
+                  затем <code>git lfs pull</code>.</p>
+                <p>Задайте <code>RECAP_PYANNOTE</code> — абсолютный путь к папке клона,
+                  <code>RECAP_PYANNOTE_PYTHON</code> — путь к Python отдельного окружения с pyannote.audio 4.0.4.
+                  Перезапустите приложение. Состояние TalkNet не подтверждает установку Community-1.</p>
+              </details>
+            }
           }
           <div class="meta">
             <strong>{{ size(model.sizeBytes) }}</strong>

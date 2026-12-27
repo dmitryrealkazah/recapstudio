@@ -25,7 +25,7 @@ const project: Project = {
   allowSilent: false, unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
 };
 
-async function setup(cast: Cast | null = saved, installed = true, mobile = false, voice = false) {
+async function setup(cast: Cast | null = saved, installed = true, mobile = false, voice = false, talk = false) {
   const commands: Command[] = [];
   let send!: (message: Message) => void;
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -39,6 +39,7 @@ async function setup(cast: Cast | null = saved, installed = true, mobile = false
       comparisonModels: [
         ...(mobile ? [{ bundleId: 'sangwan001/findly-mobilefacenet', state: 'downloaded' }] : []),
         ...(voice ? [{ bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: 'downloaded' }] : []),
+        ...(talk ? [{ bundleId: 'taaranath/TalkNet_ASD', state: 'downloaded' }] : []),
       ],
     });
     if (cmd.method === 'audioTracks') reply(cmd, {
@@ -105,12 +106,14 @@ it.each([[true, false], [false, true], [true, true]])('для двух моде�
 // @verifies REQ-CAST-002
 // @verifies REQ-CAST-004
 it('без весов открывает спорную пару с другой страницы, не заменяет выбор и ждёт подтверждения', async () => {
-  const suggestions = [{ id: 'p24', targetId: 'p1', score: 0.7295600771903992, reason: 'Разные ракурсы' }];
+  const suggestions = [{ id: 'p24', targetId: 'p1', score: 0.7295600771903992, reason: 'Разные ракурсы', voiceSupport: true as const }];
   const { root, click, buttons, calls, page, reply, settle } = await setup({ ...saved, suggestions }, false);
   const list = root.querySelector<HTMLDetailsElement>('.pairs')!;
   list.open = true;
   expect(list.querySelectorAll('img')).toHaveLength(6);
   expect(list.textContent).toMatch(/p24.*Аня.*Сходство: 0,73 · Разные ракурсы/s);
+  // @verifies REQ-CAST-011
+  expect(list.textContent).toContain('Совпал голос с подтверждённой артикуляцией в обеих группах');
   expect(suggestions[0].score).toBe(0.7295600771903992);
   const compare = buttons('.pair button')[0];
   await click(buttons('.group')[0]);
@@ -139,6 +142,96 @@ it('без весов открывает спорную пару с другой
   reply(calls('editCast')[0], { cast: { castId: 'v2', groups: groups.slice(0, 24) } });
   await settle();
   expect(root.querySelector('.pairs')).toBeNull();
+});
+
+// @verifies REQ-CAST-010
+it('без весов читает диалоги, но не запускает ни один способ всей дорожки без TalkNet', async () => {
+  const { root, click, calls, reply, settle, choose, button } = await setup({
+    ...saved, dialogues: { voiceModel: 'community', transcriptId: 'old', speakers: [{
+      segmentId: 's1', startMs: 1200, endMs: 2400, text: 'Привет!', voice: 'V1', faceId: 'P002',
+      name: '', mentionedName: 'Ирина', status: 'candidate', basis: 'profile', reason: 'За кадром', frameIds: [],
+    }] },
+  }, false);
+  expect(root.textContent).toMatch(/Community-1.*Расшифровка: old.*Привет!.*P002.*За кадром/s);
+  const search = root.querySelector<HTMLInputElement>('app-speaker-rows input')!;
+  search.value = 'ирина';
+  search.dispatchEvent(new Event('input'));
+  await settle();
+  expect(root.querySelector('app-speaker-rows strong')!.textContent!.trim()).toBe('По голосовому профилю: P002');
+  expect(root.textContent).toContain('О ком говорят: Ирина. Упоминание не связывает имя с лицом в кадре.');
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
+  await settle();
+  await choose('app-cast select', 't2');
+  await choose('.name-model', 'community');
+  expect(root.textContent).toMatch(/в основном окружении.*uv sync --locked --extra speech.*отдельное окружение с pyannote\.audio 4\.0\.4/s);
+  for (const method of ['community', 'tracks']) {
+    await choose('.name-model', method);
+    expect(button('Распознать персонажей и диалоги').disabled).toBe(true);
+    expect(root.textContent).toContain('Подключите TalkNet');
+  }
+  await choose('.name-model', '');
+  expect(button('Определить имена').disabled).toBe(false);
+});
+
+// @verifies REQ-CAST-010
+// @verifies REQ-CAST-011
+it.each(['', 'profiles'])('предупреждает об удалении диалогов и подсказок до определения имён (%s)', async method => {
+  const { root, click, calls, reply, settle, choose, emit } = await setup({
+    ...saved, dialogues: { voiceModel: 'tracks', transcriptId: 'old', speakers: [] },
+    suggestions: [{ id: 'p1', targetId: 'p2', score: 0.7, reason: 'Похожи', voiceSupport: true }],
+  }, false, false, true, true);
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
+  await settle();
+  await choose('app-cast select', 't2');
+  const warning = 'После успешного определения имён сохранённые диалоги и голосовые подсказки';
+  await choose('.name-model', 'tracks');
+  expect(root.textContent).not.toContain(warning);
+  await choose('.name-model', method);
+  expect(root.textContent).toContain(warning);
+  await click('Определить имена');
+  expect(root.textContent).toMatch(/Расшифровка: old.*Совпал голос/s);
+  emit({ type: 'event', stage: 'cast', runId: 'run1', event: 'castReady' });
+  await settle();
+  reply(calls('cast')[1], { cast: { ...saved, castId: 'v2',
+    suggestions: [{ id: 'p1', targetId: 'p2', score: 0.7, reason: 'Похожи' }] } });
+  await settle();
+  expect(root.textContent).toContain('Похожи');
+  expect(root.textContent).not.toMatch(/Расшифровка: old|Совпал голос|После успешного определения имён/);
+});
+
+// @verifies REQ-CAST-010
+it.each(['tracks', 'community'])('запускает %s по каталогу и сохраняет старые диалоги при отмене', async voiceModel => {
+  const cast: Cast = { ...saved, dialogues: { voiceModel: 'tracks', transcriptId: 'old', speakers: [{
+    segmentId: 's1', startMs: 1200, endMs: 2400, text: 'Привет!', voice: 'V1', faceId: 'P002',
+    name: '', status: 'candidate', basis: 'direct', reason: 'Лицо в кадре', frameIds: ['f1'],
+  }] } };
+  const { app, choose, calls, click, reply, settle, button, emit, root } =
+    await setup(cast, false, false, voiceModel === 'tracks', true);
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  reply(calls('transcript')[0], { transcript: { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] } });
+  await settle();
+  await choose('app-cast select', 't2');
+  const action = 'Распознать персонажей и диалоги';
+  await choose('.name-model', 'tracks');
+  expect(button(action).disabled).toBe(voiceModel !== 'tracks');
+  await choose('.name-model', voiceModel);
+  await click(action);
+  expect(calls('recognizeCast')[0].params).toEqual({
+    inputRevision: 'input', operation: 'names', castId: 'v1', transcriptId: 't2', target, voiceModel,
+  });
+  await click('Остановить');
+  emit({ type: 'event', stage: 'cast', runId: 'run1', event: 'stopped' });
+  await settle();
+  expect(root.querySelector<HTMLSelectElement>('.name-model')!.value).toBe(voiceModel);
+  expect(root.textContent).toMatch(/Расшифровка: old.*Привет!.*Совпала артикуляция: P002/s);
+  app.restore({ ...project, path: 'D:\\Другой' });
+  await settle();
+  expect(root.textContent).not.toContain('Привет!');
 });
 
 // @verifies REQ-CAST-007

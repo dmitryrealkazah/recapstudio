@@ -1,0 +1,6 @@
+:host { display: block; overflow-wrap: anywhere; }
+input { display: block; width: 100%; margin: .5rem 0; }
+.phrases { max-height: 55vh; overflow: auto; }
+article { background: #141a21; padding: .6rem 1rem; border-radius: .5rem; margin: .7rem 0; }
+small { font-variant-numeric: tabular-nums; }
+p { margin: .45rem 0; white-space: pre-line; }

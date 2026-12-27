@@ -61,14 +61,23 @@ export type CastGroup = Character & {
   excluded: boolean; firstMs: number; count: number; samples: Face[];
   autoName?: boolean; evidence?: NameEvidence[];
 };
+export type DialogueModel = 'tracks' | 'community';
+export type SpeakerRow = {
+  segmentId: string; startMs: number; endMs: number; voice: string; name: string;
+  status: 'candidate' | 'narrator' | 'unknown'; reason: string; frameIds: string[];
+};
+export type DialogueRow = SpeakerRow & {
+  text: string; faceId: string; basis: 'direct' | 'profile' | 'unknown' | 'narrator'; mentionedName?: string;
+};
 export type Cast = {
   castId: string; groups: CastGroup[]; canRegroup?: boolean;
-  suggestions?: { id: string; targetId: string; score: number; reason: string }[];
+  suggestions?: { id: string; targetId: string; score: number; reason: string; voiceSupport?: true }[];
+  dialogues?: { voiceModel: DialogueModel; transcriptId: string; speakers: DialogueRow[] };
 };
 type CastRequest = Revision & (
   | { operation?: never }
   | { operation: 'regroup'; castId: string; faceModel?: 'mobilefacenet' | 'ensemble' }
-  | { operation: 'names'; castId: string; transcriptId: string; target: Target; voiceModel?: 'profiles' }
+  | { operation: 'names'; castId: string; transcriptId: string; target: Target; voiceModel?: 'profiles' | DialogueModel }
 );
 type GroupSource = Revision & { castId: string; id: string };
 export type CastEdit =
@@ -152,15 +161,13 @@ export type ReviewRow = {
   factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
 };
 export type InsightSummary = InsightInputs & {
-  voiceModel?: 'wespeaker' | 'profiles';
+  voiceModel?: 'wespeaker' | 'profiles' | DialogueModel;
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
 export type Insight = InsightSummary & (
-  | { kind: 'speakers'; speakers: {
-    segmentId: string; startMs: number; endMs: number; voice: string; name: string;
-    status: 'candidate' | 'narrator' | 'unknown'; reason: string; frameIds: string[];
-  }[] }
+  | { kind: 'speakers'; voiceModel?: 'wespeaker' | 'profiles'; speakers: SpeakerRow[] }
+  | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
   | { kind: 'facts'; facts: Fact[] }
   | { kind: 'review'; rows: ReviewRow[] }
   | ({ kind: 'draft'; scenes: Scene[] } & Pick<Narrative, 'threads' | 'links' | 'plan' | 'recap'>)
@@ -212,6 +219,9 @@ export type SpeechModelEntry = LocatedModel & {
   files: ModelFile[];
   state: ModelEntry['state'];
 };
+export function hasTalkNet(models?: SpeechModelEntry[]) {
+  return !!models?.some(m => m.bundleId.toLowerCase() === 'taaranath/talknet_asd' && m.state === 'downloaded');
+}
 export function hasWeSpeaker(models?: SpeechModelEntry[]) {
   return !!models?.some(m => m.bundleId.toLowerCase() === 'wespeaker/wespeaker-voxceleb-resnet34-lm' &&
     m.state === 'downloaded');

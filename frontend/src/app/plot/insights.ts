@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, Fact, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
+import { BRIDGE, Dialogue, DialogueRow, Fact, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
   RunEvent, Scene, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, profile, Profiles, same } from '../models/profiles';
@@ -12,8 +12,58 @@ export const roleNames = {
   action: 'Действие', state: 'Состояние',
 };
 
+export const dialogueLabels = {
+  tracks: 'Вся дорожка · Silero VAD + WeSpeaker + TalkNet',
+  community: 'Вся дорожка · pyannote Community-1 + TalkNet',
+};
+
+// @requirement REQ-FACT-012
+// @requirement REQ-FACT-013
+@Component({
+  selector: 'app-speaker-rows',
+  styleUrls: ['../shell/controls.css', './insights.css'],
+  template: `
+    <label>Фильтр диалогов
+      <input #query type="search" placeholder="Голос, имя, ID, фраза или основание"
+        [value]="filter()" (input)="filter.set(query.value)" />
+    </label>
+    <small>Фраз: {{ visible().length }} из {{ rows().length }}</small>
+    <div class="phrases">
+      @for (s of visible(); track s.segmentId) {
+        <article>
+          <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>
+          <p>{{ s.text }}</p>
+          <strong>{{ basis[s.basis] }} {{ s.faceId }} {{ s.name }}</strong>
+          · Голос: {{ s.voice || 'не определён' }}
+          @if (s.mentionedName) {
+            <p>О ком говорят: {{ s.mentionedName }}. Упоминание не связывает имя с лицом в кадре.</p>
+          }
+          <p>{{ s.reason }}</p>
+          @if (s.frameIds.length) { <small>Кадры: {{ s.frameIds.join(', ') }}</small> }
+        </article>
+      } @empty { <p>Нет фраз для показа.</p> }
+    </div>`,
+})
+export class SpeakerRows {
+  readonly rows = input.required<DialogueRow[]>();
+  readonly filter = signal('');
+  readonly time = timecode;
+  readonly basis = {
+    direct: 'Совпала артикуляция:', profile: 'По голосовому профилю:',
+    unknown: 'Говорящий не установлен', narrator: 'Возможный рассказчик',
+  };
+  readonly visible = computed(() => {
+    const query = this.filter().trim().toLowerCase();
+    return query ? this.rows().filter(s => [s.segmentId, s.voice, s.faceId, s.name, s.mentionedName, s.text, s.reason, this.basis[s.basis]]
+      .join(' ').toLowerCase().includes(query)) : this.rows();
+  });
+
+  ngOnChanges() { this.filter.set(''); }
+}
+
 @Component({
   selector: 'app-insights',
+  imports: [SpeakerRows],
   templateUrl: './insights.html',
   styleUrls: ['../shell/controls.css', './recheck.css'],
 })
@@ -42,10 +92,14 @@ export class Insights {
   readonly voices = signal('');
   readonly method = signal<InsightSummary['voiceModel']>(undefined);
   readonly voiceInstalled = signal(false);
+  readonly talkNet = signal(false);
+  readonly fullTrack = computed(() => this.method() === 'tracks' || this.method() === 'community');
+  readonly needsVoice = computed(() => !!this.method() && this.method() !== 'community');
+  readonly missing = computed(() => (this.fullTrack() && !this.talkNet()) || (this.needsVoice() && !this.voiceInstalled()));
   readonly modelError = signal('');
   private modelRequest = 0;
   readonly voiceLabels = { builtin: 'Встроенный способ', wespeaker: 'WeSpeaker',
-    profiles: 'Голосовые профили · Silero VAD + WeSpeaker' };
+    profiles: 'Голосовые профили · Silero VAD + WeSpeaker', ...dialogueLabels };
   readonly inputs = computed<InsightInputs>(() => ({
     ...(this.memory() ? { memoryId: this.memory() } : {}),
     ...(this.voices() ? { speakersId: this.voices() } : {}),
@@ -97,16 +151,19 @@ export class Insights {
 
   chooseMethod(value: string) {
     if (value === '') this.method.set(undefined);
-    if (value === 'wespeaker' || value === 'profiles') this.method.set(value);
+    if (value === 'wespeaker' || value === 'profiles' || value === 'tracks' || value === 'community') this.method.set(value);
   }
 
   private async checkModels() {
     const request = ++this.modelRequest;
     this.voiceInstalled.set(false);
+    this.talkNet.set(false);
     this.modelError.set('');
     try {
       const { comparisonModels } = await this.bridge.call('models', { locations: true });
-      if (request === this.modelRequest) this.voiceInstalled.set(hasWeSpeaker(comparisonModels));
+      if (request !== this.modelRequest) return;
+      this.voiceInstalled.set(hasWeSpeaker(comparisonModels));
+      this.talkNet.set(hasTalkNet(comparisonModels));
     } catch (problem) {
       if (request === this.modelRequest) this.modelError.set((problem as Problem).message);
     }
@@ -139,7 +196,8 @@ export class Insights {
   async generate(kind: Kind) {
     // @requirement REQ-FACT-010
     const voiceModel = kind === 'speakers' ? this.method() : undefined;
-    if (voiceModel && !this.voiceInstalled()) return;
+    // @requirement REQ-FACT-011
+    if (voiceModel && this.missing()) return;
     if (this.locked() || (kind === 'review' && !this.source().narrativeId) ||
       ((kind === 'review' || kind === 'draft') && !this.memory())) return;
     const request = ++this.request;
