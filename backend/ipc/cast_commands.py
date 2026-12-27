@@ -1,14 +1,17 @@
-"""Поиск лиц и чтение сохранённого каталога независимо от расшифровки."""
+"""Поиск лиц, сопоставление групп и определение имён в сохранённом каталоге."""
 
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from typing import cast
 
 from backend import models
 from backend.cast import store
-from backend.contracts import ipc
+from backend.contracts import generation, ipc
+from backend.generation.transcription import read_transcript_by_id
+from backend.inference.local_api import Target, targets
 from backend.project import ProjectFile
 
 logger = logging.getLogger(__name__)
@@ -18,16 +21,50 @@ logger = logging.getLogger(__name__)
 class Selection:
     project: ProjectFile
     key: str
+    version: str | None = None
+    transcript_id: str | None = None
+    target: Target | None = None
+
+    def speech(self) -> generation.Transcript:
+        assert self.transcript_id is not None
+        value = read_transcript_by_id(self.project, self.transcript_id)
+        if not value or not value.get("segments"):
+            raise ValueError("Нужна актуальная непустая расшифровка")
+        return cast(generation.Transcript, value)
 
     def check(self) -> None:
         if self.key != store.film_key(self.project):
             raise ValueError("MKV изменился")
+        if self.transcript_id is not None:
+            self.speech()
+        if self.version is not None and store.cast_id(self.project) != self.version:
+            raise ValueError("Каталог устарел, обновите персонажей")
 
 
 def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
-    if fields:
-        raise ValueError("Лишние параметры распознавания лиц")
-    return Selection(project, store.film_key(project))
+    key = store.film_key(project)
+    if not fields:
+        return Selection(project, key)
+    version = fields.get("castId")
+    if not isinstance(version, str) or not version:
+        raise ValueError("Укажите версию каталога")
+    base = {"operation", "castId"}
+    if fields.get("operation") == "regroup" and fields.keys() == base:
+        return Selection(project, key, version)
+    if fields.get("operation") == "names" and fields.keys() == base | {
+        "transcriptId",
+        "target",
+    }:
+        transcript = fields["transcriptId"]
+        if (
+            not isinstance(transcript, str)
+            or not transcript.strip()
+            or "\0" in transcript
+        ):
+            raise ValueError("Укажите идентификатор расшифровки")
+        target = targets({"events": fields["target"]}, {"events"})["events"]
+        return Selection(project, key, version, transcript, target)
+    raise ValueError("Неверные параметры распознавания персонажей")
 
 
 def source_key(project: ProjectFile) -> str | None:
@@ -80,12 +117,46 @@ def run(
         )
 
     try:
-        from backend.cast.detect import detect
+        project = choice.project
+        if choice.version is None:
+            from backend.cast.detect import detect
 
-        # @requirement REQ-CAST-001
-        paths = models.verified_face_paths(stop)
-        faces = detect(choice.project, paths, stop, progress)
-        store.save(choice.project, choice.key, faces, stop, publish)
+            # @requirement REQ-CAST-001
+            paths = models.verified_face_paths(stop)
+            faces = detect(project, paths, stop, progress)
+            store.save(project, choice.key, faces, stop, publish)
+        else:
+
+            def commit(pending: Path, final: Path) -> None:
+                if stop.is_set():
+                    raise InterruptedError
+                publish(pending, final)
+
+            if choice.target is not None:
+                from backend.cast.names import identify
+
+                # @requirement REQ-CAST-007
+                if store.cast_id(project) != choice.version:
+                    raise ValueError("Каталог устарел, обновите персонажей")
+                names = identify(
+                    project, choice.speech(), choice.target, stop, progress
+                )
+                choice.speech()
+                store.automate(project, choice.version, commit, names=names)
+            else:
+                from backend.cast.regroup import regroup
+
+                current = store._current(project, choice.version)
+                if not current.can_regroup:
+                    raise ValueError(
+                        "Повторное сопоставление недоступно для этого каталога"
+                    )
+                paths = models.verified_face_paths(stop)
+                groups = {gid: g.ordered() for gid, g in current.groups.items()}
+                merges = regroup(project, groups, paths, stop, progress)
+                store.automate(project, choice.version, commit, merges=merges)
+            if stop.is_set():
+                raise InterruptedError
         return ipc.CastReady(
             type="event", event="castReady", stage="cast", runId=run_id
         )
@@ -94,7 +165,7 @@ def run(
             return ipc.Stopped(
                 type="event", event="stopped", stage="cast", runId=run_id
             )
-        logger.exception("Ошибка поиска лиц %s", run_id)
+        logger.exception("Ошибка распознавания персонажей %s", run_id)
         return ipc.Failed(
             type="event",
             event="failed",

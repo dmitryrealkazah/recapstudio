@@ -87,12 +87,30 @@ def _sample(face: Face) -> Face:
     return {k: face[k] for k in ("faceId", "timeMs", "jpeg")}
 
 
+def _name(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.isprintable()
+        or "<" in value
+        or ">" in value
+    ):
+        raise ValueError("Недопустимое имя персонажа")
+    return value.strip()
+
+
 @dataclass
 class _Group:
     id: str
     name: str = ""
     excluded: bool = False
     faces: dict[str, Face] = field(default_factory=dict)
+    manual_name: bool = False
+    evidence: list[Face] = field(default_factory=list)
+
+    def clear_analysis(self) -> None:
+        if not self.manual_name:
+            self.name = ""
+        self.evidence = []
 
     def ordered(self) -> list[Face]:
         return sorted(self.faces.values(), key=lambda f: (f["timeMs"], f["faceId"]))
@@ -109,6 +127,8 @@ class _Group:
         return {
             "id": self.id,
             "name": self.name,
+            **({"autoName": True} if self.name and not self.manual_name else {}),
+            **({"evidence": self.evidence} if self.evidence else {}),
             "excluded": self.excluded,
             "firstMs": rows[0]["timeMs"],
             "count": n,
@@ -136,6 +156,15 @@ class _Cast:
     journal: bytes
     groups: dict[str, _Group] = field(default_factory=dict)
     last_id: int = 0
+    manual: bool = False
+
+    @property
+    def can_regroup(self) -> bool:
+        return (
+            len(self.groups) > 1
+            and not self.manual
+            and not any(g.name or g.evidence for g in self.groups.values())
+        )
 
     @property
     def version(self) -> str:
@@ -144,33 +173,45 @@ class _Cast:
     def catalog(self) -> dict[str, Any]:
         groups = [g.summary() for g in self.groups.values()]
         groups.sort(key=lambda g: (-g["count"], g["firstMs"], g["id"]))
-        return {"castId": self.version, "groups": groups}
+        return {
+            "castId": self.version,
+            "groups": groups,
+            **({"canRegroup": self.can_regroup} if groups else {}),
+        }
 
     def group(self, value: object) -> _Group:
         if not isinstance(value, str) or value not in self.groups:
             raise ValueError("Неизвестный персонаж")
         return self.groups[value]
 
+    # @requirement REQ-CAST-009
+    def invalidate(self, changed: set[str]) -> None:
+        for group in self.groups.values():
+            if group.id in changed or any(
+                row[role] in changed
+                for row in group.evidence
+                for role in ("speaker", "addressee", "subject")
+            ):
+                group.clear_analysis()
+
     # @requirement REQ-CAST-004
-    def apply(self, fields: Fields) -> None:
+    def apply(self, fields: Fields, *, automatic: bool = False) -> None:
+        if not automatic:
+            self.manual = True
         args = fields.copy()
         source = self.group(args.pop("id", None))
         action = args.pop("action", None)
         if action == "rename":
-            name = args.pop("name", None)
-            if (
-                not isinstance(name, str)
-                or not name.isprintable()
-                or "<" in name
-                or ">" in name
-            ):
-                raise ValueError("Недопустимое имя персонажа")
-            source.name = name.strip()
+            source.name = _name(args.pop("name", None))
+            source.manual_name = True
+            source.evidence = []
         elif action == "exclude":
             excluded = args.pop("excluded", None)
             if not isinstance(excluded, bool):
                 raise ValueError("Укажите, исключён ли персонаж")
-            source.excluded = excluded
+            if source.excluded != excluded:
+                self.invalidate({source.id})
+                source.excluded = excluded
         elif action in ("merge", "move", "split"):
             ids = list(source.faces) if action == "merge" else args.pop("faceIds", None)
             if (
@@ -190,14 +231,40 @@ class _Cast:
                 target = self.group(args.pop("targetId", None))
                 if source is target:
                     raise ValueError("Выберите другого персонажа")
+            # @requirement REQ-CAST-008
+            if not automatic:
+                self.invalidate({source.id, target.id})
+            if source.manual_name and not source.name:
+                target.manual_name = True
             for i in ids:
                 target.faces[i] = source.faces.pop(i)
+                target.faces[i]["groupId"] = target.id
             if not source.faces:
                 del self.groups[source.id]
         else:
             raise ValueError("Неизвестная правка персонажа")
         if args:
             raise ValueError("Лишние параметры правки")
+
+    # @requirement REQ-CAST-009
+    def replay(self, operation: dict[str, Any]) -> None:
+        if "names" in operation:
+            for gid, decision in operation["names"].items():
+                group = self.group(gid)
+                group.name = decision["name"]
+                group.evidence = []
+                for item in decision["evidence"]:
+                    row = item.copy()
+                    row["jpeg"] = group.faces[row.pop("faceId")]["jpeg"]
+                    group.evidence.append(row)
+        elif "regroup" in operation:
+            for source, target in operation["regroup"]:
+                self.apply(
+                    {"action": "merge", "id": source, "targetId": target},
+                    automatic=True,
+                )
+        else:
+            self.apply(operation)
 
 
 # @requirement REQ-CAST-005
@@ -242,7 +309,7 @@ def _load(project: ProjectFile) -> _Cast | None:
         result.groups[gid].faces[face["faceId"]] = face
     if result.journal:
         for operation in json.loads(result.journal):
-            result.apply(operation)
+            result.replay(operation)
     return result
 
 
@@ -288,26 +355,91 @@ def edit(project: ProjectFile, fields: Fields) -> dict[str, Any]:
         operation = fields.copy()
         result = _current(project, operation.pop("castId", None))
         result.apply(operation)
-        history = json.loads(result.journal or b"[]")
-        history.append(operation)
-        body = _encode(history)
-        path = result.path
-        header = _header(path.name)
-        with TemporaryDirectory(dir=path.parent) as directory:
-            tmp = Path(directory) / "decisions"
-            tmp.write_bytes(header + sha256(header + body).digest() + body)
-            if cast_id(project) != result.version:
-                raise ValueError("Каталог устарел, обновите персонажей")
-            if result.journal:
-                os.replace(tmp, path)
-            elif os.name == "nt":
-                os.rename(tmp, path)
-            else:
-                os.link(tmp, path)
-        result.journal = body
+        _append(project, result, operation)
         return result.catalog()
 
 
+def _append(
+    project: ProjectFile,
+    result: _Cast,
+    operation: Fields,
+    publish: Callable[[Path, Path], None] | None = None,
+) -> None:
+    history = json.loads(result.journal or b"[]")
+    history.append(operation)
+    body = _encode(history)
+    path = result.path
+    header = _header(path.name)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / "decisions"
+        tmp.write_bytes(header + sha256(header + body).digest() + body)
+        if cast_id(project) != result.version:
+            raise ValueError("Каталог устарел, обновите персонажей")
+        if publish:
+            publish(tmp, path)
+        elif result.journal:
+            os.replace(tmp, path)
+        elif os.name == "nt":
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
+    result.journal = body
+
+
+# @requirement REQ-CAST-007
+# @requirement REQ-CAST-008
+def _decisions(result: _Cast, names: dict[str, Face]) -> dict[str, Face]:
+    changes = {}
+    if names.keys() - result.groups.keys():
+        raise ValueError("Неизвестный персонаж")
+    for gid, group in result.groups.items():
+        if group.manual_name:
+            continue
+        empty: Face = {"name": "", "evidence": []}
+        decision = empty if group.excluded else names.get(gid, empty)
+        name = _name(decision["name"])
+        if name == group.name and decision["evidence"] == group.evidence:
+            continue
+        refs = []
+        samples = {(f"f{f['frame']}", f["jpeg"]): fid for fid, f in group.faces.items()}
+        for item in decision["evidence"]:
+            row = item.copy()
+            fid = samples.get((row["frameId"], row.pop("jpeg")))
+            if fid is None:
+                raise ValueError("Кадр основания не принадлежит персонажу")
+            refs.append(dict(row, faceId=fid))
+        changes[gid] = {"name": name, "evidence": refs}
+    return changes
+
+
+# @requirement REQ-CAST-005
+def automate(
+    project: ProjectFile,
+    version: str,
+    publish: Callable[[Path, Path], None],
+    *,
+    names: dict[str, Face] | None = None,
+    merges: list[tuple[str, str]] | None = None,
+) -> None:
+    with _edit_lock(project):
+        result = _current(project, version)
+        if merges is not None:
+            if not result.can_regroup:
+                raise ValueError(
+                    "Повторное сопоставление недоступно для этого каталога"
+                )
+            if not merges:
+                return
+            operation: Fields = {"regroup": merges}
+        elif names is not None and (changes := _decisions(result, names)):
+            operation = {"names": changes}
+        else:
+            return
+        result.replay(operation)
+        _append(project, result, operation, publish)
+
+
+# @requirement REQ-CAST-006
 def annotations(project: ProjectFile) -> tuple[str, dict[int, list[Face]]]:
     result = _load(project)
     if not result:

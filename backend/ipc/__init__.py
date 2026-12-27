@@ -239,11 +239,12 @@ def serve(
         else:
             result = run_build(params, attempt)
         with lock:
+            # @requirement REQ-RUN-005
             if (
-                result["event"] in ("auditReady", "continuityReady")
+                result["event"] in ("auditReady", "continuityReady", "castReady")
                 and attempt.stop.is_set()
             ):
-                # Для уже сохранённого отчёта публикации нет, остановка ещё возможна.
+                # Для сохранённого отчёта или неизменённого каталога публикации нет.
                 result = ipc.Stopped(
                     type="event",
                     event="stopped",
