@@ -105,12 +105,13 @@ it.each([[true, false], [false, true], [true, true]])('для двух моде�
 // @verifies REQ-CAST-002
 // @verifies REQ-CAST-004
 it('без весов открывает спорную пару с другой страницы, не заменяет выбор и ждёт подтверждения', async () => {
-  const suggestions = [{ id: 'p24', targetId: 'p1', score: .82, reason: 'Разные ракурсы' }];
+  const suggestions = [{ id: 'p24', targetId: 'p1', score: 0.7295600771903992, reason: 'Разные ракурсы' }];
   const { root, click, buttons, calls, page, reply, settle } = await setup({ ...saved, suggestions }, false);
   const list = root.querySelector<HTMLDetailsElement>('.pairs')!;
   list.open = true;
   expect(list.querySelectorAll('img')).toHaveLength(6);
-  expect(list.textContent).toMatch(/p24.*Аня.*0.82.*Разные ракурсы/s);
+  expect(list.textContent).toMatch(/p24.*Аня.*Сходство: 0,73 · Разные ракурсы/s);
+  expect(suggestions[0].score).toBe(0.7295600771903992);
   const compare = buttons('.pair button')[0];
   await click(buttons('.group')[0]);
   expect(compare.disabled).toBe(true);

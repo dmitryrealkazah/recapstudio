@@ -102,7 +102,7 @@
               </span>
             </div>
           }
-          <div>Сходство: {{ pair.score }} · {{ pair.reason }}</div>
+          <div>Сходство: {{ pair.score.toFixed(2).replace('.', ',') }} · {{ pair.reason }}</div>
           <button [disabled]="pairLocked()" (click)="compare(pair.source, pair.target, list)">Открыть объединение</button>
         </article>
       }
