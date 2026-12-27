@@ -42,7 +42,12 @@ def request(fields: dict[str, object], method: str) -> Request | None:
     # @requirement REQ-FACT-006
     if "voiceModel" in fields:
         model = fields.pop("voiceModel")
-        if kind != "speakers" or model not in ("wespeaker", "profiles"):
+        if kind != "speakers" or model not in (
+            "wespeaker",
+            "profiles",
+            "tracks",
+            "community",
+        ):
             raise ValueError("Неверная модель для сопоставления голосов.")
         options["voiceModel"] = model
     if kind in ("facts", "review"):
@@ -159,6 +164,23 @@ def generate(
 ) -> dict[str, Any]:
     story, speech = inputs.story, inputs.speech
     if options["kind"] == "speakers":
+        # @requirement REQ-FACT-011
+        if options.get("voiceModel") in ("tracks", "community"):
+            from backend.generation import voice_map
+            from backend.generation.recheck_frames import catalogue
+
+            if story["transcriptId"] != speech["transcriptId"]:
+                raise ValueError("Расшифровка не соответствует хронологии.")
+            rows = voice_map.analyze(
+                choice.project,
+                speech,
+                catalogue(choice.project, story),
+                options["voiceModel"],
+                stop,
+                progress,
+            )
+            return {"speakers": rows}
+
         from backend.generation.speakers import generate_speakers
 
         return generate_speakers(
