@@ -150,10 +150,21 @@ export type RecheckKey = SceneKey & Partial<Pick<ContinuityKey, 'analysisId' | '
 export type Region = { x: number; y: number; width: number; height: number };
 export type InsightInputs = { memoryId?: string; speakersId?: string };
 export type Roles = Record<'speaker' | 'addressee' | 'actor' | 'subject' | 'action' | 'state', string>;
+export type FactRole = Exclude<keyof Roles, 'action' | 'state'>;
+export type Participant = {
+  characterId: string; basis: SpeechSource['basis'] | 'phrase' | 'reply' | 'introduction'; segmentId: string;
+  quote?: string; replyId?: string; identityId?: string; reason?: string; frameIds?: string[];
+};
 export type Fact = {
   id: string; text: string; kind: 'fact' | 'belief' | 'suspicion' | 'knowledge' | 'motive' | 'plan' | 'uncertain';
   important: boolean; startMs: number; endMs: number; segmentIds: string[]; eventIds: string[];
   knownBy: string[]; roles: Roles;
+  participants?: Record<FactRole, Participant>;
+  certainty?: 'reported' | 'confirmed' | 'admission' | 'uncertain';
+  knowledge?: { person: string; characterId: string; sinceMs: number; kind: Fact['kind'] }[];
+  revealedMs?: number;
+  eventTime?: { segmentId: string; text: string } | null;
+  frames?: { frameId: string; timeMs: number | null; segmentIds: string[]; eventIds: string[] }[];
 };
 export type ReviewRow = {
   paragraph: number; sentence: number; text: string; claim: string; reason: string; correction: string;

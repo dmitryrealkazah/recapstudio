@@ -6,7 +6,7 @@ from collections.abc import Callable
 from threading import Event
 
 from backend.contracts.generation import Dialogue, Segment, Transcript
-from backend.generation.characters import has_label
+from backend.generation.characters import Annotations, has_label
 from backend.generation.dialogue import (
     _PROFILE,
     Json,
@@ -15,11 +15,12 @@ from backend.generation.dialogue import (
     _request_body,
     _unique,
 )
+from backend.generation.fact_roles import CERTAINTY, FrameGrid, Sources
+from backend.generation.fact_roles import PEOPLE as _PEOPLE
 from backend.generation.scenes import _input_json, _object, _text
 from backend.inference.local_api import StructuredOutputError, Target, connect
 from backend.inference.server import ContextOverflow, Server, ServerError
 
-_PEOPLE = ("speaker", "addressee", "actor", "subject")
 _ROLES = (*_PEOPLE, "action", "state")
 _KINDS = ("fact", "belief", "suspicion", "knowledge", "motive", "plan", "uncertain")
 _SYSTEM = """Извлеки проверяемые утверждения из speech по порядку, по-русски, только JSON.
@@ -36,7 +37,20 @@ action — действие в инфинитиве, state — состояни�
 Не копируй значения voice в ответ. Если известен только номер голоса, оставь speaker пустым.
 Имена только по прямому свидетельству из указанных фраз, без меток и догадок. Начинай text
 со слова из источника или нейтрально («Говорящий», «Собеседник», «Рассказчик»). В roles и knownBy
-копируй имена дословно из источников, описания пиши со строчной буквы. Неизвестная роль — ""."""
+копируй имена и местоимения дословно из источников. Неизвестная роль — "".
+Обязательно заполни action или state. В evidence.speaker укажи segmentId самой реплики,
+даже если автор неизвестен. Для остальных ролей в evidence укажи segmentId прямого
+свидетельства или "". Не путай обращение и предмет речи: «Ира, Анна заболела» —
+адресат Ира, subject Анна, state заболела; «Анна звонила мне» — actor Анна,
+не говорящий. Не приписывай роль только по упоминанию имени.
+В evidence.time дословное указание времени самого действия из этой реплики («вчера»),
+иначе "". certainty: reported — со слов, admission — признание, confirmed — независимо
+подтверждено, uncertain — сомнение. Узнавание не подтверждает истинность сказанного.
+В диалоге «Ты врач? — Да, я врач» автор вопроса и ответивший различны. Для роли «ты» укажи
+фразу вопроса, для «я» — ответа. Включи обе в segmentIds, только если ответ уже прозвучал.
+Если личность подтверждена представлением, включи его фразу в segmentIds.
+У подозрения knownBy — кто подозревает, не кто знает ответ. Не считай адресата осведомлённым
+без свидетельства. Для каждого нового знания укажи только необходимые фразы."""
 
 
 def _norm(value: str) -> str:
@@ -122,6 +136,19 @@ def _schema(ids: list[str]) -> Json:
             "important": {"type": "boolean"},
             "roles": _object(dict.fromkeys(_ROLES, text)),
             "knownBy": {"type": "array", "items": text},
+            "evidence": _object(
+                {
+                    **{
+                        role: {
+                            "type": "string",
+                            "enum": ids if role == "speaker" else ["", *ids],
+                        }
+                        for role in _PEOPLE
+                    },
+                    "time": text,
+                    "certainty": {"type": "string", "enum": list(CERTAINTY)},
+                }
+            ),
         }
     )
     return _object({"facts": {"type": "array", "items": item}})
@@ -137,7 +164,7 @@ def _candidates(phrases: list[Segment], hints: list[Json]) -> set[str]:
                 if token[0].isupper():
                     names.add(_norm(token))
     for hint in hints:
-        names.update(_norm(hint["name"]).split())
+        names.update(_norm(hint.get("name", "")).split())
     return names
 
 
@@ -218,7 +245,7 @@ def _parse(
     reply: Json,
     sources: dict[str, Segment],
     current: set[str],
-    events: dict[str, list[str]],
+    links: Sources,
     candidates: set[str],
     voice_ids: set[str],
 ) -> list[Json]:
@@ -249,6 +276,7 @@ def _parse(
             "important",
             "roles",
             "knownBy",
+            "evidence",
         }:
             raise _InvalidFact("неверный набор полей факта")
         ids, roles, known = row["segmentIds"], row["roles"], row["knownBy"]
@@ -268,6 +296,7 @@ def _parse(
             or not isinstance(roles, dict)
             or roles.keys() != set(_ROLES)
             or not isinstance(known, list)
+            or not isinstance(row["evidence"], dict)
         ):
             raise _InvalidFact("неверный тип или значение полей факта")
         row["text"] = _text(row["text"])
@@ -288,17 +317,23 @@ def _parse(
             candidates,
             voice_ids,
         )
-        facts.append(
-            {
-                **row,
-                "segmentIds": ordered,
-                "startMs": min(sources[key]["startMs"] for key in ordered),
-                "endMs": max(sources[key]["endMs"] for key in ordered),
-                "eventIds": list(
-                    dict.fromkeys(e for key in ordered for e in events.get(key, []))
-                ),
-            }
-        )
+        if (
+            not (row["roles"]["action"] or row["roles"]["state"])
+            and row["kind"] != "uncertain"
+        ):
+            raise _InvalidFact("нет действия или состояния")
+        evidence = row.pop("evidence")
+        fact = {
+            **row,
+            "segmentIds": ordered,
+            "startMs": min(sources[key]["startMs"] for key in ordered),
+            "endMs": max(sources[key]["endMs"] for key in ordered),
+            "eventIds": list(
+                dict.fromkeys(e for key in ordered for e in links.events.get(key, []))
+            ),
+        }
+        links.bind(fact, evidence)
+        facts.append(fact)
     return facts
 
 
@@ -310,24 +345,28 @@ def generate_facts(
     stop: Event,
     progress: Callable[[int, int], None],
     speakers: Json | None = None,
+    *,
+    faces: Annotations | None = None,
+    frame_time: Callable[[str], int] | None = None,
+    grid: FrameGrid | None = None,
 ) -> Json:
     _check(stop)
     if story["transcriptId"] != speech["transcriptId"]:
         raise ValueError("Хронология относится к другой расшифровке.")
     phrases = sorted(speech["segments"], key=lambda s: s["startMs"])
+    links = Sources(story, speech, speakers, faces or {}, frame_time, grid)
     if not phrases:
         return {"facts": []}
-    events: dict[str, list[str]] = {}
-    for event in story["events"]:
-        for key in event["segmentIds"]:
-            events.setdefault(key, []).append(event["eventId"])
     # Не передаём имена кандидатов: группировка по всей серии может раскрыть их позже.
-    hints = (speakers or {}).get("speakers", [])
+    hints = list(links.hints.values())
     candidates = _candidates(phrases, hints)
+    for name in links.names.values():
+        candidates.update(_norm(name).split())
     voices = {
         hint["segmentId"]: {
-            "voice": hint["voice"],
-            "narrator": hint["status"] == "narrator",
+            "voice": hint.get("voice", ""),
+            "narrator": hint.get("basis", hint.get("status")) == "narrator",
+            **({"basis": hint["basis"]} if "basis" in hint else {}),
         }
         for hint in hints
     }
@@ -362,7 +401,7 @@ def generate_facts(
                         reply,
                         sources,
                         {s["segmentId"] for s in part},
-                        events,
+                        links,
                         candidates,
                         {
                             voices[key]["voice"].casefold()

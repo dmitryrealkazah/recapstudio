@@ -151,6 +151,8 @@ def dependencies(choice: Selection, options: dict[str, Any]) -> dict[str, Any]:
         if record is None or record["summary"]["kind"] != kind:
             raise ValueError("Анализ не соответствует выбранной хронологии или виду.")
         result[argument] = record["answer"]
+        if options.get("kind") == "facts" and kind == "speakers":
+            result["profiles"] = record["summary"].get("voiceModel") == "profiles"
     return result
 
 
@@ -195,13 +197,62 @@ def generate(
     if options["kind"] == "facts":
         from backend.generation.facts import generate_facts
 
+        # @requirement REQ-FACT-008
+        # @requirement REQ-FACT-006
+        speakers = saved.get("speakers")
+        if "speakersId" in options and speakers is None:
+            raise ValueError("Нет выбранного анализа голосов.")
+        extra: dict[str, Any] = {}
+        if story.get("mode") == "characters":
+            from backend.cast import store
+
+            if speakers is None:
+                (version, faces), voices = store.story_sources(choice.project, speech)
+            else:
+                version, faces = store.annotations(choice.project)
+                voices = None
+            if version != story.get("castId"):
+                raise ValueError("Каталог персонажей хронологии изменился.")
+            extra["faces"] = faces
+            if speakers is None:
+                if "voiceModel" in story and (
+                    not voices or voices.model != story["voiceModel"]
+                ):
+                    raise ValueError("Сопоставление голосов хронологии изменилось.")
+                if voices:
+                    speakers = {
+                        "fromCast": True,
+                        "speakers": list(voices.sources.values()),
+                    }
+        if any(e.get("frames") for e in story["events"]) or any(
+            r.get("frameIds") for r in (speakers or {}).get("speakers", [])
+        ):
+            from backend.generation.fact_roles import FrameGrid
+            from backend.generation.story_frames import _time_ms
+            from backend.project.admission import admit
+
+            video = admit(choice.project, stop)
+
+            def frame_time(key: str) -> int:
+                i = int(key[1:])
+                if key != f"f{i}" or not 0 <= i < len(video.pts):
+                    raise ValueError("Нет кадра в выбранном MKV.")
+                return _time_ms(video, i)
+
+            extra["frame_time"] = frame_time
+            extra["grid"] = FrameGrid(
+                len(video.pts),
+                max(1, round(video.film.source.fps / 12)),
+                saved.get("profiles", False),
+            )
         return generate_facts(
             story,
             speech,
             options["target"],
             stop,
             progress,
-            speakers=saved.get("speakers"),
+            speakers=speakers,
+            **extra,
         )
     if options["kind"] == "review":
         from backend.generation.fact_review import generate_review

@@ -290,6 +290,33 @@ const memory = { ...facts, facts: [{ id: 'f', text: 'Ира подозревае
   kind: 'suspicion', startMs: 2300, endMs: 2400, knownBy: ['Ира'], eventIds: ['e2'], segmentIds: ['s'],
   roles: { speaker: 'Ира', subject: 'Сестра', state: 'Не уверена' } }] };
 
+// @verifies REQ-FACT-001
+// @verifies REQ-FACT-006
+it('показывает роль и гипотезу отдельно, открывает только связанные свидетельства', async () => {
+  const { click, field, calls, reply, settle, root } = await setup();
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [facts] });
+  await settle();
+  const unknown = { segmentId: 's', basis: 'unknown', characterId: '' };
+  const row = { ...memory.facts[0], text: 'Теперь знаю.', kind: 'knowledge', knownBy: ['Говорящий'],
+    roles: { action: 'узнать' }, revealedMs: 2400, certainty: 'admission', eventTime: null,
+    knowledge: [{ person: 'Говорящий', characterId: '', sinceMs: 2400, kind: 'knowledge' }],
+    participants: { speaker: { ...unknown, basis: 'profile', characterId: 'P007', reason: 'По тембру' },
+      actor: unknown, subject: unknown, addressee: unknown },
+    frames: [{ frameId: 'f10', timeMs: 2350, segmentIds: ['s'], eventIds: [] }] };
+  await click('[data-kind=facts]');
+  reply(calls('insight')[0], { result: { ...facts, facts: [row] } });
+  await settle();
+  expect(field('app-insights article').textContent?.replace(/\s+/g, ' ')).toMatch(
+    /Признание.*Раскрыто: 00:00:02.400.*Время события: не установлено.*P007.*Гипотеза.*По тембру.*Адресат: не установлено.*узнать.*Говорящий.*с 00:00:02.400.*Кадр f10.*00:00:02.350.*Теперь знаю.*Признание/s);
+  await click('[data-kind=facts]');
+  reply(calls('insight')[1], { result: { ...facts, facts: [{ ...row, participants: {
+    ...row.participants, actor: { ...unknown, segmentId: 'foreign' },
+  } }] } });
+  await settle();
+  expect(root.textContent).toContain('Анализ не соответствует источникам');
+});
+
 // @verifies REQ-FACT-006
 // @verifies REQ-FACT-011
 it.each(['tracks', 'community'])('передаёт %s без подмены и не требует WeSpeaker для Community-1', async voiceModel => {

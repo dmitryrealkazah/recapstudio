@@ -5,7 +5,7 @@
   <p>Выбранные голоса и память используются и в вопросе к событию. Голоса — подсказка, а не установленные имена.</p>
   <label>Голоса для памяти и вопросов
     <select #voice class="voices" [disabled]="locked()" (change)="voices.set(voice.value)">
-      <option value="" [selected]="!voices()">Без голосов</option>
+      <option value="" [selected]="!voices()">Без отдельного варианта (для памяти — разметка персонажей, если есть)</option>
       @for (i of items(); track i.insightId) {
         @if (i.kind === 'speakers') {
           <option [value]="i.insightId" [selected]="voices() === i.insightId">{{ i.insightId }} · {{ voiceLabels[i.voiceModel ?? 'builtin'] }}</option>
@@ -101,8 +101,30 @@
           <article>
             <strong>{{ f.id }} · {{ kinds[f.kind] }} @if (f.important) { · Важно }</strong>
             <p>{{ f.text }}</p>
-            <small>{{ time(f.startMs) }} — {{ time(f.endMs) }} · Кому известно: {{ f.knownBy.join(', ') || 'не установлено' }}</small>
-            @for (key of roleKeys; track key) { @if (f.roles[key]) { <p>{{ roles[key] }}: {{ f.roles[key] }}</p> } }
+            <small>Свидетельство: {{ time(f.startMs) }} — {{ time(f.endMs) }}</small>
+            @if (f.participants; as people) {
+              <p>Достоверность: {{ certainty[f.certainty!] }} · Раскрыто: {{ time(f.revealedMs!) }}</p>
+              <p>Время события: @if (f.eventTime; as at) { «{{ at.text }}» · {{ at.segmentId }} } @else { не установлено }</p>
+              @for (key of participants; track key) {
+                @let p = people[key];
+                <p>{{ roles[key] }}: {{ f.roles[key] || p.characterId || 'не установлено' }}
+                  @if (f.roles[key] && p.characterId) { · {{ p.characterId }} }
+                  <small>{{ basis[p.basis] }} · {{ p.segmentId }} @if (p.replyId) { → {{ p.replyId }} }
+                    @if (p.identityId) { · {{ p.identityId }} } {{ p.reason }}</small>
+                </p>
+              }
+              <p>Действие: {{ f.roles.action || 'не установлено' }} · Состояние: {{ f.roles.state || 'не установлено' }}</p>
+              @for (k of f.knowledge; track $index) {
+                <p>{{ kinds[k.kind] }} · {{ k.person }} {{ k.characterId }} · с {{ time(k.sinceMs) }}</p>
+              } @empty { <p>Кому известно: не установлено</p> }
+              @for (frame of f.frames; track frame.frameId) {
+                <small>Кадр {{ frame.frameId }} @if (frame.timeMs !== null) { · {{ time(frame.timeMs) }} }
+                  · {{ frame.segmentIds.join(', ') }} {{ frame.eventIds.join(', ') }}</small>
+              }
+            } @else {
+              <small>Кому известно: {{ f.knownBy.join(', ') || 'не установлено' }}</small>
+              @for (key of roleKeys; track key) { @if (f.roles[key]) { <p>{{ roles[key] }}: {{ f.roles[key] }}</p> } }
+            }
             @for (id of f.segmentIds; track id) {
               @let phrase = segments().get(id)!;
               <p>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>

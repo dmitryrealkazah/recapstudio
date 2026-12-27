@@ -54,11 +54,28 @@ def _fact(**fields: object) -> Json:
 
 
 def _reply(*facts: Json) -> Json:
+    rows = [
+        {
+            "evidence": {
+                "speaker": (fact.get("segmentIds") or [""])[-1],
+                **{
+                    role: (fact.get("segmentIds") or [""])[-1]
+                    if fact["roles"].get(role)
+                    else ""
+                    for role in ("actor", "addressee", "subject")
+                },
+                "time": "",
+                "certainty": "confirmed",
+            },
+            **fact,
+        }
+        for fact in facts
+    ]
     return {
         "choices": [
             {
                 "finish_reason": "stop",
-                "message": {"content": json.dumps({"facts": facts})},
+                "message": {"content": json.dumps({"facts": rows})},
             }
         ]
     }
@@ -68,7 +85,7 @@ def _reply(*facts: Json) -> Json:
 # @verifies REQ-FACT-002
 def test_independent_sources_and_later_named_speaker() -> None:
     story, speech = _sources(33)
-    speech["segments"][31]["text"] = "Ира, это Лев."
+    speech["segments"][31]["text"] = "Ира, меня зовут Лев."
     speech["segments"][32]["text"] = "Нашёл письмо, оно у меня."
     story["events"].append(
         {"eventId": "e2", "segmentIds": ["s31", "s32"], "text": "Итог."}
@@ -100,7 +117,22 @@ def test_independent_sources_and_later_named_speaker() -> None:
         patch("backend.inference.local_api._models", return_value=["test"]),
         patch(
             "backend.inference.local_api._exchange",
-            side_effect=[_reply(_fact()), _reply(confirmed)],
+            side_effect=[
+                _reply(_fact()),
+                _reply(
+                    {
+                        **confirmed,
+                        "evidence": {
+                            "speaker": "s31",
+                            "addressee": "s31",
+                            "actor": "s31",
+                            "subject": "s32",
+                            "time": "",
+                            "certainty": "confirmed",
+                        },
+                    }
+                ),
+            ],
         ) as exchange,
     ):
         memory = generate_facts(story, speech, target, Event(), progress, speakers)
@@ -117,21 +149,27 @@ def test_independent_sources_and_later_named_speaker() -> None:
     )
     assert [call.args for call in progress.call_args_list] == [(32, 33), (33, 33)]
     early, late = memory["facts"]
-    assert early == {
-        **_fact(),
-        "id": "fact1",
-        "startMs": 0,
-        "endMs": 80,
-        "eventIds": ["e1"],
-    }
-    assert late == {
-        **confirmed,
-        "id": "fact2",
-        "startMs": 3100,
-        "endMs": 3280,
-        "eventIds": ["e2"],
-        "segmentIds": ["s31", "s32"],
-    }
+    assert (
+        early.items()
+        >= {
+            **_fact(),
+            "id": "fact1",
+            "startMs": 0,
+            "endMs": 80,
+            "eventIds": ["e1"],
+        }.items()
+    )
+    assert (
+        late.items()
+        >= {
+            **confirmed,
+            "id": "fact2",
+            "startMs": 3100,
+            "endMs": 3280,
+            "eventIds": ["e2"],
+            "segmentIds": ["s31", "s32"],
+        }.items()
+    )
     assert relevant(memory, 3100, 3200) == [early]
     roles = late["roles"]
     assert differences(roles, {**roles, "speaker": "Ира", "addressee": "Лев"}) == [
@@ -144,10 +182,10 @@ def test_independent_sources_and_later_named_speaker() -> None:
 # @verifies REQ-FACT-001
 def test_name_from_later_phrase_cannot_be_used_as_early_evidence() -> None:
     story, speech = _sources(2)
-    speech["segments"][1]["text"] = "Это Лев."
+    speech["segments"][1]["text"] = "Меня зовут Лев."
     guess = _fact(knownBy=["лев"])
     guess["roles"].update(
-        speaker="Лев", subject="лев", state="ЛЕВ уверен", action="сказал Лев"
+        speaker="Лев", subject="лев", state="ЛЕВ уверен", action="предполагать"
     )
     leaked = _fact(
         text="Лев предполагает, что письмо у него.",
@@ -239,7 +277,7 @@ def test_unknown_people_and_unsupported_case_do_not_restart_window() -> None:
         "Ира, он не видел Петра. Кто-то звонил, не установлено кто."
     )
     fact = _fact(knownBy=["кто-то", "он", "не установлено", "Пётр", "Ира"])
-    fact["roles"]["speaker"] = "Пётр"
+    fact["roles"].update(speaker="Пётр", subject="Петра", action="видел")
     with patch("backend.generation.facts.connect") as connect:
         chat = connect.return_value.__enter__.return_value.chat
         chat.return_value = _reply(fact)

@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, DialogueRow, Fact, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
+import { BRIDGE, Dialogue, DialogueRow, Fact, FactRole, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
   RunEvent, Scene, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, profile, Profiles, same } from '../models/profiles';
@@ -116,6 +116,11 @@ export class Insights {
   readonly verdict = { confirmed: 'Подтверждено', conflict: 'Противоречие', uncertain: 'Недостаточно данных',
     missing: 'Возможный пропуск' };
   readonly roles = roleNames;
+  readonly participants: FactRole[] = ['speaker', 'addressee', 'subject', 'actor'];
+  readonly basis = { direct: 'Совпадение речи и движения губ', profile: 'Гипотеза по голосовому профилю',
+    narrator: 'Возможный рассказчик', unknown: 'Личность не установлена', phrase: 'По словам в реплике',
+    reply: 'По ответу собеседника', introduction: 'По представлению в реплике' };
+  readonly certainty = { reported: 'Со слов', confirmed: 'Подтверждено', admission: 'Признание', uncertain: 'Не подтверждено' };
   readonly roleKeys = Object.keys(roleNames) as (keyof typeof roleNames)[];
   readonly models = computed(() => this.profiles.pick('blocks', 'scenes', 'threads', 'plan', 'recap'));
   private request = 0;
@@ -262,11 +267,36 @@ export class Insights {
       row.eventIds.every(id => this.events().has(id));
     switch (result.kind) {
       case 'speakers': return result.speakers.every(s => this.segments().has(s.segmentId));
-      case 'facts': return result.facts.every(valid);
+      case 'facts': return result.facts.every(f => valid(f) && this.validFact(f));
       case 'review': return !!this.source().narrativeId && result.rows.every(r =>
         valid(r) && r.sceneIds.every(id => !!this.scenes()[id - 1]));
       case 'draft': return result.scenes.every(s => s.blocks.every(b => b.eventIds.every(id => this.events().has(id))));
     }
+  }
+
+  // @requirement REQ-FACT-008
+  private validFact(f: Fact) {
+    const ids = new Set(f.segmentIds);
+    if (!ids.size || ids.size !== f.segmentIds.length || new Set(f.eventIds).size !== f.eventIds.length ||
+      f.eventIds.some(id => !this.events().get(id)?.segmentIds.some(s => ids.has(s)))) return false;
+    if (!f.participants) return true; // Память до появления привязок.
+    const sources = f.segmentIds.map(id => this.segments().get(id)!);
+    const frames = new Set(f.frames?.map(ref => ref.frameId));
+    if (f.startMs !== Math.min(...sources.map(s => s.startMs)) || f.endMs !== Math.max(...sources.map(s => s.endMs)) ||
+      f.revealedMs !== f.endMs || !f.certainty || frames.size !== f.frames?.length ||
+      !f.frames?.every(ref => (ref.segmentIds.length || ref.eventIds.length) &&
+        ref.segmentIds.every(id => ids.has(id)) && ref.eventIds.every(id => f.eventIds.includes(id) &&
+          this.events().get(id)?.frames?.some(source => source.frameId === ref.frameId && source.timeMs === ref.timeMs))) ||
+      !f.knowledge?.every(k => f.knownBy.includes(k.person) && k.sinceMs === f.endMs && k.kind === f.kind) ||
+      (f.eventTime && (!ids.has(f.eventTime.segmentId) ||
+        !this.segments().get(f.eventTime.segmentId)?.text.includes(f.eventTime.text)))) return false;
+    const people = f.participants;
+    return this.participants.every(key => {
+      const p = people[key];
+      return p && ids.has(p.segmentId) && (!p.replyId || ids.has(p.replyId)) && (!p.identityId || ids.has(p.identityId)) &&
+        (!p.frameIds || p.frameIds.every(id => f.frames?.some(ref =>
+          ref.frameId === id && ref.segmentIds.includes(p.replyId ?? p.identityId ?? p.segmentId))));
+    });
   }
 
   // @requirement REQ-FACT-007
