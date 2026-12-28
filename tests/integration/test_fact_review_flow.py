@@ -83,16 +83,409 @@ def _reply(data: Json) -> Json:
     }
 
 
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize("case", ["linked", "other_block", "unrevealed", "omitted"])
+@pytest.mark.parametrize("literal", [False, True])
+def test_quote_in_previous_scene_of_paragraph_is_not_proof_of_knowledge(
+    case: str,
+    literal: bool,
+) -> None:
+    story, speech, analysis, memory = _inputs()
+    for i, scene in enumerate(analysis["scenes"], 1):
+        scene["blocks"][0].update(throughMs=100 * i + 80, factIds=[f"f{i}"])
+    fact, other = memory["facts"]
+    fact.update(
+        kind="uncertain",
+        certainty="uncertain",
+        roles={},
+        knownBy=[],
+        text="Он открыл записку. Его сестра стала директором школы.",
+        revealedMs=380 if case == "unrevealed" else 180,
+    )
+    other["important"] = False
+    ids = [2] if case == "other_block" else [1, 2]
+    text = (
+        "Антон понял, что его сестра стала директором школы."
+        if case != "omitted"
+        else "Антон понял, что пора уйти."
+    )
+    if literal:
+        fact["text"] = "Его сестра стала директором школы."
+        if case != "omitted":
+            text = fact["text"]
+    narrative = {
+        "recap": [
+            {
+                "sceneIds": ids,
+                "blockIds": ids,
+                "throughMs": 280,
+                "factIds": [f"f{i}" for i in ids],
+                "text": text,
+            }
+        ]
+    }
+    roles = {**dict.fromkeys(_ROLES, ""), "actor": "Антон", "action": "понять"}
+    if literal:
+        roles = {
+            **dict.fromkeys(_ROLES, ""),
+            "subject": "сестра",
+            "state": "директор школы",
+        }
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": 2,
+                        "kind": "fact" if literal else "knowledge",
+                        "claim": text,
+                        "roles": roles,
+                    }
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "status": "uncertain", "refs": []}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, *possible = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert checked["status"] == "uncertain" and not checked["correction"]
+    if case == "linked":
+        assert not possible
+        assert checked["factIds"] == ["f1"] and checked["segmentIds"] == ["s1"]
+    else:
+        # Дословный повтор из другого блока виден как кандидат, но не
+        # засчитывается за упоминание в выбранном абзаце.
+        assert checked["factIds"] == (
+            ["f1"] if literal and case == "other_block" else []
+        )
+        (missing,) = possible
+        assert missing["status"] == "missing" and missing["factIds"] == ["f1"]
+        assert not missing["correction"]
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize("same_scene", [False, True])
+def test_literal_from_different_episode_remains_missing(same_scene: bool) -> None:
+    story, speech, analysis, memory = _inputs()
+    if same_scene:
+        analysis["scenes"] = [{"blocks": [s["blocks"][0] for s in analysis["scenes"]]}]
+    scene = 1 if same_scene else 2
+    text = "Анна сообщила Ивану о визите."
+    memory["facts"][0]["text"] = text
+    memory["facts"][1]["important"] = False
+    narrative = {"recap": [{"sceneIds": [scene], "blockIds": [2], "text": text}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": scene,
+                        "kind": "fact",
+                        "claim": text,
+                        "roles": _ROLES,
+                    }
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "status": "confirmed", "refs": [1]}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, missing = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert checked["status"] == "uncertain" and not checked["correction"]
+    assert missing["status"] == "missing" and missing["factIds"] == ["f1"]
+
+
+# @verifies REQ-FACT-007
+def test_short_quote_covers_only_the_mentioned_uncertain_source() -> None:
+    story, speech, analysis, memory = _inputs(1)
+    text = "Анна ушла домой."
+    source = memory["facts"][0]
+    source.update(
+        kind="uncertain",
+        certainty="uncertain",
+        text="Кто-то сказал, что Анна ушла домой, но я не видела.",
+        roles={},
+    )
+    memory["facts"].append(
+        {**source, "id": "f2", "text": "Возможно, Анна ушла на работу."}
+    )
+    roles = {**dict.fromkeys(_ROLES, ""), "actor": "Анна", "action": "уйти"}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {"n": 1, "scene": 1, "kind": "fact", "claim": text, "roles": roles}
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "status": "uncertain", "refs": []}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, missing = generate_review(
+            story,
+            speech,
+            analysis,
+            {"recap": [{"sceneIds": [1], "text": text}]},
+            memory,
+            _TARGET,
+            Event(),
+            Mock(),
+        )["rows"]
+    assert checked["status"] == "uncertain" and checked["factIds"] == ["f1"]
+    assert missing["status"] == "missing" and missing["factIds"] == ["f2"]
+    assert not checked["correction"] and not missing["correction"]
+
+
+# @verifies REQ-FACT-002
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize("split", [False, True])
+def test_one_sentence_two_topics_and_reversed_threat(split: bool) -> None:
+    story, speech, analysis, memory = _inputs(3)
+    analysis["scenes"] = [
+        {
+            "title": "Поздняя разгадка",
+            "blocks": [s["blocks"][0] for s in analysis["scenes"]],
+        }
+    ]
+    visit, departure, threat = memory["facts"]
+    warning = {**_ROLES, "action": "предупредить", "subject": "визит"}
+    visit.update(roles=warning, text="Анна предупредила Ивана о визите.")
+    departure.update(
+        roles={**warning, "addressee": "Семён", "subject": "отъезд"},
+        text="Анна предупредила Семёна об отъезде.",
+    )
+    direction = {
+        **_ROLES,
+        "speaker": "",
+        "actor": "Алла",
+        "action": "угрожать",
+        "addressee": "Оле",
+    }
+    threat.update(
+        roles=direction,
+        text="Алла угрожала Оле.",
+        participants={
+            "actor": {"basis": "phrase", "segmentId": "s3", "characterId": "P1"},
+            "addressee": {"basis": "phrase", "segmentId": "s3", "characterId": "P2"},
+        },
+    )
+    narrative = {
+        "recap": [
+            {
+                "sceneIds": [1],
+                "text": "Анна предупредила Ивана о визите, а Оля угрожала Алле.",
+            }
+        ]
+    }
+
+    def chat(body: Json) -> Json:
+        data = json.loads(body["messages"][1]["content"])
+        if "sentences" in data:
+            assert "facts" not in data and "Алла угрожала" not in str(data)
+            assert data["sentences"][0]["scenes"] == [1]
+            assert "Поздняя разгадка" not in str(data)
+            return _reply(
+                {
+                    "rows": [
+                        {
+                            "n": 1,
+                            "scene": 1,
+                            "kind": "fact",
+                            "claim": "О визите Анна предупредила Ивана.",
+                            "roles": warning,
+                        },
+                        {
+                            "n": 1,
+                            "scene": 1,
+                            "kind": "fact",
+                            "claim": "Оля угрожала Алле.",
+                            "roles": {
+                                **direction,
+                                "actor": "Оля",
+                                "speaker": "Оля",
+                                "addressee": "Алла",
+                                "subject": "Алла",
+                            },
+                        },
+                    ]
+                }
+            )
+        if split and len(data["facts"]) > 1:
+            raise ContextOverflow("Малый бюджет")
+        # Обе предварительные оценки ложные, в первом наборе лишняя ссылка.
+        rows = []
+        for n, status in enumerate(("conflict", "confirmed"), 1):
+            refs = [
+                f["n"]
+                for f in data["facts"]
+                if (f["text"] == threat["text"]) == (n == 2)
+            ]
+            rows.append(
+                {"n": n, "status": status if refs else "uncertain", "refs": refs}
+            )
+        return _reply({"rows": rows})
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        first, second, omitted = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert first["sentence"] == second["sentence"] == 1
+    assert first["status"] == "confirmed" and first["correction"] == ""
+    assert first["factIds"] == ["f1"] and first["segmentIds"] == ["s1"]
+    assert second["status"] == "conflict" and second["correction"] == threat["text"]
+    assert all(
+        v in second["reason"]
+        for v in ("Алла", "Оля", "исполнитель", "адресат", "P1", "P2")
+    )
+    assert second["segmentIds"] == ["s3"] and second["eventIds"] == ["e3"]
+    assert omitted["status"] == "missing" and omitted["factIds"] == ["f2"]
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-007
+def test_block_cut_reveal_then_knowledge_and_uncertain_omission() -> None:
+    story, speech, analysis, memory = _inputs(3)
+    memory["memoryId"] = "m"
+    blocks = [
+        dict(s["blocks"][0], throughMs=n * 100 + 80)
+        for n, s in enumerate(analysis["scenes"], 1)
+    ]
+    analysis["scenes"] = [{"title": "Секрет раскрыт", "blocks": blocks}]
+    knowledge, late, other = memory["facts"]
+    roles = {
+        **dict.fromkeys(_ROLES, ""),
+        "actor": "Анна",
+        "action": "знать",
+        "subject": "тайна",
+    }
+    knowledge.update(
+        kind="knowledge",
+        text="Анна знает тайну.",
+        roles=roles,
+        knowledge=[
+            {"person": "Анна", "kind": "knowledge", "characterId": "p1", "sinceMs": 380}
+        ],
+    )
+    late.update(
+        kind="uncertain",
+        certainty="uncertain",
+        text="Возможно, ключ пропал.",
+        revealedMs=380,
+    )
+    other.update(important=False)
+    narrative = {
+        "recap": [
+            {
+                "sceneIds": [1],
+                "blockIds": [i],
+                "memoryId": "m",
+                "throughMs": i * 100 + 80,
+                "text": knowledge["text"],
+            }
+            for i in (2, 3)
+        ]
+    }
+    seen = []
+
+    def chat(body: Json) -> Json:
+        data = json.loads(body["messages"][1]["content"])
+        if "sentences" in data:
+            assert "Секрет раскрыт" not in str(data)
+            return _reply(
+                {
+                    "rows": [
+                        {
+                            "n": i,
+                            "scene": 1,
+                            "kind": "knowledge",
+                            "claim": knowledge["text"],
+                            "roles": roles,
+                        }
+                        for i in (1, 2)
+                    ]
+                }
+            )
+        seen.append(data["facts"])
+        return _reply({"rows": [{"n": 1, "refs": [1], "status": "confirmed"}]})
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        early, now, missing = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert (
+        len(seen[0]) == 1 and not seen[0][0]["knownBy"] and not seen[0][0]["knowledge"]
+    )
+    assert seen[1][0]["knownBy"] == ["Анна"] and late["text"] in str(seen[1])
+    assert early["status"] == "uncertain" and "380" not in early["reason"]
+    assert now["status"] == "confirmed" and "380" in now["reason"]
+    assert missing["status"] == "missing" and missing["factIds"] == ["f2"]
+    assert missing["segmentIds"] == ["s2"] and missing["correction"] == ""
+    assert "Не подтверждено" in missing["reason"]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("swap", ["event", "block", "memory", "fact"])
+def test_review_rejects_foreign_source_before_requests(swap: str) -> None:
+    story, speech, analysis, memory = _inputs()
+    memory["memoryId"] = "m"
+    paragraph: Json = {
+        "sceneIds": [1],
+        "blockIds": [1],
+        "memoryId": "m",
+        "text": "Начало.",
+    }
+    if swap == "event":
+        memory["facts"][0]["eventIds"] = ["e2"]
+    elif swap == "block":
+        paragraph["blockIds"] = [2]
+    elif swap == "fact":
+        paragraph["factIds"] = ["foreign"]
+    else:
+        paragraph["memoryId"] = "foreign"
+    with (
+        patch("backend.generation.dialogue.connect") as connect,
+        pytest.raises(ValueError),
+    ):
+        generate_review(
+            story,
+            speech,
+            analysis,
+            {"recap": [paragraph]},
+            memory,
+            _TARGET,
+            Event(),
+            Mock(),
+        )
+    connect.assert_not_called()
+
+
 # @verifies REQ-FACT-007
 def test_review_checks_claims_and_joins_real_sources() -> None:
     story, speech, analysis, memory = _inputs()
+    memory["facts"][0]["text"] = "Анна сообщила Ивану."
+    darkness = {**dict.fromkeys(_ROLES, ""), "state": "стемнело", "subject": "за окном"}
     memory["facts"].extend(
         [
             {
                 **memory["facts"][0],
                 "id": "f3",
                 "text": "За окном стемнело.",
-                "roles": {},
+                "roles": darkness,
             },
             {**memory["facts"][1], "id": "f4", "important": False},
         ]
@@ -125,7 +518,7 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
                             "scene": 1,
                             "kind": "fact",
                             "claim": "Стемнело.",
-                            "roles": _ROLES,
+                            "roles": darkness,
                         },
                         {
                             "n": 2,
@@ -146,7 +539,7 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
             )
         if len(data["claims"]) == 3:
             assert [f["text"] for f in data["facts"]] == [
-                "Свидетельство 1",
+                "Анна сообщила Ивану.",
                 "За окном стемнело.",
             ]
             refs = [[1], [2], []]
@@ -177,7 +570,7 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
         (2, 1, "uncertain"),
         (0, 0, "missing"),
     ]
-    assert rows[0]["correction"] == "Свидетельство 1"
+    assert rows[0]["correction"] == "Анна сообщила Ивану."
     assert "говорящий" in rows[0]["reason"] and "адресат" in rows[0]["reason"]
     assert rows[1]["text"] == rows[0]["text"]
     for key, ref in (
@@ -192,6 +585,15 @@ def test_review_checks_claims_and_joins_real_sources() -> None:
 # @verifies REQ-FACT-007
 def test_large_review_batches_and_splits_memory_without_losing_tail() -> None:
     story, speech, analysis, memory = _inputs(578)
+    search = {
+        **dict.fromkeys(_ROLES, ""),
+        "action": "искать",
+        "actor": "герой",
+        "subject": "дом",
+    }
+    tail = "Герой вечером опять долго искал свой старый дом."
+    memory["facts"][-1].update(text=tail, roles=search)
+    seen_tail: list[list[int]] = []
     blocks = [s["blocks"][0] for s in analysis["scenes"]]
     analysis["scenes"] = [{"blocks": blocks[i * 42 : (i + 1) * 42]} for i in range(14)]
     narrative = {
@@ -222,13 +624,15 @@ def test_large_review_batches_and_splits_memory_without_losing_tail() -> None:
                             "scene": s["paragraph"],
                             "kind": "fact",
                             "claim": s["text"],
-                            "roles": _ROLES,
+                            "roles": search,
                         }
                         for s in data["sentences"]
                     ]
                 }
             )
-        refs = [f["n"] for f in data["facts"] if f["text"] == "Свидетельство 578"]
+        refs = [f["n"] for f in data["facts"] if f["text"] == tail]
+        if refs:
+            seen_tail.extend(c["sceneIds"] for c in data["claims"])
         return _reply(
             {
                 "rows": [
@@ -248,6 +652,8 @@ def test_large_review_batches_and_splits_memory_without_losing_tail() -> None:
             story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
         )["rows"]
     assert len(rows) == 126 + 577
+    assert seen_tail == [[14]] * 9
+    assert rows[125]["status"] == "confirmed"
     assert rows[125]["segmentIds"] == ["s578"]
     assert server.chat.call_count < 126
 
@@ -392,6 +798,7 @@ def test_knowledge_and_coverage_with_two_events_in_one_scene(split: bool) -> Non
     assert [(r["status"], r["factIds"]) for r in rows] == [
         ("uncertain", ["f2", "f3"]),
         ("confirmed", ["f2", "f3"]),
+        ("missing", ["f3"]),
     ]
     assert "момент" in rows[0]["reason"]
     assert "Не подтверждено: «Возможно, была и вторая кража.»" in rows[1]["reason"]
@@ -428,14 +835,14 @@ def test_literal_claim_is_not_missing_despite_model_verdict(
         checked, missing = generate_review(
             story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
         )["rows"]
-    assert checked["status"] == "uncertain" and checked["correction"] == ""
-    assert checked["factIds"] == (["f1"] if refs else [])
+    assert checked["status"] == "confirmed" and checked["correction"] == ""
+    assert checked["factIds"] == ["f1"]
     assert missing["status"] == "missing" and missing["factIds"] == ["other"]
 
 
 # @verifies REQ-FACT-007
 @pytest.mark.parametrize(
-    ("refs", "omitted"), [([2], 1), ([1, 2], 1), ([], 1), ([1], 2)]
+    ("refs", "omitted"), [([2], 1), ([1, 2], 1), ([], 1), ([1], 1)]
 )
 def test_identical_actions_in_different_scenes_are_not_one_occurrence(
     refs: list[int], omitted: int
@@ -470,7 +877,7 @@ def test_identical_actions_in_different_scenes_are_not_one_occurrence(
         checked, missing = generate_review(
             story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
         )["rows"]
-    assert checked["factIds"] == [f"f{i}" for i in refs]
+    assert checked["factIds"] == ["f2"]
     assert missing["status"] == "missing"
     assert missing["factIds"] == [f"f{omitted}"]
     assert missing["sceneIds"] == [omitted]
@@ -520,7 +927,9 @@ def test_basalt_local_reference_cannot_turn_belief_into_a_correction() -> None:
             story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
         )
     assert memory == before
-    checked, missing = review["rows"]
+    checked, *possible, missing = review["rows"]
+    assert [r["factIds"] for r in possible] == [[f"f{i}"] for i in range(1, 116)]
+    assert all(r["status"] == "missing" and not r["correction"] for r in possible)
     assert checked["status"] == "uncertain"
     assert missing["status"] == "missing"
     for row in (checked, missing):

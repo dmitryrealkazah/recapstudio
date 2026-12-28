@@ -2,26 +2,27 @@
 
 import re
 from collections.abc import Callable
-from itertools import combinations, groupby
+from itertools import groupby
 from threading import Event
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation import facts
 from backend.generation.audit_model import _NUMBER, _TEXT, _Audit, _schema
+from backend.generation.claim_comparison import ROLES as _ROLES
+from backend.generation.claim_comparison import (
+    details,
+    established,
+    evaluate,
+    in_episode,
+    local_candidates,
+)
 from backend.generation.dialogue import Json, _Budget, _check, _Stages
+from backend.generation.draft_evidence import snapshot, timeline
 from backend.generation.fact_draft import _LABELS
 from backend.generation.scenes import _object, _text
 from backend.inference.local_api import Target
 from backend.inference.server import ContextOverflow, Server
 
-_ROLES = {
-    "speaker": "говорящий",
-    "addressee": "адресат",
-    "actor": "исполнитель",
-    "subject": "предмет",
-    "action": "действие",
-    "state": "состояние",
-}
 _CLAIMS = _schema(
     {
         "n": _NUMBER,
@@ -49,24 +50,29 @@ _EXTRACT = (
 абзаца. kind — что именно утверждает текст: fact — событие, belief — убеждение,
 plan — замысел, suspicion — подозрение, knowledge — знание героя, motive — мотив,
 uncertain — неясно. Не выдавай замысел за состоявшееся действие.
-scene — номер сцены именно на момент утверждения из scenes [номер, название] его абзаца.
+scene — номер сцены именно на момент утверждения из списка номеров scenes его абзаца.
 Учитывай «сначала», «уже», «позже». Не датируй раннее знание моментом позднего признания.
-При неоднозначности scene=0. Названия нужны только для привязки, не добавляй из них фактов.
+При неоднозначности scene=0. Не дополняй claim догадками. Сохрани время и предмет действия.
 В roles укажи говорящего speaker, адресата addressee, исполнителя actor,
-предмет subject, действие action в инфинитиве и состояние state. Неизвестные роли — пустые строки."""
+предмет subject (включая тему сообщения), действие action в инфинитиве и состояние state.
+Сохрани «не» при соответствующем действии или состоянии. Для knowledge actor — кто знает.
+Не смешивай рассказчика с исполнителем и обращение с предметом. Неизвестные роли — пустые строки.
+Не дублируй исполнителя в speaker и адресата в subject. В «Вера угрожала Ире»
+actor=Вера, addressee=Ире, speaker и subject пусты. В «Вера предупредила Иру о поездке»
+speaker=Вера, addressee=Иру, subject=поездка, actor пуст. Сохраняй падеж имён из текста."""
 )
 _COMPARE = (
     _COMMON
     + """Сопоставь каждое утверждение claims с памятью facts в порядке
 раскрытия. Верни по одной строке на утверждение по порядку, n — его номер.
-refs — номера всех непосредственно относящихся фактов, не просто совпадений по теме.
+refs — номера всех кандидатов именно этого эпизода, включая расхождения и сомнения.
+Различай предметы сообщений, даже если действие совпадает. status — предварительная оценка.
 confirmed — всё доказано, conflict — прямое противоречие для одного действия,
 uncertain — иначе (если свидетельств нет, refs пуст). Не путай адресата с говорящим,
 план с действием, подозрение с фактом. Учитывай kind и knownBy, не переноси позднее
 знание назад. Разные имена одного героя или отсутствие роли не доказывают конфликт.
 Убеждение или замысел подтверждают только утверждение об убеждении или замысле.
-При conflict в refs укажи одно установленное свидетельство kind=fact, которое прямо
-противоречит утверждению. Если такого нет, верни uncertain с относящимися ссылками."""
+Не скрывай свидетельства, противоречащие предварительной оценке."""
 )
 
 
@@ -79,6 +85,11 @@ def _sentences(narrative: Json) -> list[Json]:
         for n, text in enumerate(pieces, 1):
             result.append(
                 {
+                    **{
+                        k: passage[k]
+                        for k in ("throughMs", "blockIds", "memoryId", "factIds")
+                        if k in passage
+                    },
                     "paragraph": p,
                     "sentence": n,
                     "text": text,
@@ -90,16 +101,14 @@ def _sentences(narrative: Json) -> list[Json]:
     return result
 
 
-def _extract(
-    audit: _Audit, part: list[Json], retry: str, titles: dict[int, str]
-) -> list[Json]:
+def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
     data = {
         "sentences": [
             {
                 "n": i,
                 "paragraph": s["paragraph"],
                 "text": s["text"],
-                "scenes": [[k, titles[k]] for k in s["sceneIds"]],
+                "scenes": s["sceneIds"],
             }
             for i, s in enumerate(part, 1)
         ]
@@ -143,15 +152,7 @@ def _extract(
     return result
 
 
-def _disputed(sources: list[Json]) -> bool:
-    established = [s for s in sources if s["kind"] == "fact"]
-    return any(
-        facts.differences(a["roles"], b["roles"])
-        for a, b in combinations(established, 2)
-    )
-
-
-def _match(claim: Json, row: Json, pool: list[Json]) -> Json:
+def _references(row: Json, pool: list[Json]) -> list[Json]:
     refs, status = row["refs"], row["status"]
     if (
         row.keys() != {"n", "status", "refs"}
@@ -162,85 +163,50 @@ def _match(claim: Json, row: Json, pool: list[Json]) -> Json:
         or (not refs and status != "uncertain")
     ):
         raise ValueError
-    selected = [pool[i - 1] for i in sorted(refs)]
-    # Модель выбирает ссылки, но не пишет обоснование и исправление.
-    # Локальные номера запроса не должны попадать в отчёт.
-    support = [
-        f
-        for f in selected
-        if f["kind"] != "uncertain" and f["kind"] in ("fact", claim["kind"])
-    ]
-    differences: list[str] = []
-    conflicts: list[Json] = []
-    for fact in selected:
-        # Неподтверждённая деталь в соседнем источнике не опровергает
-        # установленный факт, независимо от разбиения контекста.
-        if support and fact not in support:
-            continue
-        delta = facts.differences(fact["roles"], claim["roles"])
-        if delta:
-            differences.extend(
-                f"{_ROLES[d['role']]}: в памяти «{d['expected']}», в тексте «{d['actual']}»"
-                for d in delta
-            )
-            if fact["kind"] == "fact" and claim["kind"] == "fact":
-                conflicts.append(fact)
-    identical = any(
-        _text(f["text"]).casefold() == _text(claim["claim"]).casefold() for f in support
+    return [pool[i - 1] for i in sorted(refs)]
+
+
+def _match(claim: Json, row: Json, pool: list[Json]) -> Json:
+    selected = _references(row, pool)
+    # Дословное упоминание не теряем даже при пустом списке модели. При
+    # повторах выбираем эпизод по сцене и блоку, а не по номеру ответа.
+    literal = claim.get("claim", "").strip().casefold()
+    same = [f for f in pool if literal and _text(f["text"]).casefold() == literal]
+    if same:
+        if len(same) > 1 and claim.get("sceneIds") and not claim.get("ambiguous"):
+            selected = [f for f in selected if f not in same]
+            here = [
+                f for f in same if set(f["sceneIds"]).intersection(claim["sceneIds"])
+            ]
+            same = here or same
+            if "blockIds" in claim:
+                events = claim["limits"][claim["sceneIds"][0]][1]
+                local = [
+                    f
+                    for f in same
+                    if set(f["eventIds"]).intersection(events)
+                    or f["id"] in claim.get("factIds", [])
+                ]
+                same = local or same
+        selected.extend(f for f in same if f not in selected)
+    selected.extend(
+        f for f in local_candidates(claim, pool) if f not in selected and f not in same
     )
-    if identical:
-        conflicts.clear()
-    elif (
-        not conflicts
-        and status == "conflict"
-        and len(selected) == 1
-        and selected[0]["kind"] == "fact"
-        and claim["kind"] == "fact"
-    ):
-        conflicts = selected
-    disputed = _disputed(selected)
-    if disputed or claim.get("ambiguous"):
-        status = "uncertain"
-        reason = (
-            "Свидетельства расходятся."
-            if disputed
-            else "Не удалось установить момент утверждения."
-        )
-    elif conflicts:
-        status = "conflict"
-        reason = "Прямое расхождение с установленным фактом."
-    elif (
-        status == "confirmed"
-        and support
-        and not differences
-        and claim["kind"] != "uncertain"
-    ):
-        reason = "Утверждение подтверждается источником."
-    else:
-        status = "uncertain"
-        reason = (
-            "Недостаточно доказательств. Требуется проверка."
-            if selected
-            else "Подходящих свидетельств не найдено."
-        )
-    if differences and not identical:
-        reason += " Различаются роли или состояния: " + "; ".join(differences) + "."
-    return {
-        "status": status,
-        "reason": reason,
-        "correction": conflicts[0]["text"] if status == "conflict" else "",
-        "sources": selected,
-        "disputed": disputed,
-        "covered": (conflicts or support) if status != "uncertain" else [],
-    }
+    return evaluate(claim, selected)
 
 
-def _compare(
+def _candidates(
     audit: _Audit, part: list[Json], pool: list[Json], retry: str
 ) -> list[Json]:
     data = {
         "claims": [
-            {"n": i, "claim": c["claim"], "kind": c["kind"], "roles": c["roles"]}
+            {
+                "n": i,
+                "claim": c["claim"],
+                "kind": c["kind"],
+                "roles": c["roles"],
+                "sceneIds": c.get("sceneIds", []),
+            }
             for i, c in enumerate(part, 1)
         ],
         "facts": [
@@ -248,7 +214,19 @@ def _compare(
                 "n": i,
                 **{
                     k: f[k]
-                    for k in ("text", "kind", "knownBy", "roles", "startMs", "endMs")
+                    for k in (
+                        "text",
+                        "kind",
+                        "knownBy",
+                        "roles",
+                        "startMs",
+                        "endMs",
+                        "sceneIds",
+                        "certainty",
+                        "revealedMs",
+                        "knowledge",
+                    )
+                    if k in f
                 },
             }
             for i, f in enumerate(pool, 1)
@@ -261,39 +239,36 @@ def _compare(
         mid = len(pool) // 2
         if not mid:
             raise
-        left = _compare(audit, part, pool[:mid], retry)
-        right = _compare(audit, part, pool[mid:], retry)
-        return [_combine(a, b) for a, b in zip(left, right, strict=True)]
+        left = _candidates(audit, part, pool[:mid], retry)
+        right = _candidates(audit, part, pool[mid:], retry)
+        return [
+            {
+                "n": a["n"],
+                "refs": a["refs"] + [i + mid for i in b["refs"]],
+                "status": "uncertain",
+            }
+            for a, b in zip(left, right, strict=True)
+        ]
     if len(rows) != len(part) or any(
         type(r["n"]) is not int or r["n"] != i for i, r in enumerate(rows, 1)
     ):
         raise ValueError
-    return [_match(c, r, pool) for c, r in zip(part, rows, strict=True)]
+    for r in rows:
+        _references(r, pool)
+    return rows
 
 
-def _combine(a: Json, b: Json) -> Json:
-    if not a["sources"] or not b["sources"]:
-        return a if a["sources"] else b
-    sources = a["sources"] + b["sources"]
-    decisive = {a["status"], b["status"]} - {"uncertain"}
-    disputed = a["disputed"] or b["disputed"] or len(decisive) > 1 or _disputed(sources)
-    status = next(iter(decisive)) if decisive and not disputed else "uncertain"
-    return {
-        "status": status,
-        "reason": "Свидетельства расходятся."
-        if disputed
-        else next(m["reason"] for m in (a, b) if m["status"] == status),
-        "correction": (a["correction"] or b["correction"])
-        if status == "conflict"
-        else "",
-        "sources": sources,
-        "disputed": disputed,
-        "covered": [] if disputed else a["covered"] + b["covered"],
-    }
+def _compare(
+    audit: _Audit, part: list[Json], pool: list[Json], retry: str
+) -> list[Json]:
+    if not pool:
+        return [evaluate(c, []) for c in part]
+    candidates = _candidates(audit, part, pool, retry)
+    return [_match(c, refs, pool) for c, refs in zip(part, candidates, strict=True)]
 
 
 def _sources(
-    story: Dialogue, speech: Transcript, analysis: Json, memory: Json
+    story: Dialogue, speech: Transcript, analysis: Json, memory: Json, stop: Event
 ) -> list[Json]:
     scenes = {
         key: i
@@ -301,16 +276,22 @@ def _sources(
         for b in s["blocks"]
         for key in b["eventIds"]
     }
-    segments = {s["segmentId"] for s in speech["segments"]}
-    events = {e["eventId"] for e in story["events"]}
-    if story["transcriptId"] != speech["transcriptId"] or events != scenes.keys():
+    if {e["eventId"] for e in story["events"]} != scenes.keys():
         raise ValueError("Источники проверки не совпадают.")
+    # Те же проверки ссылок и запрет раскрытия общей фразы, что в варианте T111.
+    windows = timeline(
+        story, speech, memory, memory.get("memoryId", story["dialogueId"]), stop
+    )
+    available: dict[str, int] = {}
+    for window in windows:
+        for item in window:
+            for fact in item["facts"]:
+                available.setdefault(fact["id"], item["timeMs"])
     result = []
     for f in memory["facts"]:
+        _check(stop)
         ids = set(f["segmentIds"])
         linked = set(f["eventIds"])
-        if not ids <= segments or not linked <= events:
-            raise ValueError("Нет источника факта.")
         event_ids = [
             e["eventId"]
             for e in story["events"]
@@ -319,14 +300,17 @@ def _sources(
         result.append(
             {
                 **f,
+                "availableMs": available[f["id"]],
                 "eventIds": event_ids,
                 "sceneIds": sorted({scenes[k] for k in event_ids}),
             }
         )
-    return sorted(result, key=lambda f: f["endMs"])
+    return sorted(result, key=lambda f: f["availableMs"])
 
 
-def _deadlines(story: Dialogue, speech: Transcript, analysis: Json) -> dict[int, int]:
+def _blocks(
+    story: Dialogue, speech: Transcript, analysis: Json
+) -> list[tuple[int, Json]]:
     ends = {s["segmentId"]: s["endMs"] for s in speech["segments"]}
     times = {
         e["eventId"]: max(
@@ -336,10 +320,63 @@ def _deadlines(story: Dialogue, speech: Transcript, analysis: Json) -> dict[int,
         )
         for e in story["events"]
     }
-    return {
-        i: max(times[key] for b in scene["blocks"] for key in b["eventIds"])
-        for i, scene in enumerate(analysis["scenes"], 1)
+    blocks = []
+    for i, scene in enumerate(analysis["scenes"], 1):
+        prefix = 0
+        for block in scene["blocks"]:
+            prefix = max([prefix, *(times[k] for k in block["eventIds"])])
+            end = block.get("throughMs", prefix)
+            blocks.append((i, {**block, "throughMs": end}))
+    return blocks
+
+
+# @requirement REQ-FACT-003
+def _scope(
+    sentence: Json, analysis: Json, memory: Json, blocks: list[tuple[int, Json]]
+) -> None:
+    scenes = sentence["sceneIds"]
+    if not scenes or any(
+        type(i) is not int or not 1 <= i <= len(analysis["scenes"]) for i in scenes
+    ):
+        raise ValueError("Нет сцены абзаца.")
+    ids = sentence.get(
+        "blockIds", [i for i, (n, _) in enumerate(blocks, 1) if n in scenes]
+    )
+    if (
+        not ids
+        or any(type(i) is not int or not 1 <= i <= len(blocks) for i in ids)
+        or ids != sorted(set(ids))
+        or {blocks[i - 1][0] for i in ids} != set(scenes)
+    ):
+        raise ValueError("Нет блока абзаца.")
+    selected = [blocks[i - 1] for i in ids]
+    versions = {
+        s["memoryId"]
+        for s in (memory, analysis, sentence, *(b for _, b in selected))
+        if "memoryId" in s
     }
+    if len(versions) > 1 or not set(sentence.get("factIds", [])) <= {
+        f["id"] for f in memory["facts"]
+    }:
+        raise ValueError("Абзац относится к другой памяти.")
+    if (
+        "factIds" in sentence
+        and all("factIds" in b for _, b in selected)
+        and sentence["factIds"]
+        != list(dict.fromkeys(k for _, b in selected for k in b["factIds"]))
+    ):
+        raise ValueError("Факты абзаца не соответствуют блокам.")
+    through = sentence.get("throughMs", selected[-1][1]["throughMs"])
+    if type(through) is not int or through < 0:
+        raise ValueError("Нет времени абзаца.")
+    sentence["limits"] = {}
+    sentence["scopeFacts"] = {}
+    for n in scenes:
+        rows = [b for i, b in selected if i == n]
+        end = min(through, rows[-1]["throughMs"])
+        events = [key for b in rows for key in b["eventIds"]]
+        sentence["limits"][n] = (end, tuple(events))
+        sentence["scopeFacts"][n] = {k for b in rows for k in b.get("factIds", [])}
 
 
 def _coverage(claim: Json, match: Json, literal: list[Json]) -> set[str]:
@@ -348,7 +385,17 @@ def _coverage(claim: Json, match: Json, literal: list[Json]) -> set[str]:
         return covered
     # Одинаковая формулировка не означает одно и то же событие. Даже если
     # разные порции модели подтвердили оба повтора, засчитываем только один.
+    # Сохраняем и уже проверенное упоминание неопределённой цитаты
+    # из соседней сцены абзаца, не превращая его в подтверждение.
+    # Дословность сама по себе не переносит событие из другого эпизода.
+    prior = {
+        f["id"]
+        for f in literal
+        if f["id"] in covered
+        and (claim["kind"] == "knowledge" or f["kind"] == "uncertain")
+    }
     covered.difference_update(f["id"] for f in literal)
+    literal = [f for f in literal if in_episode(claim, f) or f["id"] in prior]
     if len(literal) > 1:
         refs = {f["id"] for f in match["sources"]}
         literal = [f for f in literal if f["id"] in refs] or literal
@@ -392,13 +439,18 @@ def generate_review(
 ) -> Json:
     _check(stop)
     sentences = _sentences(narrative)
-    pool = _sources(story, speech, analysis, memory)
-    deadlines = _deadlines(story, speech, analysis)
-    titles = {i: s.get("title", "") for i, s in enumerate(analysis["scenes"], 1)}
+    if len(
+        {
+            s["memoryId"]
+            for s in (memory, narrative, analysis, *sentences)
+            if "memoryId" in s
+        }
+    ) > 1 or ("facts" in narrative and narrative["facts"] != memory["facts"]):
+        raise ValueError("Пересказ относится к другой памяти.")
+    pool = _sources(story, speech, analysis, memory, stop)
+    blocks = _blocks(story, speech, analysis)
     for sentence in sentences:
-        scenes = sentence["sceneIds"]
-        if not scenes or any(type(i) is not int or i not in deadlines for i in scenes):
-            raise ValueError("Нет сцены абзаца.")
+        _scope(sentence, analysis, memory, blocks)
     total = 2 * len(sentences)
     progress(0, total)
     budget = _Budget(target)
@@ -408,26 +460,31 @@ def generate_review(
     with _Stages(stop, Server) as stages:
         audit = _Audit(stages.use(budget), budget, stop)
         for n, batch in audit.batches(
-            sentences, 4, lambda _, part, retry: _extract(audit, part, retry, titles)
+            sentences, 4, lambda _, part, retry: _extract(audit, part, retry)
         ):
             claims.extend(batch)
             progress(n, total)
         done = 0
-        for scene, group in groupby(claims, key=lambda c: c["sceneIds"][0]):
+
+        def scope(c: Json) -> tuple[int, int, tuple[str, ...]]:
+            scene = c["sceneIds"][0]
+            end, events = c["limits"][scene]
+            return scene, end, events
+
+        for (scene, end_ms, events), group in groupby(claims, key=scope):
             items = list(group)
             # Извлечение устанавливает сцену, но не событие внутри неё.
             # Ссылки оставляем для проверки, а момент знания не угадываем
             # по последней реплике. Дополнительных запросов на события нет.
-            blocks = analysis["scenes"][scene - 1]["blocks"]
-            if sum(len(b["eventIds"]) for b in blocks) > 1:
+            if len(events) > 1:
                 for item in items:
                     if item["kind"] == "knowledge":
                         item["ambiguous"] = True
-            end_ms = deadlines[scene]
             local = [
-                f
+                snapshot(f, end_ms)
                 for f in facts.relevant({"facts": pool}, 0, end_ms)
-                if not f["sceneIds"] or min(f["sceneIds"]) <= scene
+                if f["availableMs"] <= end_ms
+                and (not f["sceneIds"] or max(f["sceneIds"]) <= scene)
             ]
             literal: dict[str, list[Json]] = {}
             for fact in local:
@@ -449,7 +506,14 @@ def generate_review(
             progress(len(sentences) + done * len(sentences) // len(claims), total)
     for fact in pool:
         _check(stop)
-        if fact["important"] and fact["kind"] != "uncertain" and fact["id"] not in used:
+        if fact["important"] and fact["id"] not in used:
+            reason = (
+                "Возможный пропуск в пересказе."
+                if established(fact)
+                else "Возможный пропуск свидетельства, а не установленного факта."
+            )
+            if values := details(fact, {"roles": {}}):
+                reason += f" Память / текст: {values}."
             rows.append(
                 _report(
                     {
@@ -461,8 +525,8 @@ def generate_review(
                     },
                     {
                         "status": "missing",
-                        "reason": "Возможный пропуск в пересказе.",
-                        "correction": fact["text"] if fact["kind"] == "fact" else "",
+                        "reason": reason,
+                        "correction": fact["text"] if established(fact) else "",
                         "sources": [fact],
                     },
                 )

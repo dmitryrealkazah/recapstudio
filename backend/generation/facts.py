@@ -70,6 +70,38 @@ def _known(value: str) -> bool:
     )
 
 
+def _addressed(name: str, recipient: str) -> bool:
+    """Дательный падеж только для встречной проверки направления, не поиск по основе."""
+    if name == recipient:
+        return True
+    if not re.fullmatch("[а-я]{3,}", name):
+        return False
+    if name.endswith("ия"):
+        return recipient == name[:-1] + "и"
+    if name.endswith(("а", "я")):
+        return recipient == name[:-1] + "е"
+    if name.endswith(("й", "ь")):
+        return recipient == name[:-1] + "ю"
+    return bool(re.search("[бвгджзклмнпрстфхцчшщ]$", name)) and recipient == name + "у"
+
+
+def _reversed(left: dict[str, str], right: dict[str, str], role: str) -> bool:
+    for source in ("actor", "speaker"):
+        if role not in (source, "addressee"):
+            continue
+        a, b = left[source], right[source]
+        x, y = left["addressee"], right["addressee"]
+        if (
+            all(_known(v) for v in (a, b, x, y))
+            and _addressed(a, y)
+            and _addressed(b, x)
+            and not _addressed(a, x)
+            and not _addressed(b, y)
+        ):
+            return True
+    return False
+
+
 # @requirement REQ-FACT-002
 def differences(expected: Json, actual: Json) -> list[Json]:
     """Не считаем новое обозначение лица доказательством смены участника."""
@@ -77,9 +109,24 @@ def differences(expected: Json, actual: Json) -> list[Json]:
         {key: _norm(roles.get(key) or "") for key in _ROLES}
         for roles in (expected, actual)
     ]
-    if not _known(left["action"]) or left["action"] != right["action"]:
+    a, b = (r["action"].removeprefix("не ") for r in (left, right))
+    if a != b or (not _known(a) and not (left["state"] and right["state"])):
         return []
-    changed = []
+    # Отрицание относится к конкретному направлению действия: A угрожал B
+    # и B не угрожал A совместимы. Не восстанавливаем участников отрицания.
+    if any(r["action"].startswith("не ") for r in (left, right)) and any(
+        left[k] != right[k] for k in _PEOPLE
+    ):
+        return []
+    changed: list[Json] = []
+    if left["action"] != right["action"]:
+        changed.append(
+            {
+                "role": "action",
+                "expected": expected["action"],
+                "actual": actual["action"],
+            }
+        )
     for role in (*_PEOPLE, "state"):
         a, b = left[role], right[role]
         if a == b or not (_known(a) and _known(b)):
@@ -101,9 +148,14 @@ def differences(expected: Json, actual: Json) -> list[Json]:
             # а не просто совпадение с его именем. Исключение: в свидетельстве
             # разделены адресат и тот, о ком ему сообщают (в пересказе адресат
             # может вообще не упоминаться).
-            swapped = any(left[other] == b and right[other] == a for other in _PEOPLE)
+            swapped = _reversed(left, right, role) or any(
+                left[other] == b and right[other] == a
+                for other in _PEOPLE
+                if "addressee" not in (role, other) or "subject" in (role, other)
+            )
             confused = role == "subject" and (
-                left["addressee"] == b or right["addressee"] == a
+                (left["addressee"] == b and not right["addressee"])
+                or (right["addressee"] == a and not left["addressee"])
             )
             if not swapped and not confused:
                 continue
@@ -122,7 +174,7 @@ def relevant(memory: Json, start_ms: int, end_ms: int) -> list[Json]:
     return [
         fact
         for fact in memory["facts"]
-        if start_ms < end_ms and fact["endMs"] <= end_ms
+        if start_ms < end_ms and max(fact["endMs"], fact.get("revealedMs", 0)) <= end_ms
     ]
 
 
