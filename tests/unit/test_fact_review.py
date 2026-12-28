@@ -8,6 +8,70 @@ from backend.generation.facts import differences
 from backend.inference.server import ContextOverflow
 
 
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    ("word", "basis", "claim_text", "expected"),
+    [
+        ("Анну", "phrase", "ПЕТР предупредил Анну о визите!", "confirmed"),
+        ("Анну", "phrase", "Пётр предупредил Анну о визите?", "uncertain"),
+        ("Анну", "phrase", "Пётр не предупредил Анну о визите", "uncertain"),
+        ("Анну", "profile", "Пётр предупредил Анну о визите", "uncertain"),
+        ("Аню", "phrase", "Пётр предупредил Анну о визите", "uncertain"),
+        ("Аллу", "phrase", "Пётр предупредил Анну о визите", "uncertain"),
+        ("Анну", "phrase", "О визите Пётр предупредил Анну", "uncertain"),
+    ],
+)
+def test_recipient_case_is_only_for_literal_established_message(
+    word: str, basis: str, claim_text: str, expected: str
+) -> None:
+    roles = {
+        "speaker": "Пётр",
+        "addressee": "Анна",
+        "action": "предупредить",
+        "subject": "визит",
+    }
+    fact = {
+        "text": "Пётр предупредил Анну о визите.",
+        "kind": "fact",
+        "certainty": "confirmed",
+        "roles": roles,
+        "participants": {
+            "addressee": {"basis": basis, "characterId": "p1", "quote": "Анну"}
+        },
+    }
+    claim = {"claim": claim_text, "kind": "fact", "roles": {**roles, "addressee": word}}
+    result = _match(claim, {"n": 1, "refs": [1], "status": "confirmed"}, [fact])
+    assert result["status"] == expected and not result["correction"]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize(
+    "text", ["Максим узнал об обмане.", "Максим узнал, что его обманули."]
+)
+def test_reported_discovery_needs_knowledge_not_suspicion(text: str) -> None:
+    roles = {
+        "actor": "Максим",
+        "speaker": "",
+        "addressee": "",
+        "action": "узнать",
+        "subject": "обман",
+        "state": "",
+    }
+    audit = Mock()
+    audit.ask.return_value = [
+        {"n": 1, "scene": 1, "kind": "fact", "claim": text[:-1], "roles": roles}
+    ]
+    sentences = _sentences({"recap": [{"sceneIds": [1], "text": text}]})
+    (claim,) = _extract(audit, sentences, "")
+    assert claim["kind"] == "knowledge" and claim["claim"] == text[:-1]
+    source = {"text": text, "roles": roles, "knownBy": ["Максим"], "kind": "suspicion"}
+    vote = {"n": 1, "refs": [1], "status": "confirmed"}
+    assert _match(claim, vote, [source])["status"] == "uncertain"
+    assert (
+        _match(claim, vote, [{**source, "kind": "knowledge"}])["status"] == "confirmed"
+    )
+
+
 # @verifies REQ-FACT-007
 def test_incomplete_or_duplicate_extraction_is_rejected() -> None:
     sentences = _sentences(

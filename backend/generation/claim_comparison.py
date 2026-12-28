@@ -26,6 +26,40 @@ def established(fact: Json) -> bool:
     )
 
 
+def literal_key(text: str) -> str:
+    """Вопросительный знак и слова отрицания остаются частью утверждения."""
+    return " ".join(text.casefold().replace("ё", "е").split()).rstrip(".!…,;: ")
+
+
+def _recipient_case(a: str, b: str, text: str, fact: Json) -> bool:
+    # Только при дословном совпадении: в одной роли именительный,
+    # в другой — винительный из самого сообщения. Не ищем имена по основе.
+    people = fact.get("participants", {})
+    recipient = people.get("addressee", {})
+    if recipient.get("characterId") and any(
+        p.get("characterId") == recipient["characterId"]
+        for role, p in people.items()
+        if role != "addressee"
+    ):
+        return False
+    if recipient.get("quote") and _norm(recipient["quote"]) not in (a, b):
+        return False
+    words = text.split()
+    for name, form in ((a, b), (b, a)):
+        if (
+            not re.fullmatch("[а-я]{3,}", name)
+            or name in words
+            or words.count(form) != 1
+        ):
+            continue
+        if name.endswith(("а", "я")):
+            return form == name[:-1] + ("у" if name.endswith("а") else "ю")
+        if name.endswith(("й", "ь")):
+            return form == name[:-1] + "я"
+        return bool(re.search("[бвгджзклмнпрстфхцчшщ]$", name)) and form == name + "а"
+    return False
+
+
 def _values(row: Json) -> dict[str, str]:
     return {k: _norm(row["roles"].get(k) or "") for k in ROLES}
 
@@ -136,6 +170,8 @@ def _mention_scope(claim: Json, fact: Json) -> bool:
 
 def _quote_size(claim: Json, fact: Json) -> int:
     if fact["kind"] != "uncertain" or not _mention_scope(claim, fact):
+        return 0
+    if "?" in claim.get("claim", "") or "?" in fact.get("text", ""):
         return 0
     text = _norm(claim.get("claim", "")).split()
     source = _norm(fact.get("text", "")).split()
@@ -300,8 +336,12 @@ def _unclear_identity(fact: Json, roles: set[str], delta: set[str]) -> bool:
 def _judge(claim: Json, fact: Json) -> tuple[str, str]:
     a, b = _pair(fact, claim)
     text = _norm(claim.get("claim", ""))
-    literal = bool(text) and text == _norm(fact.get("text", ""))
+    literal = bool(text) and literal_key(claim["claim"]) == literal_key(
+        fact.get("text", "")
+    )
     kind = claim["kind"]
+    if "?" in claim.get("claim", "") or "?" in fact.get("text", ""):
+        return "uncertain", "Вопрос не устанавливает факт."
     if (
         kind == "uncertain"
         or fact["kind"] == "uncertain"
@@ -339,7 +379,17 @@ def _judge(claim: Json, fact: Json) -> tuple[str, str]:
         literal
         and not delta
         and not any(
-            b[k] and a[k] != b[k] and not (k == "subject" and duplicate_subject)
+            b[k]
+            and a[k] != b[k]
+            and not (k == "subject" and duplicate_subject)
+            and not (
+                k == "addressee"
+                and kind == "fact"
+                and established(fact)
+                and a["action"] == b["action"]
+                and all(a[role] == b[role] for role in ("speaker", "actor"))
+                and _recipient_case(a[k], b[k], text, fact)
+            )
             for k in ROLES
         )
     ):
@@ -399,7 +449,7 @@ def evaluate(claim: Json, selected: list[Json]) -> Json:
             f
             for f in selected
             if _quote_size(claim, f)
-            or _norm(f.get("text", "")) == _norm(claim.get("claim", ""))
+            or literal_key(f.get("text", "")) == literal_key(claim.get("claim", ""))
             or not _values(f)["subject"]
             or _values(f)["subject"] == roles["subject"]
             or any(
@@ -418,6 +468,8 @@ def evaluate(claim: Json, selected: list[Json]) -> Json:
         elif (
             fact["kind"] == "uncertain"
             and in_episode(claim, fact)
+            and "?" not in claim.get("claim", "")
+            and "?" not in fact.get("text", "")
             and _values(fact) == roles
             and ("не" in _norm(fact["text"]).split())
             == ("не" in _norm(claim["claim"]).split())

@@ -83,6 +83,251 @@ def _reply(data: Json) -> Json:
     }
 
 
+# @verifies REQ-FACT-002
+# @verifies REQ-FACT-007
+def test_basalt_literal_warnings_with_inflected_recipients() -> None:
+    story, speech, analysis, memory = _inputs()
+    analysis["scenes"] = [{"blocks": [s["blocks"][0] for s in analysis["scenes"]]}]
+    extracted = []
+    for n, (name, form, topic, message) in enumerate(
+        (
+            ("Анна", "Анну", "визит", "Пётр предупредил Анну о визите."),
+            ("Виктор", "Виктора", "отъезд", "Пётр предупредил Виктора об отъезде."),
+        ),
+        1,
+    ):
+        roles = {
+            **_ROLES,
+            "speaker": "Пётр",
+            "addressee": name,
+            "action": "предупредить",
+            "subject": topic,
+        }
+        memory["facts"][n - 1].update(text=message, roles=roles, certainty="confirmed")
+        extracted.append(
+            {
+                "n": n,
+                "scene": 1,
+                "kind": "fact",
+                "claim": message[:-1],
+                "roles": {**roles, "addressee": form},
+            }
+        )
+    narrative = {
+        "recap": [
+            {"sceneIds": [1], "text": " ".join(f["text"] for f in memory["facts"])}
+        ]
+    }
+    server = Mock()
+    server.chat.side_effect = [
+        _reply({"rows": extracted}),
+        _reply({"rows": [{"n": n, "refs": [], "status": "uncertain"} for n in (1, 2)]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        rows = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert [(r["status"], r["factIds"], r["correction"]) for r in rows] == [
+        ("confirmed", ["f1"], ""),
+        ("confirmed", ["f2"], ""),
+    ]
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    ("sentence", "missing"),
+    [
+        ("Пётр предупредил Анну о визите.", False),
+        ("Пётр предупредил Анну о визите?", True),
+        ("Пётр не предупредил Анну о визите.", True),
+    ],
+)
+def test_literal_coverage_keeps_polarity_and_question(
+    sentence: str, missing: bool
+) -> None:
+    story, speech, analysis, memory = _inputs(1)
+    roles = {
+        **_ROLES,
+        "speaker": "Пётр",
+        "addressee": "Анна",
+        "action": "предупредить",
+        "subject": "визит",
+    }
+    # Слабая привязка оставляет даже дословную цитату без подтверждения.
+    memory["facts"][0].update(text="Пётр предупредил Анну о визите.", roles=roles)
+    if not missing:
+        memory["facts"][0]["participants"] = {
+            "speaker": {"basis": "profile", "segmentId": "s1"}
+        }
+    narrative = {"recap": [{"sceneIds": [1], "text": sentence}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": 1,
+                        "kind": "fact",
+                        "claim": "ПЕТР предупредил Анну о визите",
+                        "roles": {**roles, "addressee": "Анну"},
+                    }
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "refs": [1], "status": "confirmed"}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        checked, *possible = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert checked["status"] == "uncertain" and not checked["correction"]
+    assert [r["status"] for r in possible] == (["missing"] if missing else [])
+
+
+# @verifies REQ-FACT-002
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    ("sentence", "statement"),
+    [
+        (
+            "Пётр не предупредил Анну о визите, а Виктор уехал.",
+            "Пётр предупредил Анну о визите",
+        ),
+        (
+            "Виктор уехал, а Пётр предупредил Анну о визите?",
+            "Пётр предупредил Анну о визите",
+        ),
+        (
+            "Неясно, предупредил ли Пётр Анну о визите, а Виктор уехал.",
+            "Предупредил Пётр Анну о визите",
+        ),
+        (
+            "Неясно, предупредил ли Пётр Анну о визите, а Виктор уехал.",
+            "Пётр предупредил Анну о визите",
+        ),
+        (
+            "Пётр не предупредил Анну о визите или Пётр предупредил Анну о визите, а Виктор уехал.",
+            "Пётр предупредил Анну о визите",
+        ),
+    ],
+)
+def test_lost_marker_only_invalidates_the_affected_claim(
+    sentence: str, statement: str
+) -> None:
+    story, speech, analysis, memory = _inputs()
+    analysis["scenes"] = [{"blocks": [s["blocks"][0] for s in analysis["scenes"]]}]
+    warning = {
+        **_ROLES,
+        "speaker": "Пётр",
+        "addressee": "Анна",
+        "action": "предупредить",
+        "subject": "визит",
+    }
+    departure = {**dict.fromkeys(_ROLES, ""), "actor": "Виктор", "action": "уехать"}
+    memory["facts"][0].update(
+        text=statement + ".", roles=warning, certainty="confirmed"
+    )
+    memory["facts"][1].update(
+        text="Виктор уехал.", roles=departure, certainty="confirmed"
+    )
+    narrative = {"recap": [{"sceneIds": [1], "text": sentence}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": 1,
+                        "kind": "fact",
+                        "claim": statement,
+                        "roles": {**warning, "addressee": "Анну"},
+                    },
+                    {
+                        "n": 1,
+                        "scene": 1,
+                        "kind": "fact",
+                        "claim": "Виктор уехал",
+                        "roles": departure,
+                    },
+                ]
+            }
+        ),
+        _reply(
+            {"rows": [{"n": i, "refs": [i], "status": "confirmed"} for i in (1, 2)]}
+        ),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        first, second, missing = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert first["status"] == "uncertain" and not first["correction"]
+    assert "отрицание или вопрос" in first["reason"]
+    assert second["status"] == "confirmed" and second["factIds"] == ["f2"]
+    assert missing["status"] == "missing" and missing["factIds"] == ["f1"]
+
+
+# @verifies REQ-FACT-007
+def test_single_sentence_schema_and_retry_keep_one_number_for_both_claims() -> None:
+    story, speech, analysis, memory = _inputs(22)
+    for f in memory["facts"]:
+        f["important"] = False
+    narrative = {
+        "recap": [
+            {
+                "sceneIds": [21, 22],
+                "text": "Женщина предложила сказать первой и спросила, догадался ли он о чём-то.",
+            }
+        ]
+    }
+    parts = [
+        "Женщина предложила сказать первой.",
+        "Женщина спросила, догадался ли он о чём-то.",
+    ]
+    attempts = 0
+
+    def chat(body: Json) -> Json:
+        nonlocal attempts
+        data = json.loads(body["messages"][1]["content"])
+        if "sentences" in data:
+            attempts += 1
+            assert data["sentences"][0]["scenes"] == [21, 22]
+            schema = body["response_format"]["json_schema"]["schema"]
+            assert schema["properties"]["rows"]["items"]["properties"]["n"] == {
+                "type": "integer",
+                "enum": [1],
+            }
+            # Первый ответ нарушает схему. Нельзя молча переписать его номера.
+            return _reply(
+                {
+                    "rows": [
+                        {
+                            "n": i if attempts == 1 else 1,
+                            "scene": 21,
+                            "kind": "fact",
+                            "claim": text,
+                            "roles": _ROLES,
+                        }
+                        for i, text in enumerate(parts, 1)
+                    ]
+                }
+            )
+        assert [c["n"] for c in data["claims"]] == [1, 2]
+        return _reply(
+            {"rows": [{"n": n, "refs": [], "status": "uncertain"} for n in (1, 2)]}
+        )
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        rows = generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert attempts == 2
+    assert [(r["sentence"], r["claim"]) for r in rows] == [(1, text) for text in parts]
+
+
 # @verifies REQ-FACT-003
 # @verifies REQ-FACT-007
 @pytest.mark.parametrize("case", ["linked", "other_block", "unrevealed", "omitted"])

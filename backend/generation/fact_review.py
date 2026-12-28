@@ -14,6 +14,7 @@ from backend.generation.claim_comparison import (
     established,
     evaluate,
     in_episode,
+    literal_key,
     local_candidates,
 )
 from backend.generation.dialogue import Json, _Budget, _check, _Stages
@@ -23,15 +24,15 @@ from backend.generation.scenes import _object, _text
 from backend.inference.local_api import Target
 from backend.inference.server import ContextOverflow, Server
 
-_CLAIMS = _schema(
-    {
-        "n": _NUMBER,
-        "claim": _TEXT,
-        "roles": _object(dict.fromkeys(_ROLES, _TEXT)),
-        "scene": {"type": "integer", "minimum": 0},
-        "kind": {"type": "string", "enum": list(_LABELS)},
-    }
-)
+_CLAIM_FIELDS = {
+    "n": _NUMBER,
+    "claim": _TEXT,
+    "roles": _object(dict.fromkeys(_ROLES, _TEXT)),
+    "scene": {"type": "integer", "minimum": 0},
+    "kind": {"type": "string", "enum": list(_LABELS)},
+}
+_CLAIMS = _schema(_CLAIM_FIELDS)
+_SINGLE = _schema({**_CLAIM_FIELDS, "n": {"type": "integer", "enum": [1]}})
 _STATUSES = ("confirmed", "uncertain", "conflict")
 _MATCHES = _schema(
     {
@@ -46,13 +47,18 @@ _EXTRACT = (
     + """Разложи КАЖДОЕ предложение sentences по порядку на отдельные
 утверждения claim. Каждое действие, состояние, причина, намерение, знание и исход —
 отдельная строка с тем же номером n. Даже для неясного предложения нужна строка.
-Сохрани отрицание, степень уверенности, разрешай местоимения только по тексту того же
+n — номер исходного предложения, НЕ порядковый номер утверждения. Если в sentences
+одно предложение, во ВСЕХ строках rows укажи n=1, например для двух частей: 1, 1.
+Сохрани отрицание, вопросительный знак и степень уверенности, разрешай местоимения только по тексту того же
 абзаца. kind — что именно утверждает текст: fact — событие, belief — убеждение,
 plan — замысел, suspicion — подозрение, knowledge — знание героя, motive — мотив,
 uncertain — неясно. Не выдавай замысел за состоявшееся действие.
 scene — номер сцены именно на момент утверждения из списка номеров scenes его абзаца.
 Учитывай «сначала», «уже», «позже». Не датируй раннее знание моментом позднего признания.
 При неоднозначности scene=0. Не дополняй claim догадками. Сохрани время и предмет действия.
+В claim оставь предмет полностью, включая «о чём» и «что именно», даже если заполнил subject.
+«Узнал о…», «узнал, что…» — kind=knowledge, не fact. Не отбрасывай содержание знания
+и не выдавай подозрение за знание.
 В roles укажи говорящего speaker, адресата addressee, исполнителя actor,
 предмет subject (включая тему сообщения), действие action в инфинитиве и состояние state.
 Сохрани «не» при соответствующем действии или состоянии. Для knowledge actor — кто знает.
@@ -101,6 +107,54 @@ def _sentences(narrative: Json) -> list[Json]:
     return result
 
 
+def _check_fragment(sentence: str, claim: str) -> tuple[str, str]:
+    """Ищем все вхождения части, разрешая пропуск только «не», «ли» и вопроса."""
+    words = list(re.finditer(r"\w+|\?", sentence))
+    tokens = [literal_key(w.group()) for w in words]
+    target = re.findall(r"\w+|\?", literal_key(claim))
+    if not target or not {"не", "ли", "?"}.intersection(tokens):
+        return claim, ""
+    matches = []
+    for i, token in enumerate(tokens):
+        if token != target[0]:
+            continue
+        start = i
+        if (
+            i
+            and tokens[i - 1] == "не"
+            and sentence[words[i - 1].end() : words[i].start()].isspace()
+        ):
+            start -= 1
+        pos = i
+        for expected in target:
+            while (
+                pos < len(tokens)
+                and tokens[pos] in ("не", "ли")
+                and tokens[pos] != expected
+            ):
+                pos += 1
+            if pos == len(tokens) or tokens[pos] != expected:
+                break
+            pos += 1
+        else:
+            if pos < len(tokens) and tokens[pos] == "?" and target[-1] != "?":
+                pos += 1
+            matches.append((start, pos))
+    if not matches:
+        return (
+            claim,
+            "Не удалось привязать часть к тексту: возможно, утрачено отрицание или вопрос.",
+        )
+    if not any(end - begin > len(target) for begin, end in matches):
+        return claim, ""
+    if len(matches) != 1:
+        return claim, "Неоднозначная привязка: в предложении есть отрицание или вопрос."
+    begin, end = matches[0]
+    return sentence[
+        words[begin].start() : words[end - 1].end()
+    ], "При разборе утрачено отрицание или вопрос."
+
+
 def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
     data = {
         "sentences": [
@@ -113,7 +167,7 @@ def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
             for i, s in enumerate(part, 1)
         ]
     }
-    rows = audit.ask(_EXTRACT + retry, data, _CLAIMS)
+    rows = audit.ask(_EXTRACT + retry, data, _SINGLE if len(part) == 1 else _CLAIMS)
     seen: set[tuple[int, str]] = set()
     last = 0
     result = []
@@ -127,23 +181,35 @@ def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
             or row["kind"] not in _LABELS
             or type(row["scene"]) is not int
             or row["scene"] not in (0, *part[n - 1]["sceneIds"])
-            or (n, claim) in seen
             or not isinstance(roles, dict)
             or roles.keys() != _ROLES.keys()
             or not all(isinstance(v, str) for v in roles.values())
         ):
             raise ValueError
         last = n
-        seen.add((n, claim))
         source = part[n - 1]
         scene = row["scene"] or min(source["sceneIds"])
+        claim, problem = _check_fragment(source["text"], claim)
+        if (n, claim) in seen:
+            raise ValueError
+        seen.add((n, claim))
+        kind = "uncertain" if problem else row["kind"]
+        if (
+            kind == "fact"
+            and roles["action"].casefold().strip() == "узнать"
+            and re.search(
+                r"\bузнал[аи]?\b[,\s]+(?:о|об|обо|что)\b", claim, re.IGNORECASE
+            )
+        ):
+            kind = "knowledge"
         result.append(
             {
                 **source,
                 "claim": claim,
                 "roles": roles,
                 "sceneIds": [scene],
-                "kind": row["kind"],
+                "kind": kind,
+                "fragmentProblem": problem,
                 "ambiguous": not row["scene"] and len(source["sceneIds"]) > 1,
             }
         )
@@ -170,8 +236,8 @@ def _match(claim: Json, row: Json, pool: list[Json]) -> Json:
     selected = _references(row, pool)
     # Дословное упоминание не теряем даже при пустом списке модели. При
     # повторах выбираем эпизод по сцене и блоку, а не по номеру ответа.
-    literal = claim.get("claim", "").strip().casefold()
-    same = [f for f in pool if literal and _text(f["text"]).casefold() == literal]
+    literal = literal_key(claim.get("claim", ""))
+    same = [f for f in pool if literal and literal_key(_text(f["text"])) == literal]
     if same:
         if len(same) > 1 and claim.get("sceneIds") and not claim.get("ambiguous"):
             selected = [f for f in selected if f not in same]
@@ -380,6 +446,8 @@ def _scope(
 
 
 def _coverage(claim: Json, match: Json, literal: list[Json]) -> set[str]:
+    if claim.get("fragmentProblem"):
+        return set()
     covered = {f["id"] for f in match["covered"]}
     if not literal:
         return covered
@@ -420,7 +488,9 @@ def _report(claim: Json, match: Json) -> Json:
     return {
         **{k: claim[k] for k in ("paragraph", "sentence", "text", "claim")},
         **{k: match[k] for k in ("status", "correction")},
-        "reason": (match["reason"] + " " + evidence).strip(),
+        "reason": " ".join(
+            filter(None, (claim.get("fragmentProblem"), match["reason"], evidence))
+        ),
         "factIds": [f["id"] for f in sources],
         **refs,
     }
@@ -488,7 +558,7 @@ def generate_review(
             ]
             literal: dict[str, list[Json]] = {}
             for fact in local:
-                literal.setdefault(_text(fact["text"]).casefold(), []).append(fact)
+                literal.setdefault(literal_key(_text(fact["text"])), []).append(fact)
 
             def compare(
                 _: int, part: list[Json], retry: str, evidence: list[Json] = local
@@ -499,7 +569,7 @@ def generate_review(
                 for claim, match in zip(
                     items[end - len(matches) : end], matches, strict=True
                 ):
-                    same = literal.get(_text(claim["claim"]).casefold(), [])
+                    same = literal.get(literal_key(_text(claim["claim"])), [])
                     used.update(_coverage(claim, match, same))
                     rows.append(_report(claim, match))
             done += len(items)
