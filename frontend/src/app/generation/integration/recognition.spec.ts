@@ -19,7 +19,7 @@ const transcript = {
 };
 
 async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = 'narration', replaced = false,
-  manualDialogue = false) {
+  manualDialogue = false, alignmentModels: SpeechModelEntry[] = []) {
   vi.stubGlobal('isTauri', true);
   vi.stubGlobal('confirm', vi.fn(() => true));
   const project: Project = {
@@ -39,7 +39,7 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
       case 'hello': return reply(command, { protocolVersion: 1 });
       case 'recent': return reply(command, { projects: [] });
       case 'open': return reply(command, project);
-      case 'models': return reply(command, { models: [], speechModels });
+      case 'models': return reply(command, { models: [], speechModels, alignmentModels });
       case 'materials': return reply(command, { ...project, ...command.params, inputRevision: 'next' });
       case 'audioTracks': return reply(command, { ...command.params,
         audioChanged: replaced && calls('audioTracks').length === 2, tracks: [0, 7].map(index => ({
@@ -83,6 +83,71 @@ async function setup(speechModels: SpeechModelEntry[], mode: Project['mode'] = '
   await vi.waitFor(() => expect(fields()[0]?.value).toBe('0'));
   return { app, project, root, calls, click, choose, fields, button, reply, emit: (m: Message) => send(m) };
 }
+
+const aligner = { ...first, bundleId: 'ctc', title: 'Выравнивание' };
+const alignment = { bundleId: 'ctc', revision: 'v1', sourceTranscriptId: 'result' };
+const variant = { ...transcript, transcriptId: 'words', alignment: {
+  ...alignment, settings: 'ctc', segments: [{ segmentId: 's1', words: [
+    { index: 0, raw: 'Привет!', normalized: 'привет', startMs: 1250, endMs: 2430 },
+  ] }],
+} };
+
+// @verifies REQ-ASR-006
+// @verifies REQ-ASR-012
+it('выравнивает готовую версию по отдельной команде, анализирует именно новый ID', async () => {
+  const { root, choose, click, calls, reply, emit, button } =
+    await setup([second], 'narration', false, false, [aligner]);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(params));
+  reply(calls('transcript').at(-1)!, { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  choose(2, 'ctc@v1');
+  const query = { ...params, alignment };
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(query));
+  reply(calls('transcript').at(-1)!, { transcript: null });
+  await vi.waitFor(() => expect(root.textContent).toContain('Нет готового варианта'));
+  expect(calls('transcribe')).toHaveLength(0);
+  expect(button('Восстановить сюжет')).toBeUndefined();
+  click('Выровнять слова');
+  await vi.waitFor(() => expect(button('Остановить')?.disabled).toBe(false));
+  expect(calls('transcribe')[0].params).toEqual(query);
+  emit({ type: 'event', runId: 'r1', event: 'transcribed', stage: 'transcribe', transcriptId: 'words' });
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual({ ...query, transcriptId: 'words' }));
+  reply(calls('transcript').at(-1)!, { transcript: variant });
+  await vi.waitFor(() => expect(root.textContent).toContain('1250–2430 мс'));
+  expect(calls('dialogue').at(-1)?.params).toEqual({ inputRevision: 'input', transcriptId: 'words' });
+  click('Восстановить сюжет');
+  await vi.waitFor(() => expect(calls('generateDialogue')[0]?.params).toEqual({ inputRevision: 'input', transcriptId: 'words' }));
+});
+
+// @verifies REQ-ASR-008
+// @verifies REQ-ASR-013
+it('читает пропуски без весов, не переносит запоздалый вариант на исходную расшифровку', async () => {
+  const { root, choose, calls, reply, button } =
+    await setup([second], 'narration', false, false, [{ ...aligner, state: 'damaged' }]);
+  choose(0, '7');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(params));
+  reply(calls('transcript').at(-1)!, { transcript });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(1));
+  choose(2, 'ctc@v1');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual({ ...params, alignment }));
+  const late = calls('transcript').at(-1)!;
+  expect(button('Выровнять слова').disabled).toBe(true);
+  expect(root.textContent).toContain('Комплект выравнивания повреждён');
+  choose(2, '');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual(params));
+  reply(calls('transcript').at(-1)!, { transcript });
+  reply(late, { transcript: variant });
+  await vi.waitFor(() => expect(calls('dialogue')).toHaveLength(2));
+  expect(calls('dialogue')[1].params).toMatchObject({ transcriptId: 'result' });
+  choose(2, 'ctc@v1');
+  await vi.waitFor(() => expect(calls('transcript').at(-1)?.params).toEqual({ ...params, alignment }));
+  reply(calls('transcript').at(-1)!, { transcript: { ...variant, alignment: { ...variant.alignment, segments: [
+    { segmentId: 's1', reason: 'short', words: [{ index: 0, raw: 'Привет!', normalized: 'привет' }] },
+  ] } } });
+  await vi.waitFor(() => expect(root.textContent).toMatch(/Пропуск: Слишком короткая фраза.*нет времени/s));
+  expect(calls('transcribe')).toHaveLength(0);
+});
 
 const legacy = {
   transcriptId: 'result', dialogueId: 'old',

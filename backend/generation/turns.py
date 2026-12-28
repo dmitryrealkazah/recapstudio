@@ -3,7 +3,7 @@
 import wave
 from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from itertools import accumulate
 from pathlib import Path
@@ -12,8 +12,9 @@ from threading import Event
 import numpy as np
 from numpy.typing import NDArray
 
-from backend.contracts.generation import Segment
+from backend.contracts.generation import Alignment, Segment, VoicedWord, Word
 from backend.generation import community, diarization
+from backend.generation.alignment import _words
 from backend.generation.speakers_audio import Vector, Voice
 from backend.generation.speakers_wespeaker import _check, embedder
 
@@ -365,6 +366,37 @@ def _match(start: int, end: int, hits: list[_Turn]) -> Voice:
 
 
 # @requirement REQ-FACT-011
+# @requirement REQ-ASR-013
+def _word(word: Word, hits: list[_Turn], offset: int) -> VoicedWord:
+    result = VoicedWord(**word, voice="", reason="Нет времени слова.")
+    if "startMs" not in word or "endMs" not in word:
+        return result
+    start, end = word["startMs"] - offset, word["endMs"] - offset
+    if start >= end:
+        return result
+    cursor = start
+    label = ""
+    result["reason"] = "Речь не покрывает всё слово."
+    for turn in hits:
+        if turn.end <= start or turn.start >= end:
+            continue
+        left = max(start, turn.start)
+        if left < cursor:
+            result["reason"] = "Наложение голосов."
+            return result
+        if label and label != turn.label:
+            result["reason"] = "Смена голоса внутри слова."
+            return result
+        if left > cursor or not turn.label:
+            return result
+        label = turn.label
+        cursor = min(end, turn.end)
+    if cursor == end:
+        result.update({"voice": label, "reason": ""})
+    return result
+
+
+# @requirement REQ-FACT-011
 def voices(
     path: Path,
     offset_ms: int,
@@ -372,6 +404,7 @@ def voices(
     model: str,
     stop: Event,
     advance: Callable[[], None],
+    alignment: Alignment | None = None,
 ) -> list[Voice]:
     _check(stop)
     with wave.open(str(path), "rb") as wav:
@@ -396,7 +429,10 @@ def voices(
     # другой говорящий уже закончил свою реплику.
     ends = list(accumulate((t.end for t in turns), max))
     result = []
-    for start, end in bounds:
+    aligned = alignment["segments"] if alignment and model == "community" else None
+    if aligned is not None and len(aligned) != len(segments):
+        raise ValueError("Выравнивание не соответствует расшифровке.")
+    for index, (start, end) in enumerate(bounds):
         _check(stop)
         hits = []
         for i in range(bisect_right(ends, start), len(turns)):
@@ -405,7 +441,27 @@ def voices(
                 break
             if turn.end > start:
                 hits.append(turn)
-        result.append(_match(start, end, hits))
+        group = _match(start, end, hits)
+        if aligned is not None:
+            row = aligned[index]
+            segment = segments[index]
+            # CTC пропускает отдельные знаки, сохраняя исходные индексы слов.
+            expected = _words(segment["text"])
+            if row["segmentId"] != segment["segmentId"] or [
+                (w["index"], w["raw"]) for w in row["words"]
+            ] != [(w["index"], w["raw"]) for w in expected]:
+                raise ValueError("Слова не соответствуют исходной фразе.")
+            words = tuple(_word(w, hits, offset_ms) for w in row["words"])
+            # Не усиливаем решение по фразе. При полном пропуске CTC
+            # оставляем прежнюю проверку фразы, но не наследуем её метку.
+            if (
+                group.label
+                and any("startMs" in w for w in words)
+                and any(w["voice"] != group.label for w in words)
+            ):
+                group = replace(group, label="", reason="Не все слова покрыты речью.")
+            group = replace(group, words=words)
+        result.append(group)
         advance()
     _check(stop)
     return result

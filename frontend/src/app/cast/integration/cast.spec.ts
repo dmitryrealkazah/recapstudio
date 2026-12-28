@@ -25,7 +25,8 @@ const project: Project = {
   allowSilent: false, unavailable: [], cache: { bytes: 0, errors: [] }, warning: '',
 };
 
-async function setup(cast: Cast | null = saved, installed = true, mobile = false, voice = false, talk = false) {
+async function setup(cast: Cast | null = saved, installed = true, mobile = false, voice = false, talk = false,
+  alignmentModels: object[] = []) {
   const commands: Command[] = [];
   let send!: (message: Message) => void;
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -35,7 +36,7 @@ async function setup(cast: Cast | null = saved, installed = true, mobile = false
     send = emit;
     commands.push(cmd);
     if (cmd.method === 'models') reply(cmd, {
-      models: [], speechModels: [speech], faceModels: installed ? [{ state: 'downloaded' }] : [],
+      models: [], speechModels: [speech], alignmentModels, faceModels: installed ? [{ state: 'downloaded' }] : [],
       comparisonModels: [
         ...(mobile ? [{ bundleId: 'sangwan001/findly-mobilefacenet', state: 'downloaded' }] : []),
         ...(voice ? [{ bundleId: 'Wespeaker/wespeaker-voxceleb-resnet34-LM', state: 'downloaded' }] : []),
@@ -142,6 +143,37 @@ it('без весов открывает спорную пару с другой
   reply(calls('editCast')[0], { cast: { castId: 'v2', groups: groups.slice(0, 24) } });
   await settle();
   expect(root.querySelector('.pairs')).toBeNull();
+});
+
+// @verifies REQ-CAST-010
+// @verifies REQ-FACT-011
+it('показывает смену и пропуск по словам и передаёт выбранную версию без весов CTC', async () => {
+  const model = { bundleId: 'ctc', revision: 'v1', title: 'CTC', state: 'available' };
+  const cast: Cast = { ...saved, dialogues: { voiceModel: 'community', transcriptId: 'old', speakers: [{
+    segmentId: 's1', startMs: 1200, endMs: 2400, text: 'Да? Да! Да.', voice: '', faceId: '', name: '',
+    status: 'unknown', basis: 'unknown', reason: 'Смена', frameIds: [], words: [
+      { index: 0, raw: 'Да?', normalized: 'да', startMs: 1210, endMs: 1460, voice: 'V1', reason: '' },
+      { index: 1, raw: 'Да!', normalized: 'да', startMs: 1460, endMs: 1810, voice: 'V2', reason: '' },
+      { index: 2, raw: 'Да.', normalized: 'да', voice: '', reason: 'Нет времени слова.' },
+    ],
+  }] } };
+  const { root, click, calls, reply, settle, choose } = await setup(cast, false, false, false, true, [model]);
+  expect(root.querySelector('app-speaker-rows')!.textContent)
+    .toMatch(/Да\?.*1210–1460.*V1.*Да!.*1460–1810.*Смена голоса:.*V2.*Да\..*Неизвестно: Нет времени слова/s);
+  TestBed.inject(Profiles).assignments.set({ events: target });
+  await click('Найти расшифровки');
+  const transcript = { ...speech, streamIndex: 2, transcriptId: 't2', segments: [{}] };
+  reply(calls('transcript')[0], { transcript });
+  await settle();
+  const alignment = { bundleId: 'ctc', revision: 'v1', sourceTranscriptId: 't2' };
+  expect(calls('transcript')[1].params).toEqual({ ...calls('transcript')[0].params, alignment });
+  reply(calls('transcript')[1], { transcript: { ...transcript, transcriptId: 'words', alignment } });
+  await settle();
+  expect(root.textContent).toMatch(/Исходная.*Время слов · CTC/s);
+  await choose('app-cast select', 'words');
+  expect(calls('recognizeCast')).toHaveLength(0);
+  await click('Распознать персонажей и диалоги');
+  expect(calls('recognizeCast')[0].params).toMatchObject({ transcriptId: 'words', voiceModel: 'community' });
 });
 
 // @verifies REQ-CAST-010

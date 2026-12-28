@@ -6,8 +6,15 @@ from unittest.mock import Mock, patch
 import pytest
 
 from backend.cache.files import Files
-from backend.contracts.generation import Transcript
-from backend.generation import active_faces, community, source, turns, voice_map
+from backend.contracts.generation import AlignedSegment, Transcript, Word
+from backend.generation import (
+    active_faces,
+    alignment,
+    community,
+    source,
+    turns,
+    voice_map,
+)
 from backend.generation.characters import Annotations
 from backend.generation.speakers import _Evidence
 from backend.generation.speakers_audio import Voice
@@ -66,6 +73,140 @@ def _keys(project: ProjectFile) -> list[str]:
     files = Files(project)
     files.index()
     return files.keys("voicemap")
+
+
+# @verifies REQ-ASR-013
+# @verifies REQ-FACT-011
+def test_punctuation_keeps_ctc_positions_but_real_words_are_required(
+    project: ProjectFile, speech: Transcript
+) -> None:
+    speech["segments"] = speech["segments"][:3]
+    aligned: list[AlignedSegment] = []
+    texts = [", Он вошёл.", "Он , вошёл.", "... ? !"]
+    for segment, text in zip(speech["segments"], texts, strict=True):
+        segment["text"] = text
+        words = alignment._words(text)
+        row = AlignedSegment(segmentId=segment["segmentId"], words=words)
+        if not words:
+            row["reason"] = "empty"
+        for i, word in enumerate(words):
+            start = segment["startMs"] + i * 400
+            word.update({"startMs": start, "endMs": start + 400})
+        aligned.append(row)
+    speech["alignment"] = {
+        "bundleId": "ctc",
+        "revision": "r",
+        "sourceTranscriptId": "original",
+        "settings": alignment.SETTINGS,
+        "segments": aligned,
+    }
+
+    with (
+        patch.object(
+            community, "intervals", return_value=[(0, 400, "A"), (400, 3000, "B")]
+        ),
+        patch.object(active_faces, "inspect", return_value=[_Evidence()] * 3),
+    ):
+        rows = voice_map.analyze(project, speech, {}, "community", Event(), Mock())
+        assert [r["text"] for r in rows] == texts
+        assert [
+            [(w["index"], w["voice"]) for w in r.get("words", [])] for r in rows
+        ] == [
+            [(1, "A"), (2, "B")],
+            [(0, "B"), (2, "B")],
+            [],
+        ]
+        first, second = aligned[0]["words"]
+        for invalid in ([second], [second, first], [first, first], []):
+            aligned[0]["words"] = invalid
+            with pytest.raises(ValueError, match="Слова не соответствуют"):
+                voice_map.analyze(project, speech, {}, "community", Event(), Mock())
+
+
+# @verifies REQ-FACT-011
+# @verifies REQ-CAST-010
+def test_words_in_both_reports_use_one_independent_pass_per_version(
+    project: ProjectFile, speech: Transcript
+) -> None:
+    aligned: list[AlignedSegment] = []
+    for i, segment in enumerate(speech["segments"]):
+        words = [
+            Word(index=0, raw="Он", normalized="он"),
+            Word(index=1, raw="вошёл.", normalized="вошёл"),
+        ]
+        if i != 4:
+            for j, word in enumerate(words):
+                start = i * 1000 + j * 400
+                word.update({"startMs": start, "endMs": start + 400})
+        aligned.append(AlignedSegment(segmentId=segment["segmentId"], words=words))
+    variant = speech.copy()
+    variant["transcriptId"] = "words"
+    variant["alignment"] = {
+        "bundleId": "ctc",
+        "revision": "r",
+        "sourceTranscriptId": "t",
+        "settings": "test",
+        "segments": aligned,
+    }
+    choice = Mock(project=project)
+    choice.scenes.source.models = {}
+    options = {"kind": "speakers", "voiceModel": "community"}
+    evidence = [_Evidence(["f1"], {"P1": "Аня"}) for _ in aligned]
+    with (
+        patch("backend.cast.store.annotations", return_value=("v1", {})),
+        patch("backend.cast.store._current") as current,
+        patch.object(active_faces, "inspect", return_value=evidence),
+        patch.object(
+            community,
+            "intervals",
+            return_value=[
+                (0, 400, "A"),
+                (400, 1200, "B"),
+                (1200, 3100, "A"),
+                (2050, 2051, "B"),
+                (3101, 7000, "A"),
+            ],
+        ) as detect,
+    ):
+        current.return_value.group.return_value.excluded = False
+        current.return_value.suggestions = []
+        story = {"mode": "characters", "castId": "v1", "transcriptId": "words"}
+        rows = insight_commands.generate(
+            choice, Mock(story=story, speech=variant), options, {}, Event(), Mock()
+        )["speakers"]
+        assert [[w["voice"] for w in r["words"]] for r in rows] == [
+            ["A", "B"],
+            ["", "A"],
+            ["", "A"],
+            ["", "A"],
+            ["", ""],
+            ["A", "A"],
+            ["A", "A"],
+        ]
+        assert all(
+            not r["voice"] and not r["faceId"] and r["basis"] == "unknown"
+            for r in rows[:4]
+        )
+        assert rows[4]["voice"] == "A"
+        assert rows[0]["words"][1] == {
+            **aligned[0]["words"][1],
+            "voice": "B",
+            "reason": "",
+        }
+        cast = Mock(
+            project=project,
+            version="v1",
+            transcript_id="words",
+            voice_model="community",
+            target=None,
+        )
+        saved, _ = cast_commands._dialogues(cast, variant, Event(), Mock())
+        assert saved["transcriptId"] == "words"
+        assert saved["speakers"][0]["words"] == rows[0]["words"]
+        detect.assert_called_once()
+        old = voice_map.analyze(project, speech, {}, "community", Event(), Mock())
+        assert all("words" not in row for row in old)
+        assert old[3]["voice"] == "A" and detect.call_count == 2
 
 
 TARGET = local_api.Target(

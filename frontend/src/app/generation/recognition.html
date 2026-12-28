@@ -23,6 +23,41 @@
       </select>
     </label>
   </div>
+  @if (!active()) {
+    @for (m of catalog(); track key(m)) {
+      @if (m.state !== 'downloaded') {
+        <button (click)="select({ modelKey: key(m), savedOnly: true })">
+          Открыть сохранённую без модели · {{ m.title }} · {{ m.revision.slice(0, 8) }}
+        </button>
+      }
+    }
+  }
+  @if (sourceId() || choice().alignmentKey) {
+    <div class="row">
+      <label>Вариант для анализа
+        <select #variant [disabled]="loading() || active() || exporting()" (change)="selectVariant(variant.value)">
+          <option value="" [selected]="!choice().alignmentKey">Исходная расшифровка</option>
+          @for (m of aligners(); track key(m)) {
+            <option [value]="key(m)" [selected]="choice().alignmentKey === key(m)">
+              Время слов · {{ m.title }} · {{ m.revision.slice(0, 8) }}
+            </option>
+          }
+          @if (choice().alignmentKey && !aligner()) {
+            <option disabled selected>Выбранный комплект отсутствует</option>
+          }
+        </select>
+      </label>
+      @if (aligner(); as m) {
+        <button [disabled]="active() || exporting() || !alignment() || m.state !== 'downloaded'" (click)="start(true)">
+          Выровнять слова
+        </button>
+        @if (m.state !== 'downloaded') {
+          <p>Комплект выравнивания {{ m.state === 'damaged' ? 'повреждён' : 'не установлен' }}.
+            Можно читать готовый вариант. Для запуска восстановите комплект в «Моделях».</p>
+        }
+      }
+    </div>
+  }
   @if (loading()) {
     <p role="status">Проверка дорожек и моделей…</p>
   } @else if (!error()) {
@@ -35,10 +70,10 @@
   }
   <div class="row">
     @if (active()) {
-      <progress [attr.aria-label]="result() ? 'Восстановление сюжета' : 'Распознавание'"></progress>
+      <progress [attr.aria-label]="result() ? 'Восстановление сюжета' : alignment() ? 'Выравнивание слов' : 'Распознавание'"></progress>
       <button [disabled]="!runId() || stopping()" (click)="stop()">{{ stopping() ? 'Остановка…' : 'Остановить' }}</button>
     } @else {
-      <button class="primary" [disabled]="loading() || exporting() || !params()" (click)="start()">Распознать речь</button>
+      <button class="primary" [disabled]="loading() || exporting() || !selected() || !params() || !!choice().alignmentKey" (click)="start()">Распознать речь</button>
       <button (click)="models.emit()">Перейти к моделям</button>
       <button [disabled]="loading()" (click)="refresh()">Обновить список</button>
     }
@@ -95,7 +130,18 @@
       @for (segment of transcript.segments; track segment.segmentId) {
         <div class="segment">
           <small>{{ segment.startMs / 1000 }} — {{ segment.endMs / 1000 }} с</small>
-          <span>{{ segment.text }}</span>
+          <span>{{ segment.text }}
+            @if (transcript.alignment?.segments?.[$index]; as aligned) {
+              @if (aligned.reason) { <br>Пропуск: {{ skips[aligned.reason] || aligned.reason }}. }
+              @for (word of aligned.words; track word.index) {
+                <br><small>{{ word.raw }} ·
+                  @if (word.startMs != null && word.endMs != null) {
+                    {{ word.startMs }}–{{ word.endMs }} мс
+                  } @else { нет времени }
+                </small>
+              }
+            }
+          </span>
         </div>
       } @empty {
         <p>Речь не обнаружена.</p>

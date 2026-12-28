@@ -40,6 +40,98 @@ const model: SpeechModelEntry = {
   bundleId: 'asr', revision: 'v1', title: 'Модель', files: [], state: 'downloaded',
 };
 
+// @verifies REQ-ASR-008
+// @verifies REQ-ASR-012
+it('без обеих моделей открывает только сохранённый вариант той же исходной версии', async () => {
+  const call = vi.fn(async (method: string, params: object): Promise<object> => {
+    if (method === 'models') return {
+      speechModels: [{ ...model, state: 'available' }],
+      alignmentModels: [{ ...model, bundleId: 'ctc', state: 'available' }],
+    };
+    if (method === 'audioTracks') return { ...params, tracks: [{ index: 4 }] };
+    throw new Error(method);
+  });
+  TestBed.configureTestingModule({ providers: [Draft, { provide: BRIDGE, useValue: { events$: new Subject(), call } }] });
+  const fixture = TestBed.createComponent(Recognition);
+  fixture.componentRef.setInput('project', { film: 'test.mkv', inputRevision: 'input' });
+  const view = fixture.componentInstance;
+  fixture.detectChanges();
+  await vi.waitFor(() => expect(view.loading()).toBe(false));
+  call.mockClear();
+  const source = { ...model, streamIndex: 4, transcriptId: 'source',
+    segments: [{ segmentId: 's', text: 'Да.', startMs: 0, endMs: 500 }] };
+  call.mockResolvedValueOnce({ transcript: source }).mockResolvedValueOnce({ dialogue: null });
+  view.select({ streamIndex: 4, modelKey: 'asr@v1', savedOnly: true });
+  await vi.waitFor(() => expect(view.result()).toBe(source));
+  await view.start();
+  for (const sourceTranscriptId of ['foreign', 'source']) {
+    const transcript = { ...source, transcriptId: 'words', alignment: {
+      bundleId: 'ctc', revision: 'v1', sourceTranscriptId, settings: 'ctc', segments: [{ segmentId: 's', words: [] }],
+    } };
+    call.mockResolvedValueOnce({ transcript });
+    if (sourceTranscriptId === 'source') call.mockResolvedValueOnce({ dialogue: null });
+    view.selectVariant('ctc@v1');
+    await view.start(true);
+    if (sourceTranscriptId === 'foreign') {
+      expect(view.result()).toBeNull();
+      expect(view.error()).toContain('Не найдена расшифровка');
+    } else {
+      expect(view.result()).toBe(transcript);
+    }
+  }
+  expect(call.mock.calls.map(([method]) => method)).toEqual(['transcript', 'dialogue', 'transcript', 'transcript', 'dialogue']);
+});
+
+// @verifies REQ-ASR-007
+// @verifies REQ-ASR-012
+it('блокирует смену варианта до ответа каталога и открывает исходную после удаления весов ASR', async () => {
+  const aligner = { ...model, bundleId: 'ctc' };
+  const catalog = { speechModels: [model], alignmentModels: [aligner] };
+  const source = { ...model, streamIndex: 4, transcriptId: 'source',
+    segments: [{ segmentId: 's', text: 'Да.', startMs: 0, endMs: 500 }] };
+  const variant = { ...source, transcriptId: 'words', alignment: {
+    ...aligner, sourceTranscriptId: 'source', settings: 'ctc', segments: [{ segmentId: 's', words: [] }],
+  } };
+  let models = Promise.resolve(catalog);
+  const call = vi.fn(async (method: string, params: object) => {
+    if (method === 'models') return models;
+    if (method === 'audioTracks') return { ...params, tracks: [{ index: 4 }] };
+    if (method === 'transcript') return { transcript: 'alignment' in params ? variant : source };
+    if (method === 'dialogue') return { dialogue: null };
+    throw new Error(method);
+  });
+  TestBed.configureTestingModule({ providers: [Draft, { provide: BRIDGE, useValue: { events$: new Subject(), call } }] });
+  const fixture = TestBed.createComponent(Recognition);
+  fixture.componentRef.setInput('project', { film: 'test.mkv', inputRevision: 'input' });
+  const view = fixture.componentInstance;
+  const root: HTMLElement = fixture.nativeElement;
+  fixture.detectChanges();
+  await vi.waitFor(() => expect(view.result()).toBe(source));
+  view.selectVariant('ctc@v1');
+  await vi.waitFor(() => expect(view.result()).toBe(variant));
+
+  let resolve!: (value: typeof catalog) => void;
+  models = new Promise(done => resolve = done);
+  const refresh = view.refresh();
+  fixture.detectChanges();
+  expect(root.querySelectorAll('select')[2].disabled).toBe(true);
+  view.selectVariant('');
+  expect(view.choice().alignmentKey).toBe('ctc@v1');
+  resolve({ ...catalog, speechModels: [{ ...model, state: 'available' }] });
+  await refresh;
+  expect(view.loading()).toBe(false);
+  await vi.waitFor(() => expect(view.result()).toBe(variant));
+  fixture.detectChanges();
+  expect(root.querySelectorAll('select')[2].disabled).toBe(false);
+  view.selectVariant('');
+  await vi.waitFor(() => expect(view.result()).toBe(source));
+  fixture.detectChanges();
+  expect(root.querySelector<HTMLButtonElement>('.primary')!.disabled).toBe(true);
+  await view.start();
+  expect(call.mock.calls.some(([method]) => method === 'transcribe')).toBe(false);
+  expect(call.mock.calls.at(-1)).toEqual(['dialogue', { inputRevision: 'input', transcriptId: 'source' }]);
+});
+
 async function setup(entries: SpeechModelEntry[]) {
   const reads: Command[] = [];
   let send!: (message: Message) => void;

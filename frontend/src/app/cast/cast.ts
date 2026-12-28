@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Cast, CastEdit, CastGroup, DialogueModel, Face, hasTalkNet, hasWeSpeaker, Operations, Problem, Project, RunEvent, SpeechModelEntry } from '../../bridge';
+import { BRIDGE, Cast, CastEdit, CastGroup, DialogueModel, Face, hasTalkNet, hasWeSpeaker, matchesTranscript, Operations, Problem, Project, RunEvent, SpeechModelEntry } from '../../bridge';
 import { dialogueLabels, SpeakerRows } from '../plot/insights';
 import { timecode } from '../generation/dialogue';
 import { Draft } from '../materials/draft';
@@ -18,6 +18,7 @@ export class CastView {
   private readonly profiles = inject(Profiles);
   readonly eventsModel = computed(() => this.profiles.assignments().events);
   private speechModels: SpeechModelEntry[] = [];
+  private alignmentModels: SpeechModelEntry[] = [];
   readonly transcripts = signal<{ id: string; label: string }[]>([]);
   readonly transcriptId = signal('');
   private task = '';
@@ -143,6 +144,7 @@ export class CastView {
     if (request !== this.request) return;
     this.finish('');
     this.speechModels = models.status === 'fulfilled' ? models.value.speechModels ?? [] : [];
+    this.alignmentModels = models.status === 'fulfilled' ? models.value.alignmentModels ?? [] : [];
     this.voiceInstalled.set(models.status === 'fulfilled' && hasWeSpeaker(models.value.comparisonModels));
     this.talkNet.set(models.status === 'fulfilled' && hasTalkNet(models.value.comparisonModels));
     this.installed.set(models.status === 'fulfilled' &&
@@ -192,13 +194,22 @@ export class CastView {
       for (const track of tracks) {
         for (const { bundleId, revision, title } of this.speechModels) {
           if (request !== this.request) return;
-          const { transcript } = await this.bridge.call('transcript', {
-            ...this.revision(), streamIndex: track.index, bundleId, revision,
-          });
-          if (!transcript?.segments.length || transcript.streamIndex !== track.index ||
-              transcript.bundleId !== bundleId || transcript.revision !== revision) continue;
+          const params = { ...this.revision(), streamIndex: track.index, bundleId, revision };
+          const { transcript } = await this.bridge.call('transcript', params);
+          if (!transcript?.segments.length || !matchesTranscript(transcript, params)) continue;
           const label = [`Дорожка ${track.index}`, track.language, track.title, title].filter(Boolean).join(' · ');
-          found.push({ id: transcript.transcriptId, label });
+          found.push({ id: transcript.transcriptId, label: `${label} · Исходная` });
+          // @requirement REQ-CAST-010
+          for (const model of this.alignmentModels) {
+            if (request !== this.request) return;
+            const alignment = { sourceTranscriptId: transcript.transcriptId,
+              bundleId: model.bundleId, revision: model.revision };
+            const query = { ...params, alignment };
+            const { transcript: variant } = await this.bridge.call('transcript', query);
+            if (variant?.segments.length && matchesTranscript(variant, query)) {
+              found.push({ id: variant.transcriptId, label: `${label} · Время слов · ${model.title} · ${model.revision.slice(0, 8)}` });
+            }
+          }
         }
       }
       if (request !== this.request) return;
@@ -221,7 +232,7 @@ export class CastView {
       // @requirement REQ-FACT-010
       // @requirement REQ-CAST-010
       const voiceModel = this.voiceModel();
-      if (!cast || !target || !transcriptId || this.missing()) return;
+      if (!cast || !target || !this.transcripts().some(t => t.id === transcriptId) || this.missing()) return;
       params = { ...this.revision(), operation, castId: cast.castId, transcriptId, target,
         ...(voiceModel ? { voiceModel } : {}) };
     } else if (operation === 'regroup') {

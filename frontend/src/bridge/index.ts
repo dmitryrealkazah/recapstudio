@@ -50,7 +50,8 @@ type Phrase = { phraseId: string };
 type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
-type Alignment = Model & { sourceTranscriptId: string };
+export type Alignment = Model & { sourceTranscriptId: string };
+type Word = { index: number; raw: string; normalized: string | null; startMs?: number; endMs?: number };
 type Recognition = Model & Revision & { streamIndex: number; alignment?: Alignment };
 export type Face = { faceId: string; timeMs: number; jpeg: string };
 type Character = { id: string; name: string };
@@ -68,6 +69,7 @@ export type SpeakerRow = {
   status: 'candidate' | 'narrator' | 'unknown'; reason: string; frameIds: string[];
 };
 export type DialogueRow = SpeakerRow & {
+  words?: (Word & { voice: string; reason: string })[];
   text: string; faceId: string; basis: 'direct' | 'profile' | 'unknown' | 'narrator'; mentionedName?: string;
 };
 export type Cast = {
@@ -258,12 +260,21 @@ export type Transcript = Model & {
     settings: string;
     segments: {
       segmentId: string; reason?: string;
-      words: { index: number; raw: string; normalized: string | null; startMs?: number; endMs?: number }[];
+      words: Word[];
     }[];
   };
   transcriptId: string; title: string; streamIndex: number;
   segments: { segmentId: string; startMs: number; endMs: number; text: string }[];
 };
+// @requirement REQ-ASR-012
+export function matchesTranscript(t: Transcript, params: Recognition) {
+  const a = params.alignment;
+  return !!t.transcriptId?.trim() && t.streamIndex === params.streamIndex &&
+    t.bundleId === params.bundleId && t.revision === params.revision &&
+    (a ? t.alignment?.sourceTranscriptId === a.sourceTranscriptId && t.transcriptId !== a.sourceTranscriptId &&
+      t.alignment.bundleId === a.bundleId && t.alignment.revision === a.revision : !t.alignment);
+}
+
 export type ModelFile = { filename: string; sizeBytes: number };
 type LocatedModel = Model & { directory?: string; defaultDirectory?: string; discoveredDirectory?: string };
 export type SpeechModelEntry = LocatedModel & {

@@ -9,8 +9,29 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
+from backend.contracts.generation import Word
 from backend.generation import community, turns
 from backend.generation.speakers_audio import Vector
+
+
+# @verifies REQ-FACT-011
+# @verifies REQ-ASR-013
+def test_word_requires_full_single_voice_in_mkv_time() -> None:
+    word = Word(index=1, raw="Да!", normalized="да", startMs=1200, endMs=1300)
+    turn = turns._Turn
+
+    def match(*hits: turns._Turn) -> str:
+        return turns._word(word, list(hits), 1000)["voice"]
+
+    assert match(turn(0, 200, "B"), turn(200, 300, "A"), turn(300, 500, "B")) == "A"
+    assert match(turn(190, 250, "A"), turn(250, 300, "A")) == "A"
+    assert not match(turn(200, 299, "A"), turn(299, 300, "B"))
+    assert not match(turn(0, 500, "A"), turn(220, 221, "B"))
+    assert not match(turn(200, 250, "A"), turn(251, 300, "A"))
+    assert not match(turn(201, 300, "A"))
+    assert not match(turn(200, 299, "A"))
+    del word["startMs"]
+    assert not match(turn(0, 500, "A"))
 
 
 # @verifies REQ-FACT-011

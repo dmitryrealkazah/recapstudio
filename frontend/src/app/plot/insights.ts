@@ -33,6 +33,22 @@ export const dialogueLabels = {
         <article>
           <small>{{ s.segmentId }} · {{ time(s.startMs) }} — {{ time(s.endMs) }}</small>
           <p>{{ s.text }}</p>
+          @if (s.words?.length) {
+            <small>Голоса по словам · время MKV в мс. Метка голоса не устанавливает личность.</small>
+            <ol>
+              @for (word of s.words; track word.index) {
+                <li>{{ word.raw }} ·
+                  @if (word.startMs != null && word.endMs != null) {
+                    {{ word.startMs }}–{{ word.endMs }} ·
+                  }
+                  @if (word.voice && $index && s.words![$index - 1].voice && s.words![$index - 1].voice !== word.voice) {
+                    Смена голоса:
+                  }
+                  {{ word.voice || 'Неизвестно: ' + word.reason }}
+                </li>
+              }
+            </ol>
+          }
           <strong>{{ basis[s.basis] }} {{ s.faceId }} {{ s.name }}</strong>
           · Голос: {{ s.voice || 'не определён' }}
           @if (s.mentionedName) {
@@ -54,7 +70,8 @@ export class SpeakerRows {
   };
   readonly visible = computed(() => {
     const query = this.filter().trim().toLowerCase();
-    return query ? this.rows().filter(s => [s.segmentId, s.voice, s.faceId, s.name, s.mentionedName, s.text, s.reason, this.basis[s.basis]]
+    return query ? this.rows().filter(s => [s.segmentId, s.voice, s.faceId, s.name, s.mentionedName, s.text, s.reason, this.basis[s.basis],
+      ...s.words?.map(w => w.voice || w.reason) ?? []]
       .join(' ').toLowerCase().includes(query)) : this.rows();
   });
 

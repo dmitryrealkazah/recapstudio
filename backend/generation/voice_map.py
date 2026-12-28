@@ -134,6 +134,9 @@ def _observe(segment: Segment, group: Voice, item: _Evidence) -> Json:
         "basis": "unknown",
         "status": "unknown",
     }
+    # @requirement REQ-FACT-011
+    if group.words:
+        row["words"] = list(group.words)
     if _suspect_timing(segment):
         row["voice"] = ""
         row["reason"] = (
@@ -307,7 +310,12 @@ def analyze(
     }
     if model != "community":
         target = None
-    inputs = (_VERSION, model, target, asdict(video.film), speech, geometry)
+    version = (
+        "voice-map-words-v1"
+        if model == "community" and "alignment" in speech
+        else _VERSION
+    )
+    inputs = (version, model, target, asdict(video.film), speech, geometry)
     key = (
         "voicemap-"
         + sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
@@ -321,7 +329,13 @@ def analyze(
 
         with source.prepare(film, speech["streamIndex"], stop) as audio:
             groups = turns.voices(
-                audio.path, audio.offset_ms, segments, model, stop, advance
+                audio.path,
+                audio.offset_ms,
+                segments,
+                model,
+                stop,
+                advance,
+                speech.get("alignment"),
             )
             check()
             evidence = active_faces.inspect(

@@ -1,12 +1,12 @@
 import { Component, computed, inject, input, model, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { AudioTrack, BRIDGE, Dialogue, DialogueMode, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
+import { AudioTrack, BRIDGE, Dialogue, DialogueMode, matchesTranscript, Problem, Project, RunEvent, SpeechModelEntry, Transcript } from '../../bridge';
 import { Draft } from '../materials/draft';
 import { DialogueView } from './dialogue';
 import { speechSources } from './speech-source';
 import { Profiles, profile } from '../models/profiles';
 
-export type SpeechChoice = { streamIndex?: number; modelKey?: string };
+export type SpeechChoice = { streamIndex?: number; modelKey?: string; alignmentKey?: string; savedOnly?: boolean };
 
 const stages: Record<string, string> = {
   verify: 'Проверка модели', audio: 'Подготовка звука', transcribe: 'Распознавание',
@@ -33,6 +33,20 @@ export class Recognition {
   readonly transcribed = output();
   readonly tracks = signal<AudioTrack[]>([]);
   readonly catalog = signal<SpeechModelEntry[]>([]);
+  readonly aligners = signal<SpeechModelEntry[]>([]);
+  readonly aligner = computed(() => this.aligners().find(m => key(m) === this.choice().alignmentKey));
+  readonly sourceId = signal('');
+  readonly alignment = computed(() => {
+    const model = this.aligner();
+    const sourceTranscriptId = this.sourceId();
+    if (!model || !sourceTranscriptId) return;
+    return { sourceTranscriptId, bundleId: model.bundleId, revision: model.revision };
+  });
+  readonly skips: Record<string, string> = {
+    empty: 'Нет слов', 'unsupported-word': 'Неподдерживаемое слово', outside: 'Вне дорожки',
+    short: 'Слишком короткая фраза', 'too-fast': 'Недостаточно времени для слов',
+    'no-ctc-path': 'Не удалось сопоставить все слова',
+  };
   readonly installed = computed(() => this.catalog().filter(m => m.state === 'downloaded'));
   readonly selected = computed(() => this.installed().find(m => key(m) === this.choice().modelKey));
   readonly key = key;
@@ -75,7 +89,10 @@ export class Recognition {
     const previous: Project | undefined = changes['project'].previousValue;
     const current = this.project();
     if (!previous || previous.path !== current.path || previous.film !== current.film ||
-      previous.inputRevision !== current.inputRevision) this.refresh();
+      previous.inputRevision !== current.inputRevision) {
+      this.finish('');
+      this.refresh();
+    }
   }
 
   ngOnDestroy() {
@@ -90,25 +107,30 @@ export class Recognition {
     this.finish('');
     this.tracks.set([]);
     this.catalog.set([]);
+    this.aligners.set([]);
+    this.sourceId.set('');
     this.result.set(null);
     this.stories.set({});
     try {
       const [tracks, catalog] = await Promise.all([
         this.draft.recognitionTracks(this.project()),
-        this.bridge.call('models', {}),
+        this.bridge.call('models', { locations: true }),
       ]);
       if (request !== this.request) return;
       this.tracks.set(tracks);
       this.catalog.set(catalog.speechModels ?? []);
+      this.aligners.set(catalog.alignmentModels ?? []);
       const previous = this.choice();
       const track = tracks.find(t => t.index === previous.streamIndex)
         ?? tracks.find(t => t.isDefault) ?? tracks[0];
       const only = this.installed().length === 1 ? this.installed()[0] : undefined;
       this.loading.set(false);
-      this.select({
+      this.choice.set({
+        ...previous,
         streamIndex: track?.index,
         modelKey: previous.modelKey ?? (only && key(only)),
       });
+      this.read();
     } catch (problem) {
       if (request !== this.request) return;
       this.loading.set(false);
@@ -118,7 +140,8 @@ export class Recognition {
 
   // @requirement REQ-ASR-006
   readonly params = computed(() => {
-    const entry = this.selected();
+    const entry = this.selected() ?? ((this.choice().savedOnly || this.choice().alignmentKey) &&
+      this.catalog().find(m => key(m) === this.choice().modelKey));
     const { streamIndex } = this.choice();
     if (!entry || streamIndex === undefined || !this.tracks().some(t => t.index === streamIndex)) return;
     const { bundleId, revision } = entry;
@@ -126,8 +149,18 @@ export class Recognition {
   });
 
   select(change: SpeechChoice) {
-    if (this.active()) return;
-    this.choice.update(previous => ({ ...previous, ...change }));
+    if (this.loading() || this.active()) return;
+    this.sourceId.set('');
+    this.choice.update(previous => ({ ...previous, alignmentKey: undefined,
+      savedOnly: change.modelKey ? false : previous.savedOnly, ...change }));
+    this.finish('');
+    this.read();
+  }
+
+  // @requirement REQ-ASR-006
+  selectVariant(alignmentKey: string) {
+    if (this.loading() || this.active() || this.exporting() || (alignmentKey && !this.sourceId())) return;
+    this.choice.update(previous => ({ ...previous, alignmentKey, savedOnly: !this.selected() }));
     this.finish('');
     this.read();
   }
@@ -137,19 +170,33 @@ export class Recognition {
     const request = ++this.request;
     this.result.set(null);
     this.stories.set({});
+    this.readingStory.set(false);
     const params = this.params();
     if (!params) return;
     this.status.set('Чтение расшифровки…');
     try {
-      const { transcript } = await this.bridge.call('transcript', transcriptId ? { ...params, transcriptId } : params);
+      // @requirement REQ-ASR-012
+      if (this.choice().alignmentKey && !this.sourceId()) {
+        const { transcript: original } = await this.bridge.call('transcript', params);
+        if (request !== this.request) return;
+        if (!original?.segments.length || !matchesTranscript(original, params)) {
+          throw new Error('Исходная расшифровка недоступна. Проверьте дорожку и модель.');
+        }
+        this.sourceId.set(original.transcriptId);
+      }
+      const alignment = this.alignment();
+      if (this.choice().alignmentKey && !alignment) throw new Error('Выбранного комплекта выравнивания нет в каталоге.');
+      const query = alignment ? { ...params, alignment } : params;
+      const { transcript } = await this.bridge.call('transcript', transcriptId ? { ...query, transcriptId } : query);
       if (request !== this.request) return;
       if ((transcriptId && transcript?.transcriptId !== transcriptId) ||
-        (transcript && (transcript.streamIndex !== params.streamIndex ||
-          transcript.bundleId !== params.bundleId || transcript.revision !== params.revision))) {
+        (transcript && !matchesTranscript(transcript, query))) {
         throw new Error('Не найдена расшифровка для выбранной дорожки и модели.');
       }
+      if (!alignment) this.sourceId.set(transcript?.segments.length ? transcript.transcriptId : '');
       this.result.set(transcript);
-      this.finish(transcript ? 'Расшифровка готова' : '');
+      this.finish(transcript ? 'Расшифровка готова' : alignment ? 'Нет готового варианта со временем слов.' :
+        this.choice().savedOnly ? 'Нет сохранённой расшифровки.' : '');
       if (transcript?.segments.length) this.readDialogue(transcript, request);
     } catch (problem) {
       if (request === this.request) this.finish('', (problem as Problem).message);
@@ -248,20 +295,27 @@ export class Recognition {
 
   // @requirement REQ-GEN-001
   // @requirement REQ-RUN-004
-  async start() {
+  async start(align = false) {
     const params = this.params();
     if (!params || this.active() || this.loading() || this.exporting()) return;
-    ++this.request;
+    const alignment = this.alignment();
+    if (align) {
+      if (!alignment || this.aligner()?.state !== 'downloaded') return;
+    } else {
+      if (!this.selected() || this.choice().alignmentKey) return;
+      this.sourceId.set('');
+    }
+    const request = ++this.request;
     this.active.set(true);
-    this.status.set('Запуск распознавания…');
+    this.status.set(align ? 'Выравнивание слов…' : 'Запуск распознавания…');
     this.error.set('');
     this.result.set(null);
     this.stories.set({});
     try {
-      const { runId } = await this.bridge.call('transcribe', params);
-      if (this.active()) this.runId.set(runId);
+      const { runId } = await this.bridge.call('transcribe', align ? { ...params, alignment } : params);
+      if (request === this.request && this.active()) this.runId.set(runId);
     } catch (problem) {
-      this.finish('', (problem as Problem).message);
+      if (request === this.request) this.finish('', (problem as Problem).message);
     }
   }
 
@@ -292,18 +346,19 @@ export class Recognition {
   // @requirement REQ-ASR-008
   private receive(event: RunEvent) {
     if (!this.runId() || this.runId() !== event.runId) return;
+    const stage = event.stage === 'transcribe' && this.alignment() ? 'Выравнивание слов'
+      : event.stage === 'dialogue' && this.mode() !== 'dialogue' ? 'Подготовка кадров и анализ'
+      : stages[event.stage] ?? event.stage;
     switch (event.event) {
       case 'failed':
         if (event.error.code === 'transcriptUnavailable') {
           this.stories.set({});
           this.result.set(null);
         }
-        return this.finish('', `${stages[event.stage] ?? event.stage}: ${event.error.message}`);
+        return this.finish('', `${stage}: ${event.error.message}`);
       case 'stopped': return this.finish(event.stage === 'dialogue'
-        ? 'Восстановление сюжета остановлено' : 'Распознавание остановлено');
+        ? 'Восстановление сюжета остановлено' : this.alignment() ? 'Выравнивание остановлено' : 'Распознавание остановлено');
       case 'progress': {
-        const stage = event.stage === 'dialogue' && this.mode() !== 'dialogue'
-          ? 'Подготовка кадров и анализ' : stages[event.stage] ?? event.stage;
         const unit = event.stage === 'transcribe' ? ' мс' : '';
         const count = event.current != null && event.total != null ? ` · ${event.current} из ${event.total}${unit}` : '';
         this.status.set(stage + count);

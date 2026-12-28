@@ -41,6 +41,11 @@ class Word(TypedDict):
     endMs: NotRequired[int]
 
 
+class VoicedWord(Word):
+    voice: str
+    reason: str
+
+
 class AlignedSegment(TypedDict):
     segmentId: str
     words: list[Word]

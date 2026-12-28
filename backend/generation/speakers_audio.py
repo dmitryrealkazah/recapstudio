@@ -10,7 +10,7 @@ from threading import Event
 import numpy as np
 from numpy.typing import NDArray
 
-from backend.contracts.generation import Transcript
+from backend.contracts.generation import Transcript, VoicedWord
 from backend.generation import source
 
 type Vector = NDArray[np.float64]
@@ -26,6 +26,7 @@ class Voice:
     reason: str
     short_speech: bool = False
     local_speech: bool = False
+    words: tuple[VoicedWord, ...] = ()
 
     def sounding(self, left: int, right: int, start_ms: int) -> bool:
         windows = range((left - start_ms + 19) // 20 * 20, right - start_ms + 1, 20)
