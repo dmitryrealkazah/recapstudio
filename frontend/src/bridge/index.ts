@@ -50,7 +50,8 @@ type Phrase = { phraseId: string };
 type Empty = Record<string, never>;
 type Issue = Phrase & { kind: string; startFrame: number; endFrame: number; reason: string };
 type Model = { bundleId: string; revision: string };
-type Recognition = Model & Revision & { streamIndex: number };
+type Alignment = Model & { sourceTranscriptId: string };
+type Recognition = Model & Revision & { streamIndex: number; alignment?: Alignment };
 export type Face = { faceId: string; timeMs: number; jpeg: string };
 type Character = { id: string; name: string };
 type NameEvidence = {
@@ -253,6 +254,13 @@ export type Dialogue = {
   lines: { eventIds: string[]; text: string }[];
 };
 export type Transcript = Model & {
+  alignment?: Alignment & {
+    settings: string;
+    segments: {
+      segmentId: string; reason?: string;
+      words: { index: number; raw: string; normalized: string | null; startMs?: number; endMs?: number }[];
+    }[];
+  };
   transcriptId: string; title: string; streamIndex: number;
   segments: { segmentId: string; startMs: number; endMs: number; text: string }[];
 };
@@ -333,6 +341,7 @@ export type Operations = {
     standardRoot?: string;
     models: ModelEntry[];
     speechModels?: SpeechModelEntry[];
+    alignmentModels?: SpeechModelEntry[];
     faceModels?: SpeechModelEntry[];
     comparisonModels?: SpeechModelEntry[];
     activeDownload?: Attempt & Model;

@@ -137,6 +137,7 @@ def test_root_priority_and_reset(tmp_path: Path) -> None:
         for key, group in (
             ("models", "other"),
             ("speechModels", "speech"),
+            ("alignmentModels", "speech"),
             ("faceModels", "faces"),
         ):
             for entry in catalog[key]:

@@ -85,6 +85,7 @@ class Models(TypedDict):
     standardRoot: NotRequired[str]
     models: list[ModelEntry]
     speechModels: list[SpeechModelEntry]
+    alignmentModels: NotRequired[list[SpeechModelEntry]]
     faceModels: list[SpeechModelEntry]
     comparisonModels: NotRequired[list[SpeechModelEntry]]
     activeDownload: NotRequired[ActiveDownload]

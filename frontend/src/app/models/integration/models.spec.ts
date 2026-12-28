@@ -63,6 +63,19 @@ async function open(project?: Project) {
   };
 }
 
+// @verifies REQ-ASR-011
+it('показывает выравнивание отдельно от распознавания и устанавливает выбранную ревизию', async () => {
+  const ui = await open();
+  const ctc = { ...whisper, title: 'Прямой CTC', bundleId: 'internalhell/wav2vec2-large-ru-5ep' };
+  ui.reply({ models: [], alignmentModels: [ctc] });
+  await ui.settle();
+  expect(ui.text()).toContain('Выравнивание слов');
+  expect(ui.text()).not.toContain('Распознавание речи');
+  ui.action('Скачать', ctc.title).click();
+  await ui.settle();
+  expect(ui.commands.at(-1)?.params).toEqual({ bundleId: ctc.bundleId, revision: ctc.revision });
+});
+
 // @verifies REQ-MDL-010
 // @verifies REQ-MDL-011
 it('показывает отдельные комплекты сравнения с лицензиями и независимыми путями', async () => {

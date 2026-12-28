@@ -7,14 +7,21 @@ from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
+from typing import cast
 from uuid import uuid4
 
 from backend import models
 from backend.cache.files import Files, project_lock
 from backend.contracts import ModelVersion
-from backend.contracts.generation import AudioSource, RawSegment, Segment, Transcript
-from backend.generation import recognizer, source
-from backend.models.speech_catalog import speech_bundle
+from backend.contracts.generation import (
+    Alignment,
+    AudioSource,
+    RawSegment,
+    Segment,
+    Transcript,
+)
+from backend.generation import alignment, recognizer, source
+from backend.models.speech_catalog import ALIGNMENT, speech_bundle
 from backend.project import ProjectFile
 
 _VERSION = "pcm16-mono-16k-film-ms-v1"
@@ -126,12 +133,21 @@ def _read(
     return result
 
 
+# @requirement REQ-ASR-009
+def _aligned_key(key: str, source_id: str) -> str:
+    model = ALIGNMENT.model
+    inputs = (key, source_id, model.bundle_id, model.revision, alignment.SETTINGS)
+    return "transcript-" + sha256(json.dumps(inputs).encode()).hexdigest()
+
+
 # @requirement REQ-GEN-013
 def read_transcript(
     project: ProjectFile,
     stream_index: int,
     model: ModelVersion,
     transcript_id: str | None = None,
+    *,
+    source_id: str | None = None,
 ) -> dict[str, object] | None:
     film = project.draft.film
     if film is None or not film.is_file():
@@ -143,16 +159,36 @@ def read_transcript(
     files = Files(project)
     files.index()
     key = _key(film, stream_index, model)
-    result = _read(files, key, transcript_id)
+    result = _read(files, key, source_id)
     if (
         result is None
+        or "alignment" in result
         or result.get("bundleId") != model.bundle_id
         or result.get("revision") != model.revision
         or result.get("streamIndex") != stream_index
         or key != _key(film, stream_index, model)
     ):
         return None
-    return result
+    # Без выбора и без точного ID возвращаем только исходную ASR, в том числе старую.
+    current = str(result["transcriptId"])
+    if source_id is None and transcript_id in (None, current):
+        return result
+    variant = _read(files, _aligned_key(key, current), transcript_id)
+    if variant is None or variant["transcriptId"] == current:
+        return None
+    info = variant.get("alignment")
+    if (
+        not isinstance(info, dict)
+        or info.get("sourceTranscriptId") != current
+        or info.get("bundleId") != ALIGNMENT.model.bundle_id
+        or info.get("revision") != ALIGNMENT.model.revision
+        or info.get("settings") != alignment.SETTINGS
+        or any(variant.get(k) != v for k, v in result.items() if k != "transcriptId")
+        or key != _key(film, stream_index, model)
+        or _read(files, key, current) != result
+    ):
+        return None
+    return variant
 
 
 def read_transcript_by_id(
@@ -188,6 +224,7 @@ def transcribe(
     progress: Callable[[str, int, int], None],
     *,
     publish: Callable[[Path, Path], None] | None = None,
+    source_id: str | None = None,
 ) -> str:
     _check(stop)
     film = project.draft.film
@@ -196,6 +233,10 @@ def transcribe(
     progress("verify", 0, 1)
     bundle = speech_bundle(model)
     key = _key(film, stream_index, model)
+    if source_id is not None:
+        return _align(
+            project, film, stream_index, model, key, source_id, stop, progress, publish
+        )
     try:
         paths = models.verified_speech_paths(model, stop)
     except models.Cancelled as exc:
@@ -235,4 +276,64 @@ def transcribe(
         if key != _key(film, stream_index, model):
             raise ValueError("Фильм изменился во время распознавания")
         files.put(key, data, stop=stop, publish=publish)
+    return transcript_id
+
+
+# @requirement REQ-ASR-012
+# @requirement REQ-FACT-011
+def _align(
+    project: ProjectFile,
+    film: Path,
+    stream: int,
+    model: ModelVersion,
+    key: str,
+    source_id: str,
+    stop: Event,
+    progress: Callable[[str, int, int], None],
+    publish: Callable[[Path, Path], None] | None,
+) -> str:
+    original = read_transcript(project, stream, model)
+    if original is None or original["transcriptId"] != source_id:
+        raise ValueError("Исходная расшифровка недоступна или устарела")
+    try:
+        directory = models.verified_alignment_directory(stop)
+        owner = directory.lstat()
+        progress("verify", 1, 1)
+        _check(stop)
+        progress("audio", 0, 1)
+        with source.prepare(film, stream, stop) as audio:
+            progress("audio", 1, 1)
+            _check(stop)
+            with models.alignment_copy(directory, owner, stop) as private:
+                progress("transcribe", 0, audio.duration_ms)
+                _check(stop)
+                rows = alignment.align(
+                    audio,
+                    cast(list[Segment], original["segments"]),
+                    private,
+                    stop,
+                    lambda done, total: progress("transcribe", done, total),
+                )
+    except models.Cancelled as exc:
+        raise InterruptedError("Проверка модели остановлена") from exc
+    _check(stop)
+    transcript_id = uuid4().hex
+    info = Alignment(
+        sourceTranscriptId=source_id,
+        bundleId=ALIGNMENT.model.bundle_id,
+        revision=ALIGNMENT.model.revision,
+        settings=alignment.SETTINGS,
+        segments=rows,
+    )
+    data = json.dumps(
+        dict(original, transcriptId=transcript_id, alignment=info), ensure_ascii=False
+    ).encode()
+    # @requirement REQ-GEN-015
+    with project_lock(project):
+        _check(stop)
+        files = Files(project)
+        files.index()
+        if key != _key(film, stream, model) or _read(files, key, source_id) != original:
+            raise ValueError("Фильм или расшифровка изменились во время выравнивания")
+        files.put(_aligned_key(key, source_id), data, stop=stop, publish=publish)
     return transcript_id

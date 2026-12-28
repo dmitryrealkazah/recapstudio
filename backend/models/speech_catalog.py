@@ -103,6 +103,46 @@ GIGAAM = SpeechBundle(
 
 SPEECH_BUNDLES = (WHISPER, GIGAAM)
 
+# @requirement REQ-ASR-011
+ALIGNMENT = SpeechBundle(
+    ModelVersion(
+        "internalhell/wav2vec2-large-ru-5ep", "0595511b9ca3621f55f0fd5f8f4ef4c9edd0f07f"
+    ),
+    "Wav2Vec2 RU (прямой CTC)",
+    (
+        Weights(
+            "config.json",
+            2250,
+            "ddab21ba31c8762871d2f9fabb58a4dfa0b3903383094b7d12d0ee5be5397d05",
+        ),
+        Weights(
+            "model.safetensors",
+            1261967380,
+            "b254095ba07d7a677beef93be7fdcd8cef7c70508f26fd6d7c393289c63412b2",
+        ),
+        Weights(
+            "preprocessor_config.json",
+            256,
+            "ffc72f475cd79680d5d659fbaefc691cdbcee5c9703a15faf708a5e91452a8d8",
+        ),
+        Weights(
+            "special_tokens_map.json",
+            96,
+            "9046da57c270c8e74d0f38832b4adce269c9d914ef21d2a0925e7772152dd793",
+        ),
+        Weights(
+            "tokenizer_config.json",
+            1120,
+            "84233fa817d20ba6e3470dc33df489b8fa89d5f53323fd9fe8ea08a5b315d709",
+        ),
+        Weights(
+            "vocab.json",
+            468,
+            "94af9bc439fe8a64657b1898505fe2bd1a78e2ef8ad24b7dbdc3c6f921cf0953",
+        ),
+    ),
+)
+
 
 def speech_bundle(model: ModelVersion) -> SpeechBundle:
     for bundle in SPEECH_BUNDLES:

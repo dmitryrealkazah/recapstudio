@@ -45,7 +45,7 @@ function describe(entry: ModelEntry | SpeechModelEntry) {
 
 // @requirement REQ-CAST-001
 function groups(models: ModelEntry[], speech: SpeechModelEntry[], faces: SpeechModelEntry[] = [],
-  comparison: SpeechModelEntry[] = []) {
+  comparison: SpeechModelEntry[] = [], alignment: SpeechModelEntry[] = []) {
   const result = [{
     title: 'Комплекты GGUF',
     hint: 'Оба комплекта проверены с llama.cpp b13604. Выберите модель в параметрах проекта.',
@@ -60,6 +60,12 @@ function groups(models: ModelEntry[], speech: SpeechModelEntry[], faces: SpeechM
     title: 'Персонажи',
     hint: 'YuNet находит лица в кадре, SFace сравнивает их. Распознавание работает локально на процессоре.',
     cards: faces.map(describe),
+  });
+  // @requirement REQ-ASR-011
+  if (alignment.length) result.unshift({
+    title: 'Выравнивание слов',
+    hint: 'Уточняет время слов готовой расшифровки без повторного распознавания. Нужны CUDA и uv sync --locked --extra speech.',
+    cards: alignment.map(describe),
   });
   if (speech.length) result.unshift({
     title: 'Распознавание речи',
@@ -193,7 +199,7 @@ export class Models {
     try {
       // @requirement REQ-MDL-012
       const { models, speechModels = [], faceModels = [], comparisonModels = [], activeDownload,
-        modelRoot, standardRoot } =
+        alignmentModels = [], modelRoot, standardRoot } =
         await this.bridge.call('models', { locations: true });
       if (request !== this.request || this.disconnected()) return;
       if (this.root() !== modelRoot) this.draft.set(modelRoot ?? '');
@@ -201,7 +207,7 @@ export class Models {
       this.standard.set(standardRoot ?? '');
       const outcomes = { ...this.outcomes() };
       const previousCards = this.catalog().flatMap(group => group.cards);
-      for (const model of [...models, ...speechModels, ...faceModels, ...comparisonModels]) {
+      for (const model of [...models, ...speechModels, ...faceModels, ...comparisonModels, ...alignmentModels]) {
         const id = key(model);
         const previous = previousCards.find(card => card.key === id);
         if (model.state === 'downloaded' &&
@@ -211,7 +217,7 @@ export class Models {
       }
       if (activeDownload) delete outcomes[key(activeDownload)];
       this.outcomes.set(outcomes);
-      this.catalog.set(groups(models, speechModels, faceModels, comparisonModels));
+      this.catalog.set(groups(models, speechModels, faceModels, comparisonModels, alignmentModels));
       this.catalogError.set('');
       if (activeDownload?.runId !== this.attempt()?.runId) {
         this.attempt.set(activeDownload);

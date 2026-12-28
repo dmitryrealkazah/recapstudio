@@ -9,7 +9,7 @@ import shutil
 import stat
 import time
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPMessage, HTTPResponse, IncompleteRead
 from pathlib import Path
@@ -25,7 +25,12 @@ from backend.models import _staging, storage
 from backend.models.catalog import CANDIDATES, Bundle, InstallBundle
 from backend.models.comparison import COMPARISON_BUNDLES
 from backend.models.face_catalog import FACE, FaceBundle
-from backend.models.speech_catalog import GIGAAM, SPEECH_BUNDLES, SpeechBundle
+from backend.models.speech_catalog import (
+    ALIGNMENT,
+    GIGAAM,
+    SPEECH_BUNDLES,
+    SpeechBundle,
+)
 
 Stage = Literal["download", "verify"]
 Progress = Callable[[Stage, int, int, str], None]
@@ -145,6 +150,11 @@ def _snapshot(directory: Path, bundle: InstallBundle) -> bytes:
         allowed = {directory / file.filename for file in bundle.files}
         if set(directory.iterdir()) - allowed - {directory / ".verified"}:
             raise Damaged("Посторонние файлы в каталоге GigaAM.")
+    if bundle.model == ALIGNMENT.model:
+        # Transformers ищет также необязательные конфигурации и адаптеры.
+        allowed_names = {w.filename for w in bundle.files} | {".verified", "README.md"}
+        if any(path.name not in allowed_names for path in directory.iterdir()):
+            raise Damaged("Посторонние файлы в каталоге выравнивания.")
     records = []
     for weights in bundle.files:
         try:
@@ -207,7 +217,7 @@ def face_model() -> FaceEntry:
 
 
 def install_bundles() -> tuple[InstallBundle, ...]:
-    return (*CANDIDATES, *SPEECH_BUNDLES, FACE, *COMPARISON_BUNDLES.values())
+    return (*CANDIDATES, *SPEECH_BUNDLES, ALIGNMENT, FACE, *COMPARISON_BUNDLES.values())
 
 
 class _Redirect(HTTPRedirectHandler):
@@ -446,6 +456,36 @@ def verified_speech_paths(
     bundle = _find(model, SPEECH_BUNDLES)
     directory = _verified_directory(bundle, cancel or Event())
     return tuple(directory / file.filename for file in bundle.files)
+
+
+# @requirement REQ-ASR-004
+def verified_alignment_directory(stop: Event) -> Path:
+    return _verified_directory(ALIGNMENT, stop)
+
+
+# @requirement REQ-ASR-004
+@contextmanager
+def alignment_copy(
+    directory: Path, owner: os.stat_result, stop: Event
+) -> Iterator[Path]:
+    """Transformers открывает файлы по очереди: даём ему только проверенную копию."""
+
+    def snapshot() -> bytes:
+        _check(stop)
+        if location(ALIGNMENT).directory != directory or not os.path.samestat(
+            owner, directory.lstat()
+        ):
+            raise Damaged("Изменилась папка комплекта выравнивания.")
+        return _snapshot(directory, ALIGNMENT)
+
+    before = snapshot()
+    with TemporaryDirectory(prefix="recap-weights-") as root, ExitStack() as cleanup:
+        private, _ = _fetch(Path(root), ALIGNMENT, stop, None, cleanup, directory)
+        if snapshot() != before:
+            raise Damaged("Комплект выравнивания изменился во время копирования.")
+        yield private
+        if snapshot() != before:
+            raise Damaged("Комплект изменился во время выравнивания.")
 
 
 # @requirement REQ-CAST-001

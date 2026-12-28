@@ -29,9 +29,33 @@ class RawSegment:
 type SpeechProgress = Callable[[int, int], None]  # обработано и всего, мс WAV
 
 
+class AlignmentParams(Model):
+    sourceTranscriptId: str
+
+
+class Word(TypedDict):
+    index: int
+    raw: str
+    normalized: str | None
+    startMs: NotRequired[int]
+    endMs: NotRequired[int]
+
+
+class AlignedSegment(TypedDict):
+    segmentId: str
+    words: list[Word]
+    reason: NotRequired[str]
+
+
+class Alignment(AlignmentParams):
+    settings: str
+    segments: list[AlignedSegment]
+
+
 class TranscribeParams(Model):
     inputRevision: str
     streamIndex: int
+    alignment: NotRequired[AlignmentParams]
 
 
 class TranscriptParams(TranscribeParams):
@@ -64,6 +88,7 @@ class Transcript(Model):
     title: str
     streamIndex: int
     segments: list[Segment]
+    alignment: NotRequired[Alignment]
 
 
 class TranscriptResult(TypedDict):

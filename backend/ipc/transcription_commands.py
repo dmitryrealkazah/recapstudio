@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event
 
 from backend.contracts import ModelVersion, generation, ipc
-from backend.models.speech_catalog import SPEECH_BUNDLES
+from backend.models.speech_catalog import ALIGNMENT, SPEECH_BUNDLES
 from backend.project import AudioProbe, ProjectFile
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,7 @@ class Selection:
     model: ModelVersion
     transcript_id: str | None
     probe: AudioProbe | None
+    source_id: str | None = None
 
     # @requirement REQ-GEN-001
     def check_track(self, stop: Event) -> None:
@@ -55,10 +56,24 @@ def selection(
         if not isinstance(value, str) or not value.strip() or "\0" in value:
             raise ValueError("Неверный идентификатор расшифровки")
         transcript_id = value
+    source_id = None
+    if "alignment" in fields:
+        params = fields.pop("alignment")
+        if not isinstance(params, dict):
+            raise InvalidModel("Нужны параметры выравнивания")
+        source_id = params.get("sourceTranscriptId")
+        if not isinstance(source_id, str) or not source_id.strip() or "\0" in source_id:
+            raise ValueError("Нужен идентификатор исходной расшифровки")
+        if params != generation.AlignmentParams(
+            sourceTranscriptId=source_id,
+            bundleId=ALIGNMENT.model.bundle_id,
+            revision=ALIGNMENT.model.revision,
+        ):
+            raise InvalidModel("Укажите комплект выравнивания из каталога")
     for bundle in SPEECH_BUNDLES:
         model = bundle.model
         if fields == {"bundleId": model.bundle_id, "revision": model.revision}:
-            return Selection(project, stream, model, transcript_id, probe)
+            return Selection(project, stream, model, transcript_id, probe, source_id)
     raise InvalidModel("Укажите bundleId и revision модели распознавания из каталога")
 
 
@@ -69,7 +84,11 @@ def read(choice: Selection, stop: Event) -> dict[str, object] | None:
 
     choice.check_track(stop)
     result = read_transcript(
-        choice.project, choice.stream, choice.model, choice.transcript_id
+        choice.project,
+        choice.stream,
+        choice.model,
+        choice.transcript_id,
+        source_id=choice.source_id,
     )
     if result is not None and (
         result.get("bundleId") != choice.model.bundle_id
@@ -115,7 +134,13 @@ def run(
         # @requirement REQ-ASR-008
         # @requirement REQ-GEN-002
         transcript_id = transcribe(
-            choice.project, choice.stream, choice.model, stop, progress, publish=publish
+            choice.project,
+            choice.stream,
+            choice.model,
+            stop,
+            progress,
+            publish=publish,
+            source_id=choice.source_id,
         )
         return generation.Transcribed(
             type="event",

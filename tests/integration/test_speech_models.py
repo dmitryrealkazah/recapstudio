@@ -14,9 +14,16 @@ import pytest
 from backend import models
 from backend.cache import clear_cache
 from backend.contracts import ModelVersion, Weights
+from backend.ipc import model_commands
 from backend.models import _staging
 from backend.models.catalog import QWEN_4B
-from backend.models.speech_catalog import GIGAAM, WHISPER, SpeechBundle
+from backend.models.speech_catalog import (
+    ALIGNMENT,
+    GIGAAM,
+    WHISPER,
+    SpeechBundle,
+    speech_bundle,
+)
 from backend.project import Draft, create_project, open_project
 
 
@@ -50,6 +57,72 @@ def network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(models, "build_opener", Mock(return_value=opener))
     result: Mock = opener.open
     return result
+
+
+# @verifies REQ-ASR-001
+# @verifies REQ-ASR-011
+def test_alignment_install(
+    network: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundle = replace(ALIGNMENT, files=tuple(map(small, ALIGNMENT.files)))
+    monkeypatch.setattr(models, "ALIGNMENT", bundle)
+    model = bundle.model
+    catalog = model_commands.catalog(locations=True)
+    (entry,) = catalog["alignmentModels"]
+    assert entry["bundleId"] == model.bundle_id == "internalhell/wav2vec2-large-ru-5ep"
+    assert entry["revision"] == "0595511b9ca3621f55f0fd5f8f4ef4c9edd0f07f"
+    assert {file["filename"] for file in entry["files"]} == {
+        "config.json",
+        "model.safetensors",
+        "preprocessor_config.json",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+        "vocab.json",
+    }
+    assert [item["title"] for item in catalog["speechModels"]] == [
+        WHISPER.title,
+        GIGAAM.title,
+    ]
+    with pytest.raises(ValueError):
+        speech_bundle(model)
+    network.assert_not_called()
+    destination = tmp_path / "свои веса"
+    models.download(model, Event(), destination=destination)
+    assert network.call_count == 6
+    network.reset_mock()
+    folder = destination / model.revision
+    assert models.verified_alignment_directory(Event()) == folder
+    models.download(model, Event(), existing=folder)
+    assert (
+        model_commands.catalog(locations=True)["alignmentModels"][0]["state"]
+        == "downloaded"
+    )
+    network.assert_not_called()
+
+
+# @verifies REQ-ASR-004
+# @verifies REQ-GEN-002
+def test_alignment_damage(network: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = replace(ALIGNMENT, files=tuple(map(small, ALIGNMENT.files)))
+    monkeypatch.setattr(models, "ALIGNMENT", bundle)
+    models.download(bundle.model, Event())
+    network.reset_mock()
+    folder = models.verified_alignment_directory(Event())
+    extra = folder / "adapter_config.json"
+    extra.touch()
+    with pytest.raises(models.Damaged, match="Посторонние"):
+        models.verified_alignment_directory(Event())
+    extra.unlink()
+    for file in bundle.files:
+        path = folder / file.filename
+        path.unlink()
+        with pytest.raises(models.Damaged, match="Отсутствует"):
+            models.verified_alignment_directory(Event())
+        path.write_bytes(b"x" * file.size_bytes)
+        with pytest.raises(models.Damaged, match="SHA-256"):
+            models.verified_alignment_directory(Event())
+        path.write_bytes(file.filename.encode())
+    network.assert_not_called()
 
 
 # @verifies REQ-ASR-002

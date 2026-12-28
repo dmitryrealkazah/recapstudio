@@ -8,7 +8,7 @@ from backend.contracts import ModelVersion, Weights, ipc
 from backend.models import storage
 from backend.models.catalog import Bundle
 from backend.models.comparison import COMPARISON_BUNDLES
-from backend.models.speech_catalog import SpeechBundle
+from backend.models.speech_catalog import ALIGNMENT, SpeechBundle
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +48,10 @@ def catalog(*, locations: bool = False) -> ipc.Models:
         result["standardRoot"] = str(standard)
         result["modelRoot"] = str(root) if root else ""
         result["comparisonModels"] = []
+        result["alignmentModels"] = []
     for bundle in models.install_bundles():
         comparison = bundle in COMPARISON_BUNDLES.values()
-        if comparison and not locations:
+        if (comparison or bundle.model == ALIGNMENT.model) and not locations:
             continue
         selected = models.location(bundle)
         state = models.status(bundle, selected)
@@ -90,6 +91,8 @@ def catalog(*, locations: bool = False) -> ipc.Models:
             # @requirement REQ-MDL-012
             if comparison:
                 result["comparisonModels"].append(entry)
+            elif bundle.model == ALIGNMENT.model:
+                result["alignmentModels"].append(entry)
             # @requirement REQ-ASR-001
             # @requirement REQ-ASR-004
             elif isinstance(bundle, SpeechBundle):

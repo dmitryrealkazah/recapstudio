@@ -30,6 +30,12 @@ T31: `Systran/faster-whisper-large-v3` — CTranslate2. Передавать `Wh
 
 T41: для `v4_rnnt` из `salute-developers/GigaAM` выбрана официальная публикация `ai-sage/GigaAM-v4` в формате Transformers, ветка `rnnt` закреплена по SHA. Это не SSL и не `.ckpt` для `gigaam.load_model`. В `config.json` указаны `model_name: rnnt` и оба токенизатора. Для `transcribe_longform` нужны также `vad_config.json` и `vad.safetensors`. `modeling_gigaam.py` — исполняемый код из комплекта: не импортировать при установке, перед запуском проверить его SHA-256 вместе с остальными файлами. T41 предстоит проверить локальную загрузку без сети и без ранее заполненного кэша Transformers.
 
+## Выравнивание слов
+
+После T119 выбран прямой CTC с `internalhell/wav2vec2-large-ru-5ep@0595511b9ca3621f55f0fd5f8f4ef4c9edd0f07f` (Apache-2.0 по карточке издателя, происхождение и условия — `alignment_research.md`). Веса не входят в приложение. `models({locations: true})` возвращает `alignmentModels` отдельно от `speechModels`. В общей папке комплект лежит в `speech/<ревизия>`. При подключении папки нужны ровно шесть файлов `ALIGNMENT` из `speech_catalog.py`; допустимы также `README.md` и маркер `.verified`.
+
+Для нового выравнивания нужны `uv sync --locked --extra speech`, CUDA и место во временной папке под копию комплекта (1 261 971 570 байт) помимо WAV. После подготовки звука приложение копирует шесть файлов в отдельную временную папку и проверяет SHA-256 копии. Transformers открывает только эту копию в автономном режиме с `use_safetensors=True`. WhisperX и таблицы Punkt не нужны. Для чтения результата не нужны ни веса выравнивания, ни веса распознавания.
+
 ## Загрузка пар GGUF для S06
 
 Обе пары из `qwen-runtime.md` — кандидаты для испытаний. `downloaded` означает, что размеры и SHA-256 обоих файлов проверены при публикации. Это не подтверждает совместимость с `llama-server`, не создаёт `Runtime` и не разрешает сборку. Источник размеров и SHA-256 в `catalog.py` — LFS-метаданные `https://huggingface.co/api/models/<bundle_id>/tree/<revision>`.
