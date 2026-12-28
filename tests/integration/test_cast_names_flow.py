@@ -175,23 +175,27 @@ def test_two_roles_and_visible_speech(
     assert address["jpeg"] == "Z2hp" and address["speaker"] == "P002"
     assert address["addressee"] == address["subject"] == "P001"
     assert address["timeMs"] == start and address["text"] == "Вера, ты здесь?"
+    store.automate(project, before["castId"], os.replace, names=result)
+    assert store.catalog(project) == before
+    assert store.story_sources(project, transcript)[0][1][12][0]["name"] == "Старое"
 
 
 # @verifies REQ-CAST-007
 # @verifies REQ-CAST-009
 @pytest.mark.parametrize(
-    "partial, count, between",
+    "selection, count, between",
     [
-        (False, 2, False),
-        (True, 2, False),
-        (False, 1, False),
-        (False, 3, False),
-        (False, 2, True),
-        (False, 3, True),
+        ("mention", 2, False),
+        ("missed", 2, False),
+        ("partial", 2, False),
+        ("missed", 1, False),
+        ("missed", 3, False),
+        ("missed", 2, True),
+        ("missed", 3, True),
     ],
 )
 def test_missed_exchange(
-    tmp_path: Path, partial: bool, count: int, between: bool
+    tmp_path: Path, selection: str, count: int, between: bool
 ) -> None:
     film = tmp_path / "film.mkv"
     film.write_bytes(b"film")
@@ -241,11 +245,21 @@ def test_missed_exchange(
             yield i, png
 
     first = {"segmentId": "s1", "name": "Борис", "kind": "self"}
+    dialogue = (
+        [
+            dict(s, status="unknown", basis="unknown", voice="", faceId="")
+            for s in segments
+        ]
+        if selection == "mention"
+        else None
+    )
     server = Mock()
 
     def chat(request: dict[str, Any]) -> dict[str, Any]:
         content = request["messages"][1]["content"]
-        rows = [first] if partial else []
+        rows = [first] if selection == "partial" else []
+        if dialogue and isinstance(content, str):
+            rows = [dict(first, kind="mention")]
         if isinstance(content, list):
             assert sum(c["type"] == "image_url" for c in content) == count
             if between:
@@ -255,7 +269,7 @@ def test_missed_exchange(
                     if c["type"] == "text"
                 ]
             assert json.loads(content[0]["text"])["candidates"] == [
-                ["s1", "Борис"],
+                *([] if dialogue else [["s1", "Борис"]]),
                 ["s2", "Рита"],
                 ["s3", "Рита"],
             ]
@@ -283,23 +297,32 @@ def test_missed_exchange(
         patch.object(names, "_check_film"),
     ):
         connect.return_value.__enter__.return_value = server
-        result = names.identify(project, transcript, target, Event(), Mock())
+        result = names.identify(
+            project, transcript, target, Event(), Mock(), dialogue=dialogue
+        )
     assert server.chat.call_count == 2
     version = store.cast_id(project)
     assert version
-    store.automate(project, version, os.replace, names=result)
+    saved = (
+        {"voiceModel": "tracks", "transcriptId": "t", "speakers": dialogue}
+        if dialogue
+        else None
+    )
+    store.automate(project, version, os.replace, names=result, dialogues=saved)
     catalog = store.catalog(project)
     assert catalog
+    if dialogue:
+        assert catalog["dialogues"]["speakers"][1]["mentionedName"] == "Борис"
     for group in catalog["groups"]:
         assert not group["name"] and not group.get("autoName")
         rows = group.get("evidence", [])
         if count != 2:
             assert not rows
             continue
-        if partial and group["id"] == "P001":
+        if selection == "partial" and group["id"] == "P001":
             assert rows[0]["speaker"] == "P001" and rows[0]["text"] == lines[1]
             rows = rows[1:]
-        assert [r["text"] for r in rows] == lines[2 if partial else 1 :]
+        assert [r["text"] for r in rows] == lines[1 if selection == "missed" else 2 :]
         for row in rows:
             assert not (
                 row["speaker"] or row["addressee"] or row["subject"] or row["conflict"]

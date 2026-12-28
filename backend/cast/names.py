@@ -86,6 +86,16 @@ def _profile_reason(person: str) -> str:
     )
 
 
+def _denial(item: Json, reply: Segment, forms: set[str]) -> bool:
+    if not any(name_model.denies(reply["text"], form) for form in forms):
+        return False
+    item["conflict"] = True
+    item["denialSegmentId"] = reply["segmentId"]
+    item["denialText"] = reply["text"]
+    item["reason"] += f" Адресат отрицает имя: {reply['text']}"
+    return True
+
+
 # @requirement REQ-CAST-009
 def _evidence(
     row: Json,
@@ -112,16 +122,43 @@ def _evidence(
     if (speaker and speaker not in during) or (other and other not in visible):
         return None
     confirmed = speaking.get(i, "")
-    if confirmed and speaker and confirmed != speaker:
-        return None
-    if confirmed == other and confirmed:
-        return None
     strong = bool(confirmed and confirmed == speaker)
     reason = "Представление." if intro else "Обращение."
+    details: Json = {}
+    if intro and (alias := name_model.variant(segment["text"], row["name"])):
+        details["variant"] = alias
+        reason += f" Назван вариант: {alias}."
+        if not name_model.explicit_name(segment["text"]):
+            details["ambiguousIntroduction"] = True
+            reason += " Первая форма может быть ролью. Нужно отдельное представление."
+    reply = None
+    if not intro and i + 1 in near and speaking.get(i + 1) == other:
+        reply = i + 1
+    elif (
+        not intro
+        and i >= 3
+        and i - 1 in near
+        and speaking.get(i - 1) == other
+        and name_model.exchange(segments[i - 3 : i + 1])
+        and all(k + 1 in _near(segments, k) for k in range(i - 3, i))
+    ):
+        reply = i - 1
+    if reply is not None:
+        details["replySegmentId"] = segments[reply]["segmentId"]
+        reason += f" Встречная реплика: {details['replySegmentId']}."
     # @requirement REQ-FACT-010
     profile = (hints or {}).get(i)
-    conflict = bool(profile and (profile == other or (speaker and profile != speaker)))
-    if profile:
+    conflict = bool(
+        confirmed and (confirmed == other or (speaker and confirmed != speaker))
+    )
+    if conflict:
+        if intro:
+            details["observedSpeakerId"] = confirmed
+        reason += f" Артикуляция у {confirmed} противоречит распределению ролей."
+        speaker = confirmed
+        strong = False
+    elif profile:
+        conflict = bool(profile == other or (speaker and profile != speaker))
         reason += _profile_reason(profile)
         if conflict:
             reason += " Профиль противоречит распределению ролей."
@@ -131,6 +168,8 @@ def _evidence(
         if hints is not None:
             speaker = ""
         reason += " Говорящий не подтверждён по голосу и движению губ."
+    elif details.get("ambiguousIntroduction"):
+        strong = False
     elif (
         intro
         and not re.search(r"\b(?:я|меня|мо[её] имя)\b", segment["text"], re.IGNORECASE)
@@ -149,14 +188,13 @@ def _evidence(
     ):
         strong = False
         reason += " Отдельное имя без подтверждения знакомства."
-    elif not intro and (
-        len(visible) != 2 or not any(speaking.get(k) == other for k in near - {i})
-    ):
+    elif not intro and (len(visible) != 2 or reply is None):
         strong = False
         reason += " Нет однозначной встречной реплики адресата."
     else:
         reason += " Голос и движение губ согласуются с распределением ролей."
-    return {
+    item = {
+        **details,
         "name": row["name"],
         "segmentId": segment["segmentId"],
         "text": segment["text"],
@@ -168,7 +206,10 @@ def _evidence(
         "subject": owner,
         "reason": reason,
         "conflict": conflict,
-    }, strong
+    }
+    if reply is not None and _denial(item, segments[reply], {row["name"]}):
+        strong = False
+    return item, strong
 
 
 def _sources(claims: list[tuple[Json, bool]]) -> Iterator[tuple[Json, bool]]:
@@ -187,6 +228,9 @@ def _sources(claims: list[tuple[Json, bool]]) -> Iterator[tuple[Json, bool]]:
         for role in ("speaker", "addressee"):
             ids = {v[role] for v, _ in variants if v[role]}
             conflict |= len(ids) > 1
+            if len(ids) > 1:
+                label = "Говорящие" if role == "speaker" else "Адресаты"
+                item["reason"] += f" {label}: {', '.join(sorted(ids))}."
             item[role] = next(iter(ids)) if len(ids) == 1 and not mixed else ""
         if conflict:
             item["conflict"] = True
@@ -202,10 +246,24 @@ def _confirmed(
     # Сначала наиболее разнесённые эпизоды. Повтор знакомства в конце
     # не отменяет независимого обращения в середине фильма.
     for episode, intro in intros:
+        accepted = {intro["name"].casefold()}
+        if intro.get("variant"):
+            accepted.add(intro["variant"].casefold())
         for other, address in sorted(
             addresses, key=lambda pair: abs(pair[0] - episode), reverse=True
         ):
-            if other != episode and independent(intro, address):
+            if (
+                other != episode
+                and intro["segmentId"] != address["segmentId"]
+                and address["name"].casefold() in accepted
+                and independent(intro, address)
+            ):
+                intro["addressSegmentId"] = address["segmentId"]
+                address["introSegmentId"] = intro["segmentId"]
+                intro["reason"] += f" Подтверждено обращением: {address['segmentId']}."
+                address["reason"] += (
+                    f" Независимо от представления: {intro['segmentId']}."
+                )
                 return str(intro["name"])
     return ""
 
@@ -221,6 +279,17 @@ def _resolve(
     result: dict[str, Json] = {p: {"name": "", "evidence": []} for p in groups}
     owners: dict[str, set[str]] = defaultdict(set)
     names: dict[str, set[str]] = defaultdict(set)
+    ambiguous: dict[str, set[str]] = defaultdict(set)
+    declared: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    subjects: dict[str, set[str]] = defaultdict(set)
+    # Кадр спорного представления принадлежит группе, выбранной моделью.
+    # Не переносим миниатюру между группами: связываем их по ID источника.
+    disputes: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for row, _ in claims:
+        if observed := row.get("observedSpeakerId"):
+            proposed = row["subject"]
+            disputes[observed][row["segmentId"]].add(proposed)
+            disputes[proposed][row["segmentId"]].add(observed)
     # Экспериментальная граница эпизодов — разрыв диалога, а не смена
     # плана, номер запроса или несколько реплик в одном знакомстве.
     breaks = [
@@ -230,25 +299,74 @@ def _resolve(
     addresses: dict[str, list[tuple[int, Json]]] = defaultdict(list)
     for item, strong in _sources(claims):
         p, name = item["subject"], item["name"].casefold()
+        subjects[item["segmentId"]].add(p)
         owners[name].add(p)
-        names[p].add(name)
         result[p]["evidence"].append(item)
+        # Учитываем обе формы при поиске тёзок, но не как самостоятельные
+        # назначения, противоречащие отдельному представлению того же героя.
+        if item.get("ambiguousIntroduction"):
+            alias = item["variant"].casefold()
+            owners[alias].add(p)
+            ambiguous[p].update((name, alias))
+            continue
+        names[p].add(name)
+        if alias := item.get("variant"):
+            owners[alias.casefold()].add(p)
+            names[p].add(alias.casefold())
+            if strong and p == item["speaker"]:
+                declared[p][name].add(alias.casefold())
         if strong:
             episodes = intros if p == item["speaker"] else addresses
             episodes[p].append((bisect_left(breaks, item["timeMs"] + 1), item))
-    for p, values in names.items():
-        rows = result[p]["evidence"]
-        if (
-            len(values) > 1
-            or any(len(owners[n]) > 1 for n in values)
-            or any(row.get("conflict") for row in rows)
-        ):
+    by_id = {s["segmentId"]: s for s in segments}
+    for p, group in result.items():
+        rows = group["evidence"]
+        if not rows:
+            continue
+        values = names[p]
+        # Не строим цепочки вариантов и не склеиваем разные полные имена
+        # по общему сокращению. Нужна одна явная исходная форма.
+        forms = declared[p]
+        unique = len(values) <= 1 or (
+            len(forms) == 1 and values == set(forms) | next(iter(forms.values()))
+        )
+        rivals = set().union(*(owners[n] for n in values | ambiguous[p])) - {p}
+        for participants in disputes[p].values():
+            rivals.update(participants)
+        for row in rows:
+            rivals.update(subjects[row["segmentId"]] - {p})
+            # В ответ на обращение по сокращению герой может отрицать полную форму.
+            if (
+                len(values) > 1
+                and "replySegmentId" in row
+                and "denialSegmentId" not in row
+            ):
+                _denial(
+                    row, by_id[row["replySegmentId"]], values - {row["name"].casefold()}
+                )
+        denials = {row["denialSegmentId"] for row in rows if "denialSegmentId" in row}
+        if not unique or rivals or any(row.get("conflict") for row in rows):
             for item in rows:
                 item["conflict"] = True
                 item["reason"] += " Противоречивые назначения имени."
+                if disputes[p] or denials:
+                    item["conflictSegmentIds"] = sorted(disputes[p].keys() | denials)
+                    item["reason"] += (
+                        f" Противоречащие реплики: {', '.join(item['conflictSegmentIds'])}."
+                    )
+                if rivals:
+                    item["conflictingIds"] = sorted(rivals)
+                    item["reason"] += (
+                        f" Другие претенденты: {', '.join(item['conflictingIds'])}."
+                    )
         else:
-            result[p]["name"] = _confirmed(intros[p], addresses[p], independent)
-            if result[p]["name"]:
+            presentations = [
+                pair
+                for pair in intros[p]
+                if not forms or pair[1]["name"].casefold() in forms
+            ]
+            group["name"] = _confirmed(presentations, addresses[p], independent)
+            if group["name"]:
                 continue
             for item in rows:
                 item["reason"] += (
@@ -264,6 +382,7 @@ def _review_exchanges(
     exchanges: dict[int, list[Json]],
     seen: dict[int, dict[str, tuple[str, str]]],
     hints: dict[int, str] | None = None,
+    mentions: dict[int, list[str]] | None = None,
 ) -> None:
     """Добавляем подсказки после разрешения конфликтов, не как назначения."""
     attributed = {
@@ -275,7 +394,7 @@ def _review_exchanges(
         if len(people) != 2:
             continue
         for i, row in enumerate(rows, start + 1):
-            if row["segmentId"] in attributed:
+            if row["segmentId"] in attributed or (mentions and mentions.get(i)):
                 continue
             reason = (
                 "Знакомство двух участников. Неизвестно, кому принадлежит имя."
@@ -327,10 +446,21 @@ def identify(
     if len(index) != len(segments):
         raise ValueError("Повторный ID реплики.")
     # @requirement REQ-CAST-009
+    # @requirement REQ-FACT-013
+    narration = set()
+    mentions: dict[int, list[str]] = defaultdict(list)
     if dialogue is not None:
-        for segment, line in zip(segments, dialogue, strict=True):
+        for i, (segment, line) in enumerate(zip(segments, dialogue, strict=True)):
+            if any(line.get(k) != v for k, v in segment.items()):
+                raise ValueError("Карта голосов не соответствует расшифровке")
+            if line["basis"] == "narrator":
+                narration.add(i)
             line.pop("mentionedName", None)
+            line.pop("kinship", None)
+            if relations := name_model.kinship(segment["text"]):
+                line["kinship"] = relations
             if mentioned := name_model.mentioned_name(segment["text"]):
+                mentions[i].append(mentioned)
                 line["mentionedName"] = mentioned
     empty: dict[str, Json] = {p: {"name": "", "evidence": []} for p in groups}
     if not any(not g.excluded for g in cast.groups.values()) or not segments:
@@ -364,14 +494,19 @@ def identify(
         for start in blocks:
             for row in name_model.select(server, stop, segments, start, start + batch):
                 i = index[row["segmentId"]]
-                if dialogue is None or "mentionedName" not in dialogue[i]:
+                if row["kind"] == "mention" or i in narration:
+                    if row["name"] not in mentions[i]:
+                        mentions[i].append(row["name"])
+                else:
                     candidates[i].append(row)
             advance()
         exchanges = {}
         for start in range(len(segments) - 3):
             rows = name_model.exchange(segments[start : start + 4])
-            if not rows or any(
-                j + 1 not in _near(segments, j) for j in range(start, start + 3)
+            if (
+                not rows
+                or not narration.isdisjoint(range(start, start + 4))
+                or any(j + 1 not in _near(segments, j) for j in range(start, start + 3))
             ):
                 continue
             exchanges[start] = rows
@@ -382,6 +517,20 @@ def identify(
                 ):
                     candidates[i].append(row)
         name_model.addresses(segments, candidates, stop)
+        # Упоминание остаётся у исходной реплики, не в основаниях лица
+        # на кадре. Повторный отбор по второму лицу также не обходит запрет.
+        for i in narration | mentions.keys():
+            if dialogue is not None and mentions[i]:
+                dialogue[i]["mentionedName"] = ", ".join(mentions[i])
+            if i in narration:
+                candidates.pop(i, None)
+            elif i in candidates:
+                excluded = {name.casefold() for name in mentions[i]}
+                candidates[i] = [
+                    r for r in candidates[i] if r["name"].casefold() not in excluded
+                ]
+                if not candidates[i]:
+                    del candidates[i]
         if candidates:
             video = admit(project, stop)
             film = project.draft.film
@@ -426,11 +575,12 @@ def identify(
             if dialogue is not None:
                 speaking = {}
                 profile_hints = {}
+                frame_groups = {f"f{f}": set(ids) for f, ids in thumbs.items()}
                 for i, row in enumerate(dialogue):
                     if row["status"] != "candidate" or not row["faceId"]:
                         continue
-                    if row["basis"] == "direct":
-                        speaking[i] = row["faceId"]
+                    if direct := store.direct_face(row, frame_groups):
+                        speaking[i] = direct
                     elif row["basis"] == "profile":
                         profile_hints[i] = row["faceId"]
             elif profiles:
@@ -525,7 +675,9 @@ def identify(
                 return name_model.independent(server, stop, scenes)
 
             result = _resolve(groups, claims, segments, independent)
-            _review_exchanges(result, segments, exchanges, seen, profile_hints)
+            _review_exchanges(
+                result, segments, exchanges, seen, profile_hints, mentions
+            )
             _check_film(film, video)
     progress(total, total)
     check()

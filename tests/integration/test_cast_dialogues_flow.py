@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from threading import Event
@@ -9,6 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from backend.cast import name_model, names, store
+from backend.contracts.generation import Segment, Transcript
 from backend.generation import voice_map
 from backend.ipc import cast_commands
 from backend.project import Draft, ProjectFile, create_project
@@ -16,6 +18,222 @@ from tests.integration.test_cast_auto_flow import NAMES, SPEECH, TARGET, _catalo
 from tests.integration.test_cast_store_flow import _faces, _save
 
 PAIR = {"id": "P001", "targetId": "P002"}
+
+
+# @verifies REQ-CAST-007
+# @verifies REQ-CAST-009
+def test_disputed_introduction_blocks_observed_speaker(project: ProjectFile) -> None:
+    segments = [
+        Segment(segmentId=f"s{i}", startMs=t, endMs=t + 800, text=text)
+        for i, (t, text) in enumerate(
+            [
+                (4900, "Я Вера."),
+                (11900, "Вера, ты здесь?"),
+                (12900, "Да."),
+                (15900, "Я Нина."),
+            ]
+        )
+    ]
+    frames = {
+        "f123": (0, {"P002": "YWJj"}),
+        "f300": (1, {"P001": "YWJj"}),
+        "f325": (2, {"P002": "YWJj"}),
+        "f400": (3, {"P001": "YWJj", "P002": "YWJj"}),
+    }
+    faces = [
+        dict(
+            _faces()[0],
+            faceId=f"{frame}:{j}",
+            frame=int(frame[1:]),
+            timeMs=int(frame[1:]) * 40,
+            groupId=gid,
+        )
+        for frame, (_, people) in frames.items()
+        for j, gid in enumerate(people)
+    ]
+    _save(project, faces)
+    speaking = {0: "P002", 1: "P001", 2: "P002", 3: "P002"}
+    claims = []
+    for i, name, frame, speaker in [
+        (0, "Вера", "f123", "P002"),
+        (1, "Вера", "f325", "P001"),
+        (3, "Нина", "f400", "P001"),
+    ]:
+        row = {
+            "kind": "address" if i == 1 else "self",
+            "name": name,
+            "frameId": frame,
+            "speaker": speaker,
+            "addressee": "P002" if i == 1 else "",
+        }
+        claim = names._evidence(row, segments, i, frames, speaking)
+        assert claim and claim[1] == (i != 3)
+        claims.append(claim)
+    verdict = Mock(return_value=True)
+    result = names._resolve({"P001", "P002"}, claims, segments, verdict)
+    verdict.assert_not_called()
+    store.automate(project, _catalog(project)["castId"], os.replace, names=result)
+    groups = {g["id"]: g for g in _catalog(project)["groups"]}
+    for gid, rival in (("P001", "P002"), ("P002", "P001")):
+        assert not groups[gid]["name"]
+        for item in groups[gid]["evidence"]:
+            assert item["conflict"] and item["conflictSegmentIds"] == ["s3"]
+            assert item["conflictingIds"] == [rival]
+    (disputed,) = groups["P001"]["evidence"]
+    assert disputed["subject"] == "P001" and disputed["speaker"] == "P002"
+    assert [r["segmentId"] for r in groups["P002"]["evidence"]] == ["s0", "s1"]
+
+
+# @verifies REQ-CAST-007
+# @verifies REQ-CAST-010
+@pytest.mark.parametrize(
+    "alias,reply",
+    [
+        ("Лера", "Да, я здесь."),
+        ("Валерия", "Да, я здесь."),
+        ("Лерочка", "Да, я здесь."),
+        ("Лера", "Меня не зовут Лера."),
+    ],
+)
+def test_series_name_to_story(project: ProjectFile, alias: str, reply: str) -> None:
+    faces = _faces()
+    faces[-1].update(frame=325, faceId="f325:1", timeMs=13000)
+    _save(project, faces)
+    segments = [
+        Segment(segmentId=f"s{i}", startMs=t, endMs=t + 800, text=text)
+        for i, (t, text) in enumerate(
+            [
+                (4900, "Меня зовут Валерия, зовите меня Лера."),
+                (11900, f"{alias}, ты здесь?"),
+                (12900, reply),
+            ]
+        )
+    ]
+    speech = Transcript(
+        bundleId="b",
+        revision="r",
+        title="Тест",
+        streamIndex=1,
+        transcriptId=SPEECH["transcriptId"],
+        segments=segments,
+    )
+    rows = [
+        dict(_rows("direct")[0], **s, faceId=p, voice=p, frameIds=[f])
+        for s, p, f in zip(
+            segments, ("P001", "P002", "P001"), ("f123", "f300", "f325"), strict=True
+        )
+    ]
+    intro = {"segmentId": "s0", "kind": "self", "name": "Валерия"}
+    address = {"segmentId": "s1", "kind": "address", "name": alias}
+    claims = [
+        dict(intro, speaker="P001", addressee="", frameId="f123"),
+        dict(address, speaker="P002", addressee="P001", frameId="f325"),
+    ]
+    video = Mock(pts=list(range(500)))
+    video.film.source.fps = 25
+    video.film.source.time_base = Fraction(1, 25)
+    with (
+        patch.object(cast_commands, "read_transcript_by_id", return_value=speech),
+        patch.object(voice_map, "analyze", return_value=rows) as analyze,
+        patch.object(voice_map, "support", return_value=[]),
+        patch.object(names, "connect"),
+        patch.object(names, "admit", return_value=video),
+        patch.object(names, "_check_film"),
+        patch.object(names, "_images", return_value=([], {"f123": {}, "f325": {}})),
+        patch.object(name_model, "select", return_value=[intro, address]),
+        patch.object(
+            name_model,
+            "verify",
+            side_effect=[[claims[0]] * 2, [claims[1]] * 2, [claims[0]], [claims[1]]],
+        ),
+        patch.object(name_model, "independent", return_value=True) as independent,
+    ):
+        assert _run(project, "tracks", Event(), Mock()) == "castReady"
+        group = _catalog(project)["groups"][0]
+        first, second = group["evidence"]
+        assert first["variant"] == "Лера" and first["segmentId"] == "s0"
+        assert second["replySegmentId"] == "s2" and second["segmentId"] == "s1"
+        if reply == "Меня не зовут Лера.":
+            assert second["denialSegmentId"] == "s2" and second["denialText"] == reply
+            assert first["conflictSegmentIds"] == ["s2"]
+            (_, frames), story = store.story_sources(project, speech)
+            assert not frames[123][0]["name"]
+            assert story and not story.sources["s2"]["name"]
+        if alias == "Лерочка" or reply == "Меня не зовут Лера.":
+            assert first["conflict"] and second["conflict"] and not group["name"]
+            independent.assert_not_called()
+            return
+        assert group["autoName"] and group["name"] == "Валерия"
+        assert first["addressSegmentId"] == "s1" and second["introSegmentId"] == "s0"
+        (_, frames), story = store.story_sources(project, speech)
+        assert frames[123][0]["name"] == "Валерия"
+        assert story and story.sources["s2"]["name"] == "Валерия"
+        assert story.sources["s2"]["faceId"] == "P001"
+        film = project.path.with_name("second.mkv")
+        film.write_bytes(b"second")
+        other = replace(project, draft=replace(project.draft, film=film))
+        _save(other, faces)
+        (_, other_frames), other_story = store.story_sources(other, speech)
+        assert other_frames[123][0]["id"] == "P001"
+        assert not other_frames[123][0]["name"] and other_story is None
+        # Повторный запуск: прежнее назначение не заменяет прямую опору.
+        rows[0]["basis"] = "profile"
+        assert _run(project, "tracks", Event(), Mock()) == "castReady"
+        assert not analyze.call_args.args[2][123][0]["name"]
+        assert not _catalog(project)["groups"][0]["name"]
+        independent.assert_called_once()
+
+
+# @verifies REQ-FACT-013
+# @verifies REQ-CAST-009
+@pytest.mark.parametrize(
+    "text,kind,relations",
+    [
+        ("Его сестра Вера тогда жила далеко.", "mention", ["сестра"]),
+        ("Я Вера.", "self", []),
+        ("Вера, ты дома?", "address", []),
+    ],
+)
+def test_narrator_and_family_context(
+    project: ProjectFile, text: str, kind: str, relations: list[str]
+) -> None:
+    segment = Segment(
+        segmentId="s1",
+        text=text,
+        startMs=4900,
+        endMs=5500,
+    )
+    line = dict(
+        _rows("direct")[0], **segment, status="narrator", basis="narrator", faceId=""
+    )
+    with (
+        patch.object(
+            cast_commands,
+            "read_transcript_by_id",
+            return_value=dict(SPEECH, segments=[segment]),
+        ),
+        patch.object(voice_map, "analyze", return_value=[line]),
+        patch.object(voice_map, "support", return_value=[]),
+        patch.object(names, "connect") as connect,
+        patch.object(names, "admit") as admit,
+    ):
+        result = {
+            "rows": [
+                {"segmentId": "s1", "name": n, "kind": kind} for n in ("Вера", "Венера")
+            ]
+        }
+        connect.return_value.__enter__.return_value.chat.return_value = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": json.dumps(result)}}
+            ]
+        }
+        assert _run(project, "tracks", Event(), Mock()) == "castReady"
+    admit.assert_not_called()
+    cast = _catalog(project)
+    (saved,) = cast["dialogues"]["speakers"]
+    assert saved["segmentId"] == "s1" and saved["mentionedName"] == "Вера"
+    assert saved.get("kinship", []) == relations and not saved["faceId"]
+    assert all(not g["name"] and not g.get("evidence") for g in cast["groups"])
 
 
 @pytest.fixture

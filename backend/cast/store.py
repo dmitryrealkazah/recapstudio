@@ -234,6 +234,10 @@ class _Cast:
                 or self.dialogues is not None
                 or group.id in changed
                 or any(
+                    not changed.isdisjoint(row.get("conflictingIds", []))
+                    for row in group.evidence
+                )
+                or any(
                     row[role] in changed
                     for row in group.evidence
                     for role in ("speaker", "addressee", "subject")
@@ -559,6 +563,22 @@ class StorySpeech:
     sources: dict[str, SpeechSource]
 
 
+# @requirement REQ-CAST-010
+def direct_face(row: Face, frame_groups: dict[str, set[str]]) -> str:
+    """Одна проверка прямой опоры для имён и последующего восстановления сюжета."""
+    gid = row.get("faceId")
+    if (
+        isinstance(gid, str)
+        and gid
+        and row.get("basis") == "direct"
+        and row.get("status") == "candidate"
+        and row.get("observedFaceId", gid) == gid
+        and any(gid in frame_groups.get(key, set()) for key in row.get("frameIds", []))
+    ):
+        return gid
+    return ""
+
+
 # @requirement REQ-FACT-012
 # @requirement REQ-FACT-013
 def _source(
@@ -581,10 +601,7 @@ def _source(
         group = result.groups.get(gid) if isinstance(gid, str) else None
         if not group or group.excluded or row.get("status") != "candidate":
             return None
-        if basis == "direct" and (
-            row.get("observedFaceId", gid) != gid
-            or not any(gid in frame_groups.get(key, set()) for key in frames)
-        ):
+        if basis == "direct" and not direct_face(row, frame_groups):
             return None
         name = group.name
     elif basis not in ("unknown", "narrator") or gid or row.get("status") != basis:
