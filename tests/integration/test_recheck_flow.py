@@ -1,7 +1,8 @@
 import json
 from base64 import b64decode
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from fractions import Fraction
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -10,14 +11,18 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.cache.files import Files
 from backend.contracts.generation import Dialogue, Segment, Transcript
-from backend.generation.claim_recheck import _conversation, verify
+from backend.generation.claim_recheck import _conversation, _windows, verify
 from backend.generation.dialogue import Json, _Budget
 from backend.generation.fact_review import generate_review
 from backend.generation.recap_correction import corrected, proposal
 from backend.generation.recheck import generate_recheck
+from backend.generation.recheck_frames import extract_windows
 from backend.inference.local_api import Target
 from backend.inference.server import Cancelled, ServerError
+from backend.ipc import insight_commands
+from backend.ipc.recheck_commands import Inputs
 from backend.project import Draft, create_project
 from tests.fixtures.vertical import ffmpeg
 from tests.integration.test_fact_review_flow import _inputs
@@ -221,7 +226,7 @@ def test_review_wrong_memory_without_event(tmp_path: Path) -> None:
     )
     assert result["frames"][0]["timeMs"] == 200
     assert (
-        corrected(narrative, result)["recap"][0]["text"]
+        corrected(narrative, result, rows, speech)["recap"][0]["text"]
         == "  В разговоре звучит: «Я не приду.», а свет погас.  "
     )
     assert narrative["recap"][0]["text"] == "  " + sentence + "  "
@@ -240,9 +245,9 @@ def test_review_wrong_memory_without_event(tmp_path: Path) -> None:
         and uncertain["judgement"]["verdict"] == "uncertain"
     )
     with pytest.raises(ValueError, match="Нет обоснованного"):
-        corrected(narrative, uncertain)
+        corrected(narrative, uncertain, rows, speech)
     with (
-        patch("backend.generation.claim_recheck.extract", return_value=(0, 0, [])),
+        patch("backend.generation.claim_recheck.extract_windows", return_value=[]),
         pytest.raises(ValueError, match="Нет кадров"),
     ):
         run()
@@ -290,7 +295,7 @@ def _review_one(
     return rows
 
 
-def _assertive_server(segment: str) -> Mock:
+def _assertive_server(segment: str, comparison: str = "Противоречие") -> Mock:
     server = Mock()
     refs = {"segmentIds": [segment], "frameIds": []}
     server.chat.side_effect = [
@@ -306,7 +311,7 @@ def _assertive_server(segment: str) -> Mock:
         review_reply(
             {
                 **refs,
-                "comparison": "Противоречие",
+                "comparison": comparison,
                 "limitation": "Только речь",
                 "verdict": "conflict",
                 "quoteId": segment,
@@ -415,7 +420,7 @@ def test_no_confident_edit_from_late_admission_or_unlinked_scene(case: str) -> N
     assert result["judgement"]["segmentIds"] == []
     server.chat.assert_not_called()
     with (
-        patch("backend.generation.claim_recheck.extract") as extract,
+        patch("backend.generation.claim_recheck.extract_windows") as extract,
         pytest.raises(ValueError, match="Проверка с кадрами невозможна"),
     ):
         verify(
@@ -560,9 +565,98 @@ def test_both_missing_facts_share_disclosure_without_event() -> None:
         assert check["shownIds"] == ["s1"] and check["proposal"] is None
 
 
+def _grid() -> Mock:
+    video = Mock()
+    video.pts = tuple(range(1234, 1234 + 1390000, 40))
+    video.film.source.time_base = Fraction(1, 1000)
+    return video
+
+
+def _pixels(
+    video: object, positions: list[int], side: int, *, checkpoint: Callable[[], None]
+) -> Iterator[tuple[int, bytes]]:
+    for i in positions:
+        checkpoint()
+        yield i, b"png"
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("extra_holes", [False, True])
+def test_fragmented_phrase_windows_share_one_pts_grid(extra_holes: bool) -> None:
+    spans = [(1384020, 1385600), (1386280, 1387800), (1387920, 1389600)]
+    phrases = [
+        Segment(segmentId=f"s{551 + i}", startMs=a, endMs=b, text="Фраза")
+        for i, (a, b) in enumerate(spans)
+    ]
+    forbidden = [1388600, 1388800, 1389000, 1389160, 1389200, 1389400]
+    if extra_holes:
+        forbidden.extend(range(1384080, 1385600, 80))
+    windows = _windows(phrases, [(t, t + 1) for t in forbidden])
+    assert (1389161, 1389200) in windows
+    assert (len(windows) > 12) == extra_holes
+    with (
+        patch("backend.generation.recheck_frames.admit", return_value=_grid()) as admit,
+        patch(
+            "backend.generation.recheck_frames.decode", side_effect=_pixels
+        ) as decode,
+        patch("backend.generation.recheck_frames._check_film") as check,
+    ):
+        frames = extract_windows(Mock(), windows, spans, Event(), 512)
+    admit.assert_called_once()
+    decode.assert_called_once()
+    check.assert_called_once()
+    times = [f["timeMs"] for f in frames]
+    assert times == sorted(set(times)) and len(times) == 12
+    assert all(
+        t % 40 == 0 and t not in forbidden and any(a <= t < b for a, b in windows)
+        for t in times
+    )
+    assert all(any(a <= t < b for t in times) for a, b in spans)
+    assert decode.call_args.args[1] == [t // 40 for t in times]
+
+
+# @verifies REQ-FACT-003
+def test_empty_pts_windows_cannot_supply_a_frame() -> None:
+    with (
+        patch("backend.generation.recheck_frames.admit", return_value=_grid()),
+        patch("backend.generation.recheck_frames.decode") as decode,
+        pytest.raises(ValueError, match="Нет кадров MKV"),
+    ):
+        extract_windows(Mock(), [(1, 40), (41, 80)], [(0, 80)], Event(), 512)
+    decode.assert_not_called()
+
+
+# @verifies REQ-FACT-003
+def test_real_pts_and_phrase_budget_not_nominal_fps() -> None:
+    video = _grid()
+    # 24 кадра/с с округлением PTS до тиков контейнера и ненулевым началом.
+    times = [round(i * 1000 / 24) for i in range(30)]
+    video.pts = tuple(1234 + t for t in times)
+    spans = [(t, t + 1) for t in times[::2]]
+    with (
+        patch("backend.generation.recheck_frames.admit", return_value=video),
+        patch(
+            "backend.generation.recheck_frames.decode", side_effect=_pixels
+        ) as decode,
+        patch("backend.generation.recheck_frames._check_film"),
+    ):
+        frames = extract_windows(Mock(), spans, spans, Event(), 512)
+    decode.assert_called_once()
+    selected = [f["timeMs"] for f in frames]
+    assert len(set(selected)) == len(selected) == 12
+    assert set(selected).issubset(times[::2])
+    assert (selected[0], selected[-1]) == (times[0], times[-2])
+
+
 # @verifies REQ-FACT-004
-def test_no_frames_between_remote_phrases() -> None:
-    story, speech, analysis, memory = _inputs(3)
+@pytest.mark.parametrize("partial", [False, True])
+def test_no_frames_between_remote_phrases(partial: bool) -> None:
+    story, speech, analysis, memory = _inputs(4 if partial else 3)
+    if partial:
+        # Начало следующей сцены перекрывает последний интервал речи.
+        story["events"][3]["frames"] = [{"frameId": "f34500", "timeMs": 1380000}]
+        speech["segments"][3].update({"startMs": 1381000, "endMs": 1382000})
+        memory["facts"][3].update(startMs=1381000, endMs=1382000)
     for i, at in enumerate([0, 600000, 1380000]):
         speech["segments"][i].update({"startMs": at, "endMs": at + 1000})
         memory["facts"][i].update(startMs=at, endMs=at + 1000)
@@ -578,19 +672,17 @@ def test_no_frames_between_remote_phrases() -> None:
         "eventIds": ["e1", "e3"],
     }
 
-    def frames(
-        project: object, refs: object, start: int, end: int, *args: object
-    ) -> tuple[int, int, list[Json]]:
-        return start, end, [{"frameId": f"f{start}", "timeMs": start, "png": "AA=="}]
-
+    server = _assertive_server("s1")
     with (
         patch(
             "backend.generation.dialogue.connect",
-            return_value=nullcontext(_assertive_server("s1")),
+            return_value=nullcontext(server),
         ),
+        patch("backend.generation.recheck_frames.admit", return_value=_grid()) as admit,
         patch(
-            "backend.generation.claim_recheck.extract", side_effect=frames
-        ) as extract,
+            "backend.generation.recheck_frames.decode", side_effect=_pixels
+        ) as decode,
+        patch("backend.generation.recheck_frames._check_film") as check,
     ):
         result = verify(
             Mock(),
@@ -606,12 +698,26 @@ def test_no_frames_between_remote_phrases() -> None:
             Event(),
             Mock(),
         )
-    assert [call.args[2:4] for call in extract.call_args_list] == [
-        (0, 1000),
-        (1380000, 1381000),
-    ]
+    admit.assert_called_once()
+    check.assert_called_once()
+    assert decode.call_count == (1 if partial else 2)
+    times = [f["timeMs"] for f in result["frames"]]
+    assert len(times) <= 12 and all(t < 1000 or 1380000 <= t < 1381000 for t in times)
     assert result["shownIds"] == ["s1", "s3"]
-    assert "без промежутков" in result["judgement"]["limitation"]
+    if partial:
+        assert max(times) < 1000
+        assert "Без визуальной проверки: s3" in result["judgement"]["limitation"]
+        assert (
+            result["judgement"]["verdict"] == "uncertain"
+            and not result["judgement"]["quoteId"]
+        )
+        assert result["proposal"] is None
+        first = server.chat.call_args_list[0].args[0]["messages"][1]["content"]
+        assert json.loads(first[0]["text"])["segmentsWithoutFrames"] == ["s3"]
+    else:
+        assert min(times) < 1000 and max(times) >= 1380000
+        assert "без промежутков" in result["judgement"]["limitation"]
+        assert result["judgement"]["verdict"] == "conflict" and result["proposal"]
 
 
 # @verifies REQ-FACT-007
@@ -674,7 +780,214 @@ def test_replacement_preserves_pronoun_antecedent(other: str, subject: str) -> N
         },
     }
     with pytest.raises(ValueError, match="Нет обоснованного"):
-        corrected(narrative, cached)
+        corrected(narrative, cached, rows, _speech())
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Максим предупредил родителей,",
+        "Максим предупредил родителей: ",
+        "Максим предупредил родителей;",
+        "Максим предупредил —",
+        "Максим предупредил родителей…",
+        "Максим предупредил родителей...",
+        ", что приведёт Аллу.",
+        "…и привёл Аллу.",
+        "что приведёт Аллу.",
+        "Что приведёт Аллу.",
+        "И привёл Аллу.",
+        "Максим предупредил, что",
+        "Максим предупредил родителей, что он",
+        "Максим разговаривал со",
+        "Он предупредил P001.",
+    ],
+)
+def test_incomplete_quote_is_not_a_proposal(quote: str) -> None:
+    story, speech, analysis, memory = _inputs(4)
+    analysis["scenes"] = [{"blocks": [{"eventIds": ["e1", "e2", "e3", "e4"]}]}]
+    for s, text in zip(
+        speech["segments"],
+        [
+            "Прошло три дня.",
+            quote,
+            "что приведёт Аллу.",
+            "Девушка произвела хорошее впечатление.",
+        ],
+        strict=True,
+    ):
+        s["text"] = text
+    sentence = "Спустя три дня Макс привёл Аллу к родителям."
+    narrative = {"narrativeId": "n", "recap": [{"sceneIds": [1], "text": sentence}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": sentence,
+        "claim": sentence[:-1],
+        "status": "uncertain",
+        "claimScene": 1,
+        "segmentIds": ["s2"],
+        "eventIds": ["e2"],
+        "reason": "Говорящий P001",
+    }
+    server = _assertive_server("s2")
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        result = verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            [row],
+            row,
+            False,
+            None,
+            Event(),
+            Mock(),
+        )
+    assert result["judgement"]["verdict"] == "conflict"
+    assert result["proposal"] is None and not result["judgement"]["quoteId"]
+    assert result["shownIds"] == ["s1", "s2", "s3", "s4"]
+    prompt = server.chat.call_args.args[0]["messages"][0]["content"]
+    assert "не доказывает противоречия" in prompt and "Не копируй ID лиц" in prompt
+    with pytest.raises(ValueError, match="Нет обоснованного"):
+        corrected(narrative, result, [row], speech)
+
+
+# @verifies REQ-FACT-004
+def test_comparison_must_not_repeat_face_id_from_report() -> None:
+    story, speech, analysis, memory = _inputs(1)
+    sentence = "Максим приехал."
+    narrative = {"recap": [{"sceneIds": [1], "text": sentence}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": sentence,
+        "claim": sentence[:-1],
+        "status": "uncertain",
+        "claimScene": 1,
+        "segmentIds": ["s1"],
+        "eventIds": ["e1"],
+        "reason": "Говорящий P001",
+    }
+    server = _assertive_server("s1", "Говорящий P001")
+    with (
+        patch("backend.generation.dialogue.connect", return_value=nullcontext(server)),
+        pytest.raises(ValueError, match="вместо ID лица"),
+    ):
+        verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            [row],
+            row,
+            False,
+            None,
+            Event(),
+            Mock(),
+        )
+
+
+# @verifies REQ-FACT-007
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize(
+    "quote,allowed",
+    [
+        ("Максим предупредил родителей,", False),
+        ("Максим предупредил родителей, что он", False),
+        ("Максим разговаривал со", False),
+        ("что приведёт Аллу.", False),
+        ("Максим предупредил родителей, что он задержится.", True),
+        ("Максим разговаривал со мной.", True),
+        ("Прошло три дня.", True),
+        ("Максим не приехал!", True),
+        ("Девушка произвела на них хорошее впечатление", True),
+    ],
+)
+def test_old_quote_is_rechecked_before_display_and_acceptance(
+    tmp_path: Path, quote: str, allowed: bool
+) -> None:
+    story, speech, _, memory = _inputs(1)
+    speech["segments"][0]["text"] = quote
+    text = "Максим приехал."
+    narrative: Json = {"narrativeId": "n", "recap": [{"sceneIds": [1], "text": text}]}
+    inputs = Inputs(story, speech, None, narrative, None)
+    choice = Mock(
+        project=create_project(tmp_path, Draft("Серия", 5)),
+        film="film",
+        narrative_id="n",
+    )
+    choice.scenes.source.key = "source"
+    choice.scenes.source.dialogue_id = "d"
+    choice.narrative.key = "story"
+    files = Files(choice.project)
+    row = {
+        "claimId": "c",
+        "paragraph": 1,
+        "sentence": 1,
+        "text": text,
+        "claim": text[:-1],
+        "segmentIds": ["s1"],
+    }
+    edit = {"paragraph": 1, "before": text, "after": f"В разговоре звучит: «{quote}»."}
+    check = {
+        "row": row,
+        "judgement": {"quoteId": "s1", "comparison": "Сохранённый разбор"},
+        "proposal": edit,
+    }
+
+    def store(kind: str, identity: str, answer: Json, **options: str) -> None:
+        summary = {"kind": kind, "insightId": identity, **options}
+        record: Json = {"summary": summary, "answer": answer}
+        if kind != "facts":
+            saved = insight_commands.dependencies(choice, summary, inputs)
+            record["binding"] = insight_commands.binding(inputs, saved, record)
+        files.put(
+            insight_commands.prefix(choice, kind != "facts") + identity,
+            json.dumps(record).encode(),
+        )
+
+    memory_id, report_id, check_id, old_id = (k * 32 for k in "abcd")
+    store("facts", memory_id, memory)
+    store("review", report_id, {"rows": [row]}, memoryId=memory_id)
+    ids = {"memoryId": memory_id, "reportId": report_id, "claimId": "c"}
+    store("verification", check_id, check, **ids)
+    store(
+        "correction",
+        old_id,
+        {**check, "recap": [{"text": edit["after"]}]},
+        **ids,
+        verificationId=check_id,
+    )
+    viewed = next(insight_commands.records(choice, check_id, inputs=inputs))["answer"]
+    assert viewed["judgement"]["comparison"] == "Сохранённый разбор"
+    assert viewed["proposal"] == (edit if allowed else None)
+    assert viewed["judgement"]["quoteId"] == ("s1" if allowed else "")
+    assert (
+        next(insight_commands.records(choice, old_id, inputs=inputs))["answer"][
+            "recap"
+        ][0]["text"]
+        == edit["after"]
+    )
+    options = {**ids, "kind": "correction", "verificationId": check_id}
+    saved = insight_commands.dependencies(choice, options, inputs)
+    assert saved["verification"] == check
+
+    def accept() -> Json:
+        return insight_commands.generate(
+            choice, inputs, options, saved, Event(), Mock()
+        )
+
+    if allowed:
+        assert accept()["recap"][0]["text"] == edit["after"]
+    else:
+        with pytest.raises(ValueError, match="Нет обоснованного"):
+            accept()
 
 
 # @verifies REQ-REV-002

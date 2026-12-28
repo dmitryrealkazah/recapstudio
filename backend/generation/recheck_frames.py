@@ -11,7 +11,7 @@ from backend.contracts.generation import Dialogue, FrameRef
 from backend.generation import characters
 from backend.generation.dialogue import _PROFILE, Json, _check
 from backend.generation.story_frames import _time_ms
-from backend.project import ProjectFile
+from backend.project import AdmittedVideo, ProjectFile
 from backend.project.admission import admit
 from backend.shots import _check_film
 from backend.shots.decode import decode
@@ -83,11 +83,82 @@ def extract(
     if first > last:
         raise ValueError("В выбранном интервале нет кадров MKV.")
     positions = _positions(first, last, original, round(video.film.source.fps / 5))
+    return (
+        start,
+        end,
+        _decode(project, video, positions, original, faces, stop, long_side),
+    )
+
+
+# @requirement REQ-FACT-003
+def extract_windows(
+    project: ProjectFile,
+    windows: list[tuple[int, int]],
+    phrases: list[tuple[int, int]],
+    stop: Event,
+    long_side: int,
+) -> list[Json]:
+    """Одна сетка MKV для всех непересекающихся разрешённых интервалов."""
+    video = admit(project, stop)
+
+    def time(index: int) -> int:
+        return _time_ms(video, index)
+
+    grid = range(len(video.pts))
+    available: list[int] = []
+    for start, end in windows:
+        _check(stop)
+        first = bisect_left(grid, start, key=time)
+        after = bisect_left(grid, end, lo=first, key=time)
+        available.extend(range(first, after))
+    if not available:
+        raise ValueError("Нет кадров MKV в доступных интервалах целевых фраз.")
+
+    # Берём последний разрешённый кадр первой заканчивающейся фразы.
+    # Он может одновременно покрыть несколько перекрывающихся фраз.
+    selected: list[int] = []
+    for start, end in sorted(phrases, key=lambda span: span[1]):
+        _check(stop)
+        if selected and time(selected[-1]) >= start:
+            continue
+        after = bisect_left(available, end, key=time)
+        if after and time(available[after - 1]) >= start:
+            selected.append(available[after - 1])
+
+    def spread(items: list[int], count: int) -> list[int]:
+        if len(items) <= count:
+            return items
+        if count == 1:
+            return [items[len(items) // 2]]
+        return [items[round(i * (len(items) - 1) / (count - 1))] for i in range(count)]
+
+    limit = _PROFILE.max_images_per_request
+    if len(selected) > limit:
+        selected = spread(selected, limit)
+    elif len(selected) < limit:
+        rest = [i for i in available if i not in selected]
+        selected.extend(spread(rest, limit - len(selected)))
+        selected.sort()
+    return _decode(project, video, selected, set(), {}, stop, long_side)
+
+
+def _decode(
+    project: ProjectFile,
+    video: AdmittedVideo,
+    positions: list[int],
+    original: set[int],
+    faces: characters.Annotations,
+    stop: Event,
+    long_side: int,
+) -> list[Json]:
     frames: list[Json] = []
     # Не декодируем длинные промежутки между редкими точками выборки.
     begin = 0
     for index, pos in enumerate(positions, 1):
-        if index < len(positions) and time(positions[index]) - time(pos) <= 5000:
+        if (
+            index < len(positions)
+            and _time_ms(video, positions[index]) - _time_ms(video, pos) <= 5000
+        ):
             continue
         _check(stop)
         with closing(
@@ -104,7 +175,7 @@ def extract(
                 frames.append(
                     {
                         "frameId": f"f{i}",
-                        "timeMs": time(i),
+                        "timeMs": _time_ms(video, i),
                         "original": i in original,
                         "png": b64encode(marked).decode("ascii"),
                     }
@@ -112,7 +183,7 @@ def extract(
         begin = index
     assert project.draft.film is not None
     _check_film(project.draft.film, video)
-    return start, end, frames
+    return frames
 
 
 def previews(frames: list[Json], stop: Event) -> list[Json]:

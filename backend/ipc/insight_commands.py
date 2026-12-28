@@ -181,10 +181,33 @@ def records(
                 )
             ):
                 inputs = inputs or choice.inputs()
-                if not inputs or record.get("binding") != binding(
-                    inputs, dependencies(choice, summary, inputs), record
-                ):
+                if not inputs:
+                    raise ValueError("Нет источников проверки.")
+                saved = dependencies(choice, summary, inputs)
+                if record.get("binding") != binding(inputs, saved, record):
                     raise ValueError("Изменились источники или содержание проверки.")
+                if (
+                    summary["kind"] == "verification"
+                    and not required_kind
+                    and record["answer"].get("proposal")
+                ):
+                    from backend.generation.recap_correction import usable
+
+                    # Скрываем устаревшую замену при показе. Связь уже
+                    # сохранённого варианта проверяется по исходной записи.
+                    assert inputs.narrative is not None
+                    answer = record["answer"]
+                    if not usable(
+                        inputs.narrative, answer, saved["rows"], inputs.speech
+                    ):
+                        record = {
+                            **record,
+                            "answer": {
+                                **answer,
+                                "proposal": None,
+                                "judgement": {**answer["judgement"], "quoteId": ""},
+                            },
+                        }
             if identity and summary["kind"] == "draft" and not chronology_only:
                 from backend.generation.fact_draft import validate_draft
                 from backend.generation.narrative import _links
@@ -384,7 +407,9 @@ def generate(
         from backend.generation.recap_correction import corrected
 
         assert inputs.narrative is not None
-        return corrected(inputs.narrative, saved["verification"])
+        return corrected(
+            inputs.narrative, saved["verification"], saved["rows"], inputs.speech
+        )
     if options["kind"] == "review":
         from backend.generation.fact_review import generate_review
 

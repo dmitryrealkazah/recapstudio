@@ -2,6 +2,8 @@
 
 import re
 
+from backend.contracts.generation import Transcript
+from backend.generation.characters import has_label
 from backend.generation.dialogue import Json
 from backend.generation.fact_review import _sentences
 
@@ -31,14 +33,46 @@ def _independent_parts(sentence: str, fragment: str) -> list[str] | None:
     return remaining
 
 
+_CONTINUATION = re.compile(
+    r"(?:что|чтобы|будто|словно|если|когда|хотя|пока|потому|поскольку|"
+    r"котор\w*|где|куда|откуда|как|и|а|но|или|либо|зато|причём|причем)\b",
+    re.IGNORECASE,
+)
+
+
+def _whole_quote(text: str) -> bool:
+    # У распознанной самостоятельной фразы может не быть конечной точки.
+    # Знаки обрыва не отрезаем и не дописываем соседнюю реплику.
+    text = text.strip()
+    if not text or not text[0].isupper() or has_label(text):
+        return False
+    if re.search(r'…|\.{2}|[«»“”"()\n\r]', text):
+        return False
+    body = re.sub(r"(?:\.|[!?]+)$", "", text)
+    if not body or not body[-1].isalnum():
+        return False
+    if _CONTINUATION.match(body):
+        return False
+    # Не угадываем, является ли единственное слово после союза сказуемым.
+    # Проверяем последнюю часть и при отсутствии запятой в расшифровке.
+    words = re.findall(r"\w+", body)
+    if any(_CONTINUATION.fullmatch(word) for word in words[-2:]):
+        return False
+    return not re.search(
+        r"\b(?:не|(?:в|к|с|от|из|без|под|над|перед|об)о?|на|для|о|по|про)$",
+        body,
+        re.IGNORECASE,
+    )
+
+
 # @requirement REQ-FACT-007
-def proposal(
-    narrative: Json, rows: list[Json], row: Json, replacement: str
-) -> Json | None:
-    if not replacement or not row["paragraph"] or row.get("ambiguous"):
+def proposal(narrative: Json, rows: list[Json], row: Json, quote: str) -> Json | None:
+    if not _whole_quote(quote) or not row["paragraph"] or row.get("ambiguous"):
         return None
     sentence = row["text"]
     fragment = row["claim"].rstrip(".!?…")
+    lead = "В" if sentence.startswith(fragment) else "в"
+    replacement = f"{lead} разговоре звучит: «{quote}»"
     if not fragment or fragment.casefold() == replacement.casefold():
         return None
     matches = list(
@@ -91,18 +125,27 @@ def proposal(
     raise ValueError("Исходное предложение изменилось.")
 
 
-# @requirement REQ-GEN-015
-# @requirement REQ-FACT-008
-def corrected(narrative: Json, verification: Json) -> Json:
+def usable(
+    narrative: Json, verification: Json, rows: list[Json], speech: Transcript
+) -> bool:
+    """Не доверяем ранее сохранённой замене: строим её из одной исходной фразы."""
     edit = verification.get("proposal")
     row = verification["row"]
-    if (
-        not edit
-        or row.get("ambiguous")
-        or verification["judgement"]["quoteId"] not in row["segmentIds"]
-        or _independent_parts(row["text"], row["claim"].rstrip(".!?…")) is None
-    ):
+    key = verification["judgement"]["quoteId"]
+    if not isinstance(edit, dict) or key not in row["segmentIds"]:
+        return False
+    quote = next((s["text"] for s in speech["segments"] if s["segmentId"] == key), "")
+    return proposal(narrative, rows, row, quote) == edit
+
+
+# @requirement REQ-GEN-015
+# @requirement REQ-FACT-008
+def corrected(
+    narrative: Json, verification: Json, rows: list[Json], speech: Transcript
+) -> Json:
+    if not usable(narrative, verification, rows, speech):
         raise ValueError("Нет обоснованного предложения.")
+    edit = verification["proposal"]
     recap = list(narrative["recap"])
     index = edit["paragraph"] - 1
     if recap[index]["text"] != edit["before"]:
