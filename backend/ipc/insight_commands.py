@@ -13,6 +13,8 @@ from backend.cache.files import Files
 from backend.inference.local_api import targets
 from backend.ipc import narrative_commands, scene_commands
 
+NARRATIVE_KINDS = ("review", "verification", "correction")
+
 if TYPE_CHECKING:
     from backend.ipc.recheck_commands import Inputs, Selection
 
@@ -50,23 +52,35 @@ def request(fields: dict[str, object], method: str) -> Request | None:
         ):
             raise ValueError("Неверная модель для сопоставления голосов.")
         options["voiceModel"] = model
-    if kind in ("facts", "review"):
+    if kind in NARRATIVE_KINDS and "narrativeId" not in fields:
+        raise ValueError("Для отчёта нужен пересказ.")
+    if kind in ("verification", "correction"):
+        options["reportId"] = text(fields, "reportId")
+        options["claimId"] = text(fields, "claimId")
+        if kind == "verification":
+            visual = fields.pop("visual", None)
+            if not isinstance(visual, bool):
+                raise ValueError("Укажите способ проверки.")
+            options["visual"] = visual
+        else:
+            options["verificationId"] = text(fields, "verificationId")
+            if fields.pop("accept", None) is not True:
+                raise ValueError("Подтвердите создание исправленного варианта.")
+    if kind in ("facts", "review", "verification"):
         if "target" in fields:
             options["target"] = targets({"audit": fields.pop("target")}, {"audit"})[
                 "audit"
             ]
         if kind == "facts" and "speakersId" in fields:
             options["speakersId"] = text(fields, "speakersId")
-        if kind == "review" and "narrativeId" not in fields:
-            raise ValueError("Для отчёта нужен пересказ.")
     elif kind == "draft":
         options["modelsForDraft"] = targets(
             fields.pop("modelsForDraft", {}),
             scene_commands.STAGES | narrative_commands.STAGES,
         )
-    elif kind != "speakers":
+    elif kind not in ("speakers", "correction"):
         raise ValueError("Неизвестный вид анализа.")
-    if kind in ("review", "draft"):
+    if kind in (*NARRATIVE_KINDS, "draft"):
         options["memoryId"] = text(fields, "memoryId")
     return Request(None, options)
 
@@ -115,12 +129,28 @@ def prefix(choice: Selection, review: bool) -> str:
     return "insight-" + sha256(json.dumps(versions).encode()).hexdigest()[:32]
 
 
+def binding(inputs: Inputs, saved: dict[str, Any], record: dict[str, Any]) -> str:
+    data = [
+        inputs.story,
+        inputs.speech,
+        inputs.analysis,
+        inputs.narrative,
+        saved,
+        record["summary"],
+        record["answer"],
+    ]
+    return sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
 def records(
     choice: Selection,
     identity: str | None,
     *,
     chronology_only: bool = False,
     inputs: Inputs | None = None,
+    required_kind: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     files = Files(choice.project)
     files.index()
@@ -137,7 +167,24 @@ def records(
             continue
         record = json.loads(data)
         summary = record["summary"]
-        if key == prefix(choice, summary["kind"] == "review") + summary["insightId"]:
+        if required_kind and summary["kind"] != required_kind:
+            continue
+        if (
+            key
+            == prefix(choice, summary["kind"] in NARRATIVE_KINDS) + summary["insightId"]
+        ):
+            if (
+                identity
+                and summary["kind"] in NARRATIVE_KINDS
+                and (
+                    "binding" in record or summary["kind"] != "review" or required_kind
+                )
+            ):
+                inputs = inputs or choice.inputs()
+                if not inputs or record.get("binding") != binding(
+                    inputs, dependencies(choice, summary, inputs), record
+                ):
+                    raise ValueError("Изменились источники или содержание проверки.")
             if identity and summary["kind"] == "draft" and not chronology_only:
                 from backend.generation.fact_draft import validate_draft
                 from backend.generation.narrative import _links
@@ -165,15 +212,20 @@ def records(
 
 # @requirement REQ-FACT-008
 # @requirement REQ-REV-004
-def dependencies(choice: Selection, options: dict[str, Any]) -> dict[str, Any]:
-    result = {}
+def dependencies(
+    choice: Selection, options: dict[str, Any], inputs: Inputs | None = None
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
     for field, kind, argument in (
         ("memoryId", "facts", "memory"),
         ("speakersId", "speakers", "speakers"),
     ):
         if field not in options:
             continue
-        record = next(records(choice, options[field], chronology_only=True), None)
+        record = next(
+            records(choice, options[field], chronology_only=True, required_kind=kind),
+            None,
+        )
         if record is None or record["summary"]["kind"] != kind:
             raise ValueError("Анализ не соответствует выбранной хронологии или виду.")
         result[argument] = record["answer"]
@@ -181,6 +233,34 @@ def dependencies(choice: Selection, options: dict[str, Any]) -> dict[str, Any]:
             result["memoryId"] = record["summary"]["insightId"]
         if options.get("kind") == "facts" and kind == "speakers":
             result["profiles"] = record["summary"].get("voiceModel") == "profiles"
+    if options.get("kind") in ("verification", "correction"):
+        report = next(
+            records(choice, options["reportId"], inputs=inputs, required_kind="review"),
+            None,
+        )
+        if not report or report["summary"]["memoryId"] != options["memoryId"]:
+            raise ValueError("Отчёт другой версии или памяти.")
+        rows = report["answer"]["rows"]
+        matches = [r for r in rows if r.get("claimId") == options["claimId"]]
+        if len(matches) != 1:
+            raise ValueError("Нет такого утверждения в отчёте.")
+        result.update(rows=rows, row=matches[0])
+        if options["kind"] == "correction":
+            check = next(
+                records(
+                    choice,
+                    options["verificationId"],
+                    inputs=inputs,
+                    required_kind="verification",
+                ),
+                None,
+            )
+            if not check or any(
+                check["summary"][k] != options[k]
+                for k in ("claimId", "memoryId", "reportId")
+            ):
+                raise ValueError("Перепроверка другого утверждения.")
+            result["verification"] = check["answer"]
     return result
 
 
@@ -282,6 +362,29 @@ def generate(
             speakers=speakers,
             **extra,
         )
+    if options["kind"] == "verification":
+        from backend.generation.claim_recheck import verify
+
+        assert inputs.analysis is not None and inputs.narrative is not None
+        return verify(
+            choice.project,
+            story,
+            speech,
+            dict(inputs.analysis),
+            inputs.narrative,
+            saved["memory"],
+            saved["rows"],
+            saved["row"],
+            options["visual"],
+            options["target"],
+            stop,
+            progress,
+        )
+    if options["kind"] == "correction":
+        from backend.generation.recap_correction import corrected
+
+        assert inputs.narrative is not None
+        return corrected(inputs.narrative, saved["verification"])
     if options["kind"] == "review":
         from backend.generation.fact_review import generate_review
 

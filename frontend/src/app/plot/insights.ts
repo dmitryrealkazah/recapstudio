@@ -1,7 +1,7 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { BRIDGE, Dialogue, DialogueRow, Fact, FactRole, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
-  RunEvent, Scene, Transcript } from '../../bridge';
+  RunEvent, Scene, Target, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, profile, Profiles, same } from '../models/profiles';
 
@@ -109,7 +109,15 @@ export class Insights {
   readonly time = timecode;
   readonly describe = describe;
   readonly profile = profile;
-  readonly labels = { speakers: 'Голоса', facts: 'Память', review: 'Проверка предложений', draft: 'Вариант по фактам' };
+  readonly labels = { speakers: 'Голоса', facts: 'Память', review: 'Проверка предложений', draft: 'Вариант по фактам',
+    verification: 'Независимая перепроверка', correction: 'Исправленный пересказ' };
+  readonly visual = signal(false);
+  readonly reasoning = signal<Target['reasoning'] | undefined>(undefined);
+  readonly assigned = computed(() => this.profiles.assignments()[this.visual() ? 'events' : 'audit']);
+  readonly verificationTarget = computed(() => {
+    const target = this.assigned();
+    return target && { ...target, reasoning: this.reasoning() ?? target.reasoning };
+  });
   readonly kinds = { fact: 'Факт', belief: 'Убеждение', suspicion: 'Подозрение', knowledge: 'Знание',
     motive: 'Мотив', plan: 'Намерение', uncertain: 'Не подтверждено' };
   readonly speaker = { candidate: 'Возможный говорящий', narrator: 'Возможный рассказчик', unknown: 'Не установлен' };
@@ -192,21 +200,20 @@ export class Insights {
   }
 
   private key(kind: Kind) {
-    if (kind === 'review') return this.source();
+    if (kind === 'review' || kind === 'verification' || kind === 'correction') return this.source();
     const { inputRevision, dialogueId, transcriptId, mode, models } = this.source();
     return { inputRevision, dialogueId, transcriptId, mode, ...(models ? { models } : {}) };
   }
 
   // @requirement REQ-FACT-006
   // @requirement REQ-FACT-008
-  async generate(kind: Kind) {
+  generate(kind: Exclude<Kind, 'verification' | 'correction'>) {
     // @requirement REQ-FACT-010
     const voiceModel = kind === 'speakers' ? this.method() : undefined;
     // @requirement REQ-FACT-011
     if (voiceModel && this.missing()) return;
     if (this.locked() || (kind === 'review' && !this.source().narrativeId) ||
       ((kind === 'review' || kind === 'draft') && !this.memory())) return;
-    const request = ++this.request;
     const target = kind === 'facts' || kind === 'review' ? this.profiles.assignments().audit : undefined;
     const options = {
       kind,
@@ -215,13 +222,37 @@ export class Insights {
       ...(kind === 'draft' || kind === 'review' ? { memoryId: this.memory() } : {}),
       ...(kind === 'draft' ? { modelsForDraft: this.models() } : {}),
     };
-    this.pending = { ...options, target: target ?? null };
+    return this.start({ ...options, target: target ?? null });
+  }
+
+  // @requirement REQ-FACT-004
+  verify(row: ReviewRow) {
+    const report = this.result();
+    if (this.locked() || report?.kind !== 'review' || !row.claimId || !report.rows.includes(row) ||
+      !report.memoryId || report.memoryId !== this.memory()) return;
+    return this.start({ kind: 'verification', reportId: report.insightId, claimId: row.claimId,
+      memoryId: report.memoryId, visual: this.visual(), target: this.verificationTarget() ?? null });
+  }
+
+  // @requirement REQ-GEN-015
+  accept() {
+    const check = this.result();
+    if (this.locked() || check?.kind !== 'verification' || !check.proposal || this.memory() !== check.memoryId) return;
+    return this.start({ kind: 'correction', reportId: check.reportId, claimId: check.claimId,
+      memoryId: check.memoryId, verificationId: check.insightId, target: null });
+  }
+
+  private async start(pending: Omit<Expected, 'insightId'>) {
+    const request = ++this.request;
+    const { target, ...options } = pending;
+    const kind = options.kind;
+    this.pending = pending;
     this.active.set(true);
     this.status.set(`${this.labels[kind]}…`);
     this.error.set('');
     try {
       const { runId } = await this.bridge.call('generateInsight', {
-        ...this.key(kind), ...options, ...(target ? { target } : {}),
+        ...this.key(kind), ...options, ...(target ? { target } : {}), ...(kind === 'correction' ? { accept: true as const } : {}),
       });
       if (request === this.request) this.runId.set(runId);
     } catch (problem) {
@@ -243,6 +274,8 @@ export class Insights {
       if (request !== this.request) return;
       if (!result || result.insightId !== expected.insightId || result.kind !== expected.kind ||
         result.voiceModel !== expected.voiceModel ||
+        result.reportId !== expected.reportId || result.claimId !== expected.claimId ||
+        result.verificationId !== expected.verificationId || result.visual !== expected.visual ||
         (result.memoryId ?? '') !== (expected.memoryId ?? '') || (result.speakersId ?? '') !== (expected.speakersId ?? '') ||
         !same(result.modelsForDraft ?? {}, expected.modelsForDraft ?? {}) ||
         !same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }) ||
@@ -270,6 +303,29 @@ export class Insights {
       case 'facts': return result.facts.every(f => valid(f) && this.validFact(f));
       case 'review': return !!this.source().narrativeId && result.rows.every(r =>
         valid(r) && r.sceneIds.every(id => !!this.scenes()[id - 1]));
+      case 'verification':
+      case 'correction': {
+        const frames = new Set(result.frames.map(f => f.frameId));
+        const quote = result.judgement.quoteId;
+        const targets = result.targetSegmentIds;
+        if (targets && (!targets.every(id => result.row.segmentIds.includes(id) && result.shownIds.includes(id)) ||
+          (!targets.length && (frames.size || result.judgement.verdict !== 'uncertain' || result.proposal)) ||
+          (result.proposal && !targets.includes(quote)))) return false;
+        if (result.proposal && (result.row.status === 'missing' || result.row.ambiguous || !result.row.segmentIds.includes(quote) ||
+          result.primary.certainty !== 'clear' ||
+          result.judgement.verdict !== 'conflict' || !result.primary.segmentIds.includes(quote) ||
+          !result.judgement.segmentIds.includes(quote) || result.proposal.paragraph !== result.row.paragraph ||
+          !result.proposal.before.includes(result.row.text) || result.proposal.before === result.proposal.after)) return false;
+        return !!this.source().narrativeId && !!result.memoryId && !!result.reportId && !!result.claimId &&
+          result.row.claimId === result.claimId && valid(result.row) &&
+          result.row.sceneIds.every(id => !!this.scenes()[id - 1]) &&
+          result.shownIds.every(id => this.segments().has(id)) &&
+          [result.primary, result.judgement].every(c => c.segmentIds.every(id => result.shownIds.includes(id)) &&
+            c.frameIds.every(id => frames.has(id))) &&
+          (result.kind === 'verification' ? result.visual === !!frames.size :
+            !!result.verificationId && result.originalId === this.source().narrativeId && !!result.proposal &&
+            result.recap[result.proposal.paragraph - 1]?.text === result.proposal.after);
+      }
       case 'draft': {
         const ids = result.scenes.flatMap(s => s.blocks.flatMap(b => b.eventIds));
         if (JSON.stringify(ids) !== JSON.stringify([...this.events().keys()]) ||

@@ -533,6 +533,66 @@ it('из отчёта переходит к источникам и вопрос
     eventId: 'e2', memoryId: 'memory', speakersId: 'voices', visual: true, target: video });
 });
 
+// @verifies REQ-FACT-004
+// @verifies REQ-GEN-015
+it('показывает правку конкретной строки до согласия и не сохраняет её при отказе', async () => {
+  const { click, field, calls, reply, settle, emit, change } = await setup(true);
+  const report = { kind: 'review', memoryId: 'memory', insightId: 'report', target: text, elapsedMs: 1 };
+  const row = { claimId: 'c', paragraph: 1, sentence: 1, text: 'Она знала.', claim: 'Она знала', status: 'confirmed',
+    reason: 'По памяти', correction: '', segmentIds: ['s'], eventIds: [], sceneIds: [2], factIds: ['f'] };
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [facts, report] });
+  await settle();
+  await click('[data-kind=review]');
+  reply(calls('insight')[0], { result: { ...report, rows: [row] } });
+  await settle();
+  change('.verify-reason', 'high');
+  await click('.verify');
+  const ids = { reportId: 'report', memoryId: 'memory', claimId: 'c' };
+  const options = { ...ids, kind: 'verification', visual: false, target: { ...text, reasoning: 'high' } };
+  expect(calls('generateInsight')[0].params).toMatchObject({ ...options, narrativeId: 'n' });
+  expect(TestBed.inject(Profiles).assignments().audit).toEqual(text);
+  emit({ ...insight, event: 'insightReady', insightId: 'check' });
+  await settle();
+  const refs = { segmentIds: ['s'], frameIds: [] };
+  const proposal = { paragraph: 1, before: row.text, after: 'В разговоре звучит: «Теперь знаю.»' };
+  const check = { ...options, row, proposal, shownIds: ['s'], targetSegmentIds: ['s'], frames: [], omittedPhrases: 0,
+    insightId: 'check', elapsedMs: 1, primary: { ...refs, certainty: 'clear', explanation: 'Узнала', basis: 'Теперь', alternative: 'Догадка' },
+    judgement: { ...refs, comparison: 'Не раньше', verdict: 'conflict', limitation: 'Только речь', quoteId: 's' } };
+  reply(calls('insight')[1], { result: check });
+  await settle();
+  expect(field('.verification').textContent).toMatch(/Догадка.*Не раньше.*Только речь.*Было: Она знала.*Станет: В разговоре/s);
+  await click('.reject');
+  expect(calls('generateInsight')).toHaveLength(1);
+  await click('[data-kind=verification]');
+  reply(calls('insight')[2], { result: { ...check, claimId: 'other' } });
+  await settle();
+  expect(field('app-insights .accept')).toBeNull();
+  await click('[data-kind=verification]');
+  reply(calls('insight')[3], { result: { ...check, row: { ...row, ambiguous: true } } });
+  await settle();
+  expect(field('app-insights .accept')).toBeNull();
+  await click('[data-kind=verification]');
+  reply(calls('insight')[4], { result: { ...check, targetSegmentIds: [], proposal: null,
+    primary: { ...check.primary, certainty: 'uncertain', segmentIds: [] },
+    judgement: { ...check.judgement, verdict: 'uncertain', quoteId: '', segmentIds: [] } } });
+  await settle();
+  expect(field('.verification').textContent).toContain('для контекста, а не как доказательство');
+  expect(field('.verification').textContent).toContain('Теперь знаю.');
+  expect(field('app-insights .accept')).toBeNull();
+  await click('[data-kind=verification]');
+  reply(calls('insight')[5], { result: check });
+  await settle();
+  await click('.accept');
+  expect(calls('generateInsight')[1].params).toMatchObject({ ...ids, kind: 'correction', accept: true, verificationId: 'check' });
+  emit({ ...insight, runId: 'i2', event: 'insightReady', insightId: 'fixed' });
+  await settle();
+  reply(calls('insight')[6], { result: { ...check, kind: 'correction', target: null, visual: undefined,
+    insightId: 'fixed', originalId: 'n', verificationId: 'check', recap: [{ text: proposal.after, sceneIds: [2] }] } });
+  await settle();
+  expect(field('app-insights').textContent).toMatch(/исходный пересказ n.*В разговоре звучит.*Перепроверка: check/s);
+});
+
 // @verifies REQ-FACT-002
 // @verifies REQ-FACT-004
 it('сравнивает роли и показывает альтернативу без изменения внешнего профиля и старого ответа при ошибке', async () => {

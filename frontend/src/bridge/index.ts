@@ -167,13 +167,15 @@ export type Fact = {
   frames?: { frameId: string; timeMs: number | null; segmentIds: string[]; eventIds: string[] }[];
 };
 export type ReviewRow = {
+  claimId?: string; ambiguous?: boolean; availableMs?: number; clauseSubject?: string;
   paragraph: number; sentence: number; text: string; claim: string; reason: string; correction: string;
   status: 'confirmed' | 'uncertain' | 'conflict' | 'missing';
   factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
 };
 export type InsightSummary = InsightInputs & {
   voiceModel?: 'wespeaker' | 'profiles' | DialogueModel;
-  insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft'; elapsedMs: number;
+  insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft' | 'verification' | 'correction'; elapsedMs: number;
+  reportId?: string; claimId?: string; verificationId?: string; visual?: boolean;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
 type DraftSources = { memoryId: string; throughMs: number; factIds: string[] };
@@ -188,11 +190,21 @@ type Draft = {
   plan: DraftPoint[];
   recap: DraftPoint[];
 };
+type Citations = { segmentIds: string[]; frameIds: string[] };
+type Verification = {
+  reportId: string; claimId: string; memoryId: string; row: ReviewRow;
+  primary: Citations & { explanation: string; basis: string; alternative: string; certainty: 'clear' | 'uncertain' };
+  judgement: Citations & { comparison: string; limitation: string; verdict: Exclude<ReviewRow['status'], 'missing'>; quoteId: string };
+  proposal: { paragraph: number; before: string; after: string } | null;
+  targetSegmentIds?: string[]; shownIds: string[]; omittedPhrases: number; frames: RecheckAnswer['frames'];
+};
 export type Insight = InsightSummary & (
   | { kind: 'speakers'; voiceModel?: 'wespeaker' | 'profiles'; speakers: SpeakerRow[] }
   | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
   | { kind: 'facts'; facts: Fact[] }
   | { kind: 'review'; rows: ReviewRow[] }
+  | (Verification & { kind: 'verification'; visual: boolean })
+  | (Verification & { kind: 'correction'; originalId: string; verificationId: string; recap: Fragment[] })
   | Draft
 );
 export type RecheckOptions = InsightInputs & { independent?: boolean; region?: Region };
@@ -299,7 +311,8 @@ export type Operations = {
     { target?: Target; detail?: boolean }, Attempt];
   insights: [RecheckKey, { items: InsightSummary[] }];
   insight: [RecheckKey & { insightId: string }, { result: Insight | null }];
-  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'voiceModel'> & { target?: Target }, Attempt];
+  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'voiceModel' |
+    'reportId' | 'claimId' | 'verificationId' | 'visual'> & { target?: Target; accept?: true }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];

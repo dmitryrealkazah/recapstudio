@@ -445,7 +445,7 @@ class _Ungrounded(_InvalidAnswer):
         self.refs = refs
 
 
-def _answer(reply: Json, schema: Json) -> Json:
+def _fields(reply: Json, schema: Json) -> Json:
     choices = reply["choices"]
     if not isinstance(choices, list) or len(choices) != 1:
         raise ValueError
@@ -497,6 +497,12 @@ def _answer(reply: Json, schema: Json) -> Json:
             set(value)
         ) != len(value):
             raise _InvalidAnswer(f"{key}: только переданные ID без повторов или [].")
+    return result
+
+
+def _answer(reply: Json, schema: Json) -> Json:
+    result = _fields(reply, schema)
+    fields = schema["properties"]
     if "lemma" in result:
         if result["lemma"] and not re.fullmatch(
             r"[а-яёa-z]+(?:-[а-яёa-z]+)*", result["lemma"]

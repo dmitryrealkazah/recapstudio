@@ -256,7 +256,7 @@ def run(
                 e["eventId"] == question.event_id for e in inputs.story["events"]
             ):
                 raise ValueError("Нет такого события в хронологии.")
-            saved = insight_commands.dependencies(choice, options)
+            saved = insight_commands.dependencies(choice, options, inputs)
         started = monotonic_ns()
         identity = uuid4().hex
         summary = options.copy()
@@ -294,19 +294,22 @@ def run(
             answer = insight_commands.generate(
                 choice, inputs, options, saved, stop, progress
             )
-            prefix = insight_commands.prefix(choice, options["kind"] == "review")
+            prefix = insight_commands.prefix(
+                choice, options["kind"] in insight_commands.NARRATIVE_KINDS
+            )
             summary["insightId"] = identity
         summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
-        data = json.dumps(
-            {"summary": summary, "answer": answer}, ensure_ascii=False
-        ).encode()
+        record: dict[str, Any] = {"summary": summary, "answer": answer}
+        if options.get("kind") in insight_commands.NARRATIVE_KINDS:
+            record["binding"] = insight_commands.binding(inputs, saved, record)
+        data = json.dumps(record, ensure_ascii=False).encode()
 
         # @requirement REQ-FACT-008
         def commit(pending: Path, final: Path) -> None:
             choice.check_film()
             if (
                 choice.inputs() != inputs
-                or insight_commands.dependencies(choice, options) != saved
+                or insight_commands.dependencies(choice, options, inputs) != saved
             ):
                 raise ValueError("Источник изменился во время проверки.")
             publish_first(pending, final)

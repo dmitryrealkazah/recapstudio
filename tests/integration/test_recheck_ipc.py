@@ -6,7 +6,7 @@ import runpy
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Self
 from unittest.mock import patch
 
 import pytest
@@ -288,6 +288,114 @@ def test_invalid(client: Client, source: dict[str, Any]) -> None:
     )
 
 
+def _analysis(client: Client, fields: dict[str, Any]) -> dict[str, Any]:
+    run_id = client.call("generateInsight", **fields)["result"]["runId"]
+    while True:
+        event = client.read()
+        assert event["runId"] == run_id
+        if event["event"] != "progress":
+            return event
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-GEN-015
+def test_author_accepts_only_saved_proposal(
+    client: Client, source: dict[str, Any], tmp_path: Path
+) -> None:
+    scene = scenes.run(client, source)
+    edited = dict(scenes.CARD, title="Название автора")
+    saved = client.call(
+        "saveScenes", **source, analysisId=scene["analysisId"], scenes=[edited]
+    )["result"]["analysis"]
+    analysis = dict(source, analysisId=saved["analysisId"])
+    original = run(client, "generateNarrative", **analysis)["narrativeId"]
+    selected = dict(analysis, narrativeId=original)
+    memory = _analysis(client, dict(source, kind="facts"))["insightId"]
+    other = _analysis(client, dict(source, kind="facts"))["insightId"]
+    report = _analysis(client, dict(selected, kind="review", memoryId=memory))[
+        "insightId"
+    ]
+
+    def read(identity: str) -> dict[str, Any]:
+        value: dict[str, Any] = client.call("insight", **selected, insightId=identity)[
+            "result"
+        ]["result"]
+        return value
+
+    row = read(report)["rows"][0]
+    ids = dict(selected, claimId=row["claimId"], reportId=report, memoryId=memory)
+    request = dict(ids, kind="verification", visual=False)
+    for bad in (
+        {"memoryId": other},
+        {"reportId": memory},
+        {"claimId": "foreign"},
+        {"narrativeId": "other"},
+    ):
+        assert _analysis(client, request | bad)["event"] == "failed"
+    assert "error" in client.call("generateInsight", **request, claim="Подмена")
+    check = _analysis(client, request)["insightId"]
+    preview = read(check)
+    assert preview["row"] == row
+    assert preview["proposal"]["after"] == "В разговоре звучит: «Я нашла ключ!»."
+    accept = dict(ids, kind="correction", verificationId=check, accept=True)
+    before = snapshot(tmp_path)
+    assert "error" in client.call("generateInsight", **dict(accept, accept=False))
+    assert _analysis(client, dict(accept, verificationId=report))["event"] == "failed"
+    assert "error" in client.call("generateInsight", **accept, recap=[])
+    (tmp_path / "wait").touch()
+    run_id = client.call("generateInsight", **request)["result"]["runId"]
+    assert client.read()["event"] == "progress"
+    assert client.call("stop", runId=run_id)["result"]["accepted"]
+    assert client.read()["event"] == "stopped"
+    (tmp_path / "wait").unlink()
+    (tmp_path / "offline").touch()
+    assert _analysis(client, request)["event"] == "failed"
+    assert snapshot(tmp_path) == before
+    fixed = _analysis(client, accept)["insightId"]
+    assert all(p.read_bytes() == data for p, data in before.items())
+    selected["inputRevision"] = client.call("open", path=str(tmp_path / "Проект"))[
+        "result"
+    ]["inputRevision"]
+    for fields in (analysis, source, accept):
+        fields["inputRevision"] = selected["inputRevision"]
+    assert read(check) == preview
+    variant = read(fixed)
+    assert variant["recap"] == [dict(PASSAGE, text=preview["proposal"]["after"])]
+    assert variant["verificationId"] == check and variant["row"] == row
+    assert client.call("narrative", **analysis)["result"]["result"]["recap"] == [
+        PASSAGE
+    ]
+    assert client.call("scenes", **source)["result"]["analysis"] == saved
+    files = Files(open_project(tmp_path / "Проект"))
+    files.index()
+    (memory_key,) = [k for k in files.keys("insight") if k.endswith(memory)]
+    raw = files.get(memory_key)
+    assert raw is not None
+    altered = json.loads(raw)
+    altered["answer"]["facts"][0]["segmentIds"] = ["s2"]
+    files.put(memory_key, json.dumps(altered).encode())
+    assert "error" in client.call("insight", **selected, insightId=fixed)
+    assert _analysis(client, accept)["event"] == "failed"
+    files.put(memory_key, raw)
+    assert read(fixed) == variant
+    (report_key,) = [k for k in files.keys("insight") if k.endswith(report)]
+    raw = files.get(report_key)
+    assert raw is not None
+    legacy = json.loads(raw)
+    del legacy["binding"]
+    del legacy["answer"]["rows"][0]["claimId"]
+    files.put(report_key, json.dumps(legacy).encode())
+    assert read(report)["rows"] == legacy["answer"]["rows"]
+    assert _analysis(client, accept)["event"] == "failed"
+    files.put(report_key, raw)
+    (tmp_path / "change").write_text("narrative")
+    assert _analysis(client, accept)["event"] == "failed"
+    assert (tmp_path / "changed").exists()
+    assert (
+        client.call("insight", **selected, insightId=fixed)["result"]["result"] is None
+    )
+
+
 if __name__ == "__main__":
     root = Path(os.environ["XDG_DATA_HOME"])
 
@@ -333,7 +441,7 @@ if __name__ == "__main__":
     put = Files.put
 
     def inject(files: Files, key: str, data: bytes, **kwargs: Any) -> None:
-        if key.startswith("recheck-") and (root / "change").exists():
+        if key.startswith(("recheck-", "insight-")) and (root / "change").exists():
             publish = kwargs["publish"]
 
             def commit(pending: Path, final: Path) -> None:
@@ -364,7 +472,86 @@ if __name__ == "__main__":
             kwargs["publish"] = commit
         put(files, key, data, **kwargs)
 
+    class ClaimServer:
+        def __init__(self, profile: object, stop: Event):
+            self.stop = stop
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def chat(self, body: dict[str, Any]) -> dict[str, Any]:
+            if (root / "offline").exists():
+                raise ValueError("Нет сервера")
+            if (root / "wait").exists():
+                assert self.stop.wait(10)
+            data = json.loads(body["messages"][1]["content"])
+            answer: dict[str, Any] = {"segmentIds": ["s1"], "frameIds": []}
+            if "review" in data:
+                answer.update(
+                    comparison="Имя не названо",
+                    limitation="Только речь",
+                    verdict="conflict",
+                    quoteId="s1",
+                )
+            else:
+                assert "Героиня" not in str(data)
+                answer.update(
+                    explanation="Ключ найден",
+                    basis="Я нашла",
+                    alternative="Цитата",
+                    certainty="clear",
+                )
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(answer)},
+                    }
+                ]
+            }
+
     with (
+        patch("backend.generation.claim_recheck.Server", ClaimServer),
+        patch(
+            "backend.generation.facts.generate_facts",
+            return_value={
+                "facts": [
+                    {
+                        "id": "f",
+                        "kind": "fact",
+                        "startMs": 400,
+                        "endMs": 1800,
+                        "segmentIds": ["s1"],
+                        "eventIds": ["e1"],
+                    }
+                ]
+            },
+        ),
+        patch(
+            "backend.generation.fact_review.generate_review",
+            return_value={
+                "rows": [
+                    {
+                        "text": PASSAGE["text"],
+                        "claimId": "c1",
+                        "claim": "Героиня нашла ключ",
+                        "paragraph": 1,
+                        "sentence": 1,
+                        "claimScene": 1,
+                        "sceneIds": [1],
+                        "segmentIds": ["s1"],
+                        "eventIds": ["e1"],
+                        "factIds": ["f"],
+                        "status": "confirmed",
+                        "reason": "Память",
+                        "correction": "",
+                    }
+                ]
+            },
+        ),
         patch.object(Files, "put", inject),
         patch("backend.generation.audit_model.generate_audit", audit.generate),
         patch("backend.generation.scenes.generate_scenes", scenes.generate),

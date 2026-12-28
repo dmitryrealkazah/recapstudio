@@ -1,6 +1,7 @@
 import json
 from base64 import b64decode
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -10,12 +11,17 @@ import numpy as np
 import pytest
 
 from backend.contracts.generation import Dialogue, Segment, Transcript
+from backend.generation.claim_recheck import _conversation, verify
 from backend.generation.dialogue import Json, _Budget
+from backend.generation.fact_review import generate_review
+from backend.generation.recap_correction import corrected, proposal
 from backend.generation.recheck import generate_recheck
 from backend.inference.local_api import Target
 from backend.inference.server import Cancelled, ServerError
 from backend.project import Draft, create_project
 from tests.fixtures.vertical import ffmpeg
+from tests.integration.test_fact_review_flow import _inputs
+from tests.integration.test_fact_review_flow import _reply as review_reply
 
 
 def _speech() -> Transcript:
@@ -77,6 +83,598 @@ def _reply(*, compare: bool = False, parsed: bool = False, **fields: object) -> 
             {"finish_reason": "stop", "message": {"content": json.dumps(result)}}
         ]
     }
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-007
+def test_review_wrong_memory_without_event(tmp_path: Path) -> None:
+    film = tmp_path / "Разговор.mkv"
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=blue:s=320x180:r=25:d=1",
+        "-c:v",
+        "libx264",
+        str(film),
+    )
+    project = create_project(tmp_path, Draft("Серия", 5, film))
+    story, speech, analysis, memory = _inputs(4)
+    for s, phrase in zip(
+        speech["segments"],
+        ["Ты придёшь?", "Я не приду.", "Жаль.", "Позднее признание."],
+        strict=True,
+    ):
+        s["text"] = phrase
+    story["events"].pop(1)
+    analysis["scenes"] = [
+        {"title": "Подсказка", "blocks": [{"eventIds": ["e1", "e3"]}]},
+        analysis["scenes"][-1],
+    ]
+    claim = "Пётр предупредил Анну о визите"
+    fact = memory["facts"][1]
+    fact.update(text=claim + ".", eventIds=[], certainty="confirmed")
+    fact["roles"] = {
+        **fact["roles"],
+        "speaker": "Пётр",
+        "addressee": "Анна",
+        "action": "предупредить",
+        "subject": "визит",
+    }
+    memory["facts"] = [fact]
+    sentence = claim + ", а свет погас."
+    narrative: Json = {
+        "narrativeId": "n",
+        "recap": [{"sceneIds": [1], "text": "  " + sentence + "  "}],
+    }
+    server = Mock()
+    server.chat.side_effect = [
+        review_reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": 1,
+                        "kind": "fact",
+                        "claim": part,
+                        "roles": fact["roles"]
+                        if part == claim
+                        else {
+                            **dict.fromkeys(fact["roles"], ""),
+                            "actor": "свет",
+                            "action": "погаснуть",
+                        },
+                    }
+                    for part in (claim, "свет погас")
+                ]
+            }
+        ),
+        review_reply(
+            {"rows": [{"n": n, "refs": [], "status": "uncertain"} for n in (1, 2)]}
+        ),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        rows = generate_review(
+            story, speech, analysis, narrative, memory, None, Event(), Mock()
+        )["rows"]
+    row = rows[0]
+    assert (
+        row["status"] == "confirmed"
+        and row["eventIds"] == []
+        and row["segmentIds"] == ["s2"]
+    )
+    primary = {
+        "explanation": "Отказ",
+        "alternative": "Может передумать",
+        "basis": "Не приду",
+        "certainty": "clear",
+        "frameIds": ["f5"],
+        "segmentIds": ["s2"],
+    }
+    judge = {
+        "verdict": "conflict",
+        "comparison": "Обещания нет",
+        "limitation": "Неизвестен говорящий",
+        "quoteId": "s2",
+        "frameIds": ["f5"],
+        "segmentIds": ["s2"],
+    }
+
+    def run() -> Json:
+        with patch(
+            "backend.generation.dialogue.connect", return_value=nullcontext(server)
+        ):
+            return verify(
+                project,
+                story,
+                speech,
+                analysis,
+                narrative,
+                memory,
+                rows,
+                row,
+                True,
+                None,
+                Event(),
+                Mock(),
+            )
+
+    server.reset_mock()
+    server.chat.side_effect = [review_reply(primary), review_reply(judge)]
+    result = run()
+    first, second = server.chat.call_args_list
+    parts = first.args[0]["messages"][1]["content"]
+    data = json.loads(parts[0]["text"])
+    assert [s["text"] for s in data["speech"]] == [
+        "Ты придёшь?",
+        "Я не приду.",
+        "Жаль.",
+    ]
+    assert data["omittedPhrases"] == 1 and data["targetSegmentIds"] == ["s2"]
+    assert not any(
+        word in str(data)
+        for word in ("Пётр", "Подсказка", "Событие", "Анна", "погас", "roles", "Память")
+    )
+    assert parts[2]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert (
+        json.loads(second.args[0]["messages"][1]["content"][0]["text"])["review"] == row
+    )
+    assert result["frames"][0]["timeMs"] == 200
+    assert (
+        corrected(narrative, result)["recap"][0]["text"]
+        == "  В разговоре звучит: «Я не приду.», а свет погас.  "
+    )
+    assert narrative["recap"][0]["text"] == "  " + sentence + "  "
+    overlapping = dict(row, claim=sentence)
+    assert proposal(narrative, [row, overlapping], overlapping, "Замена") is None
+    repeated = dict(row, text=f"{claim} или {claim}?")
+    assert proposal(narrative, [repeated], repeated, "Замена") is None
+    # Закадровую речь не превращаем в уверенную правку даже при настойчивом судье.
+    server.chat.side_effect = [
+        review_reply(dict(primary, certainty="uncertain")),
+        review_reply(judge),
+    ]
+    uncertain = run()
+    assert (
+        uncertain["proposal"] is None
+        and uncertain["judgement"]["verdict"] == "uncertain"
+    )
+    with pytest.raises(ValueError, match="Нет обоснованного"):
+        corrected(narrative, uncertain)
+    with (
+        patch("backend.generation.claim_recheck.extract", return_value=(0, 0, [])),
+        pytest.raises(ValueError, match="Нет кадров"),
+    ):
+        run()
+    server.chat.side_effect = [review_reply(dict(primary, frameIds=["f999"]))]
+    with pytest.raises(ValueError, match="frameIds"):
+        run()
+
+
+def _review_one(
+    story: Dialogue,
+    speech: Transcript,
+    analysis: Json,
+    memory: Json,
+    narrative: Json,
+    kind: str,
+    scene: int,
+    refs: list[int],
+) -> list[Json]:
+    claim = {
+        "n": 1,
+        "scene": scene,
+        "kind": kind,
+        "claim": narrative["recap"][0]["text"],
+        "roles": memory["facts"][0]["roles"],
+    }
+    server = Mock()
+    server.chat.side_effect = [
+        review_reply({"rows": [claim]}),
+        review_reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "refs": refs,
+                        "status": "confirmed" if refs else "uncertain",
+                    }
+                ]
+            }
+        ),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        rows: list[Json] = generate_review(
+            story, speech, analysis, narrative, memory, None, Event(), Mock()
+        )["rows"]
+    return rows
+
+
+def _assertive_server(segment: str) -> Mock:
+    server = Mock()
+    refs = {"segmentIds": [segment], "frameIds": []}
+    server.chat.side_effect = [
+        review_reply(
+            {
+                **refs,
+                "explanation": "Событие",
+                "alternative": "Иная версия",
+                "basis": "Реплика",
+                "certainty": "clear",
+            }
+        ),
+        review_reply(
+            {
+                **refs,
+                "comparison": "Противоречие",
+                "limitation": "Только речь",
+                "verdict": "conflict",
+                "quoteId": segment,
+            }
+        ),
+    ]
+    return server
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("cut", ["scene", "block"])
+def test_overlapping_future_speech_and_frames_are_excluded(cut: str) -> None:
+    story, speech, analysis, memory = _inputs(3)
+    for i, (start, end) in enumerate([(8000, 10000), (9000, 9300), (9500, 9700)]):
+        speech["segments"][i].update({"startMs": start, "endMs": end})
+        memory["facts"][i].update(startMs=start, endMs=end)
+    story["events"][1]["frames"] = [{"frameId": "f220", "timeMs": 8800}]
+    if cut == "block":
+        analysis["scenes"] = [{"blocks": [s["blocks"][0] for s in analysis["scenes"]]}]
+    narrative = {"recap": [{"sceneIds": [1], "blockIds": [1], "text": "Первая сцена."}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": "Первая сцена.",
+        "claimScene": 1,
+        "segmentIds": ["s1"],
+        "eventIds": ["e1"],
+    }
+    data, windows, _ = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert data["speech"] == speech["segments"][:1]
+    assert windows == [(8000, 8800)]
+    # Даже фраза без собственного события недоступна, если её раскрывает
+    # тот же факт, что и свидетельство следующей сцены.
+    story["events"].pop()
+    if cut == "block":
+        analysis["scenes"][0]["blocks"].pop()
+    else:
+        analysis["scenes"].pop()
+    memory["facts"].pop()
+    memory["facts"][1].update(segmentIds=["s2", "s3"], endMs=9700)
+    data, _, _ = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert data["speech"] == speech["segments"][:1]
+    memory["facts"][1].update(segmentIds=["s3"], eventIds=[], startMs=9500)
+    analysis["scenes"][-1]["blocks"][-1]["factIds"] = ["f2"]
+    data, _, _ = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert data["speech"] == speech["segments"][:1]
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-004
+@pytest.mark.parametrize("case", ["knowledge", "scene", "no_refs"])
+def test_no_confident_edit_from_late_admission_or_unlinked_scene(case: str) -> None:
+    story, speech, analysis, memory = _inputs()
+    speech["segments"][0]["text"] = "Я только подозреваю."
+    speech["segments"][1]["text"] = "Признаюсь, это я."
+    memory["facts"][0].update(kind="suspicion", text="Анна подозревала Ивана.")
+    memory["facts"][1].update(text="Позже Иван признался в краже.")
+    scenes = [1, 2]
+    if case != "scene":
+        scenes = [1]
+        analysis["scenes"] = [{"blocks": [{"eventIds": ["e1", "e2"]}]}]
+    narrative = {
+        "recap": [{"sceneIds": scenes, "text": "Анна знала о краже с самого начала."}]
+    }
+    rows = _review_one(
+        story,
+        speech,
+        analysis,
+        memory,
+        narrative,
+        "knowledge" if case == "knowledge" else "fact",
+        0 if case == "scene" else 1,
+        [2] if case == "knowledge" else [],
+    )
+    row = rows[0]
+    assert row["ambiguous"] == (case != "no_refs")
+    if case == "no_refs":
+        assert not row["segmentIds"] and not row["eventIds"]
+    if case == "knowledge":
+        assert row["segmentIds"] == ["s2"] and row["status"] == "uncertain"
+    server = _assertive_server("s1")
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        result = verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            rows,
+            row,
+            False,
+            None,
+            Event(),
+            Mock(),
+        )
+    assert result["judgement"]["verdict"] == "uncertain"
+    assert result["proposal"] is None and not result["judgement"]["quoteId"]
+    assert result["targetSegmentIds"] == [] and result["primary"]["segmentIds"] == []
+    assert result["judgement"]["segmentIds"] == []
+    server.chat.assert_not_called()
+    with (
+        patch("backend.generation.claim_recheck.extract") as extract,
+        pytest.raises(ValueError, match="Проверка с кадрами невозможна"),
+    ):
+        verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            rows,
+            row,
+            True,
+            None,
+            Event(),
+            Mock(),
+        )
+    extract.assert_not_called()
+    if case != "no_refs":
+        assert result["shownIds"] == ["s1"]
+        assert "Момент" in result["judgement"]["limitation"]
+    else:
+        assert "нет прямых ссылок" in result["judgement"]["limitation"]
+
+
+# @verifies REQ-FACT-003
+# @verifies REQ-FACT-004
+def test_ambiguous_keeps_earlier_targets_and_only_uses_first_event_as_context() -> None:
+    story, speech, analysis, memory = _inputs(6)
+    analysis["scenes"] = [
+        {"blocks": [{"eventIds": ["e1", "e2", "e3"]}]},
+        analysis["scenes"][3],
+        {"blocks": [{"eventIds": ["e5", "e6"]}]},
+    ]
+    narrative = {"recap": [{"sceneIds": [3], "text": "Уже знала."}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "claim": "Уже знала",
+        "text": "Уже знала.",
+        "claimScene": 3,
+        "ambiguous": True,
+        "status": "uncertain",
+        "segmentIds": ["s1", "s2", "s3", "s6"],
+        "eventIds": ["e1", "e2", "e3", "e6"],
+    }
+    server = _assertive_server("s2")
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        check = verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            [row],
+            row,
+            False,
+            None,
+            Event(),
+            Mock(),
+        )
+    assert check["targetSegmentIds"] == ["s1", "s2", "s3"]
+    assert "s5" in check["shownIds"] and "s6" not in check["shownIds"]
+    assert check["judgement"]["verdict"] == "uncertain" and check["proposal"] is None
+    for call in server.chat.call_args_list:
+        data = json.loads(call.args[0]["messages"][1]["content"])
+        assert data["targetSegmentIds"] == ["s1", "s2", "s3"] and "Фраза 6" not in str(
+            data
+        )
+    _, windows, _ = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert windows == [(100, 180), (200, 280), (300, 380)]
+
+
+# @verifies REQ-FACT-003
+@pytest.mark.parametrize("linked", [True, False])
+def test_compound_fact_does_not_hide_separately_available_phrase(linked: bool) -> None:
+    story, speech, analysis, memory = _inputs(2)
+    first, compound = memory["facts"]
+    compound.update(segmentIds=["s1", "s2"], startMs=100)
+    if not linked:
+        first["eventIds"] = []
+        story["events"][0]["segmentIds"] = []
+        story["events"][0]["frames"] = [{"frameId": "f4", "timeMs": 180}]
+    narrative = {"recap": [{"sceneIds": [1], "text": "Сначала."}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": "Сначала.",
+        "claimScene": 1,
+        "segmentIds": ["s1"],
+        "eventIds": first["eventIds"],
+    }
+    data, windows, _ = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert data["targetSegmentIds"] == ["s1"] and windows == [(100, 180)]
+    assert data["speech"] == speech["segments"][:1]
+    compound["revealedMs"] = 400
+    data, windows, limit = _conversation(
+        story, speech, analysis, narrative, memory, row, 10000, Event()
+    )
+    assert not data["targetSegmentIds"] and not windows and limit and not data["speech"]
+
+
+# @verifies REQ-FACT-007
+def test_both_missing_facts_share_disclosure_without_event() -> None:
+    story, speech, analysis, memory = _inputs()
+    story["events"].pop(0)
+    analysis["scenes"].pop(0)
+    fact = memory["facts"][0]
+    fact.update(eventIds=[], revealedMs=200)
+    memory["facts"] = [
+        fact,
+        dict(fact, id="other", text="Вторая версия", revealedMs=270),
+    ]
+    narrative = {"recap": [{"sceneIds": [1], "text": "Гаснет свет."}]}
+    rows = _review_one(story, speech, analysis, memory, narrative, "fact", 1, [])
+    missing = [r for r in rows if r["status"] == "missing"]
+    assert len(missing) == 2
+    for row in missing:
+        assert row["availableMs"] == 270 and not row["eventIds"]
+        with patch(
+            "backend.generation.dialogue.connect",
+            return_value=nullcontext(_assertive_server("s1")),
+        ):
+            check = verify(
+                Mock(),
+                story,
+                speech,
+                analysis,
+                narrative,
+                memory,
+                rows,
+                row,
+                False,
+                None,
+                Event(),
+                Mock(),
+            )
+        assert check["shownIds"] == ["s1"] and check["proposal"] is None
+
+
+# @verifies REQ-FACT-004
+def test_no_frames_between_remote_phrases() -> None:
+    story, speech, analysis, memory = _inputs(3)
+    for i, at in enumerate([0, 600000, 1380000]):
+        speech["segments"][i].update({"startMs": at, "endMs": at + 1000})
+        memory["facts"][i].update(startMs=at, endMs=at + 1000)
+    narrative = {"recap": [{"sceneIds": [3], "text": "Два эпизода."}]}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": "Два эпизода.",
+        "claim": "Два эпизода",
+        "status": "uncertain",
+        "claimScene": 3,
+        "segmentIds": ["s1", "s3"],
+        "eventIds": ["e1", "e3"],
+    }
+
+    def frames(
+        project: object, refs: object, start: int, end: int, *args: object
+    ) -> tuple[int, int, list[Json]]:
+        return start, end, [{"frameId": f"f{start}", "timeMs": start, "png": "AA=="}]
+
+    with (
+        patch(
+            "backend.generation.dialogue.connect",
+            return_value=nullcontext(_assertive_server("s1")),
+        ),
+        patch(
+            "backend.generation.claim_recheck.extract", side_effect=frames
+        ) as extract,
+    ):
+        result = verify(
+            Mock(),
+            story,
+            speech,
+            analysis,
+            narrative,
+            memory,
+            [row],
+            row,
+            True,
+            None,
+            Event(),
+            Mock(),
+        )
+    assert [call.args[2:4] for call in extract.call_args_list] == [
+        (0, 1000),
+        (1380000, 1381000),
+    ]
+    assert result["shownIds"] == ["s1", "s3"]
+    assert "без промежутков" in result["judgement"]["limitation"]
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    "text,other",
+    [
+        ("Пётр вошёл и сел.", "сел"),
+        ("Пётр вошёл, а затем сел.", "затем сел"),
+        ("Пётр вошёл, но не сел.", "не сел"),
+        ("Пётр вошёл, а спокойно сел.", "спокойно сел"),
+    ],
+)
+def test_replacement_does_not_remove_shared_subject(text: str, other: str) -> None:
+    narrative = {"recap": [{"text": text, "sceneIds": [1]}]}
+    row = {"paragraph": 1, "sentence": 1, "text": text, "claim": "Пётр вошёл"}
+    assert (
+        proposal(
+            narrative,
+            [row, dict(row, claim=other, clauseSubject="Пётр")],
+            row,
+            "Дверь открылась",
+        )
+        is None
+    )
+
+
+# @verifies REQ-FACT-007
+@pytest.mark.parametrize(
+    "other,subject",
+    [
+        ("он не сел", "он"),
+        ("он сел", "он"),
+        ("тот замолчал", "тот"),
+        ("Вера его увидела", "Вера"),
+        ("Вера подошла к нему", "Вера"),
+        ("его сестра улыбнулась", "его сестра"),
+    ],
+)
+def test_replacement_preserves_pronoun_antecedent(other: str, subject: str) -> None:
+    conjunction = "но" if subject == "он" else "а"
+    text = f"Пётр вошёл, {conjunction} {other}."
+    narrative = {"recap": [{"text": text, "sceneIds": [1]}], "narrativeId": "n"}
+    row = {
+        "paragraph": 1,
+        "sentence": 1,
+        "text": text,
+        "claim": "Пётр вошёл",
+        "segmentIds": ["s1"],
+    }
+    rows = [row, dict(row, claim=other, clauseSubject=subject)]
+    assert proposal(narrative, rows, row, "Дверь открылась") is None
+    # Проверяем также принятие предложения из старого кэша.
+    cached = {
+        "row": row,
+        "judgement": {"quoteId": "s1"},
+        "proposal": {
+            "paragraph": 1,
+            "before": text,
+            "after": text.replace("Пётр вошёл", "Дверь открылась"),
+        },
+    }
+    with pytest.raises(ValueError, match="Нет обоснованного"):
+        corrected(narrative, cached)
 
 
 # @verifies REQ-REV-002

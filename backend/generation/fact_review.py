@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 from itertools import groupby
 from threading import Event
+from uuid import uuid4
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation import facts
@@ -485,7 +486,16 @@ def _report(claim: Json, match: Json) -> Json:
         for key in ("segmentIds", "eventIds", "sceneIds")
     }
     refs["sceneIds"] = sorted(set(refs["sceneIds"]) | set(claim["sceneIds"]))
+    roles = claim.get("roles", {})
     return {
+        "claimId": uuid4().hex,
+        "ambiguous": claim.get("ambiguous", False),
+        "clauseSubject": roles.get("actor") or roles.get("speaker") or "",
+        **(
+            {"availableMs": sources[0]["availableMs"]}
+            if match["status"] == "missing"
+            else {}
+        ),
         **{k: claim[k] for k in ("paragraph", "sentence", "text", "claim")},
         **{k: match[k] for k in ("status", "correction")},
         "reason": " ".join(
@@ -571,7 +581,7 @@ def generate_review(
                 ):
                     same = literal.get(literal_key(_text(claim["claim"])), [])
                     used.update(_coverage(claim, match, same))
-                    rows.append(_report(claim, match))
+                    rows.append({**_report(claim, match), "claimScene": scene})
             done += len(items)
             progress(len(sentences) + done * len(sentences) // len(claims), total)
     for fact in pool:

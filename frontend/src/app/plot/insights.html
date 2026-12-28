@@ -72,7 +72,8 @@
       @if (i.kind === 'speakers') { · {{ voiceLabels[i.voiceModel ?? 'builtin'] }} }
       @if (i.memoryId) { · Память: {{ i.memoryId }} }
       @if (i.speakersId) { · Голоса: {{ i.speakersId }} }
-      @if (i.kind === 'review' || i.kind === 'facts') { <small>{{ describe(i.target ?? undefined) }}</small> }
+      @if (i.kind === 'review' || i.kind === 'facts' || i.kind === 'verification') { <small>{{ describe(i.target ?? undefined) }}</small> }
+      @if (i.reportId) { <small>Отчёт: {{ i.reportId }} · {{ i.visual ? 'С кадрами' : i.verificationId || 'По речи' }}</small> }
       @if (i.kind === 'draft') { <small>{{ profile('scenes', i.modelsForDraft) }} / {{ profile('story', i.modelsForDraft) }}</small> }
     </button>
   }
@@ -138,6 +139,20 @@
         }
       }
       @case ('review') {
+        <label><input class="verify-visual" type="checkbox" [checked]="visual()" [disabled]="locked()"
+          (change)="visual.set(!visual())"> Дополнить независимый разбор кадрами MKV</label>
+        @if (assigned()) {
+          <label>Рассуждение только для перепроверки
+            <select #reason class="verify-reason" [disabled]="locked()" [value]="verificationTarget()?.reasoning"
+              (change)="reasoning.set($any(reason.value))">
+              <option value="default">По умолчанию на сервере</option>
+              <option value="off">Без рассуждения</option>
+              <option value="low">Низкое</option>
+              <option value="high">Высокое</option>
+            </select>
+          </label>
+        }
+        <small>{{ describe(verificationTarget()) }}</small>
         @for (group of groups(); track group.title) {
           <h3>{{ group.title }} · {{ group.rows.length }}</h3>
           @for (entry of group.rows; track $index) {
@@ -162,9 +177,59 @@
               } @empty {
                 <button class="ask" [disabled]="locked()" (click)="ask.emit({id: '', claim: row.claim || row.text})">Выбрать событие для вопроса</button>
               }
+              @if (row.claimId) {
+                <button class="verify" [disabled]="locked()" (click)="verify(row)">Перепроверить независимо</button>
+              } @else { <small>Для независимой перепроверки создайте отчёт заново.</small> }
             </article>
           }
         }
+      }
+      @case ('verification')
+      @case ('correction') {
+        @if (r.kind === 'correction') {
+          <h3>Отдельный вариант · исходный пересказ {{ r.originalId }}</h3>
+          @for (p of r.recap; track $index) {
+            <p [class.accent]="r.proposal?.paragraph === $index + 1">{{ p.text }}</p>
+            <small>Сцены: {{ p.sceneIds.join(', ') }}</small>
+          }
+          <small>Перепроверка: {{ r.verificationId }}</small>
+        }
+        <article class="verification">
+          <small>Отчёт {{ r.reportId }} · память {{ r.memoryId }} · факты {{ r.row.factIds.join(', ') || 'не найдены' }}</small>
+          <p>{{ r.row.text }} · {{ r.row.claim }}</p>
+          <p>В отчёте: {{ verdict[r.row.status] }} · {{ r.row.reason }}</p>
+          @if (r.targetSegmentIds?.length === 0) {
+            <p>Нет доступных целевых фраз. Фразы сцены приведены для контекста, а не как доказательство.</p>
+          } @else {
+            @if (r.targetSegmentIds) { <small>Целевые фразы: {{ r.targetSegmentIds.join(', ') }}</small> }
+            <p>Независимый разбор: {{ r.primary.explanation }}</p>
+            <p>Основание: {{ r.primary.basis }} · {{ r.primary.segmentIds.join(', ') }} {{ r.primary.frameIds.join(', ') }}</p>
+            <p>Альтернатива: {{ r.primary.alternative }}</p>
+          }
+          <strong>{{ verdict[r.judgement.verdict] }} · {{ r.judgement.comparison }}</strong>
+          <small>{{ r.judgement.segmentIds.join(', ') }} {{ r.judgement.frameIds.join(', ') }}</small>
+          <p>Ограничения: {{ r.judgement.limitation }}</p>
+          <small>Вне выборки фраз: {{ r.omittedPhrases }} · события: {{ r.row.eventIds.join(', ') || 'нет связи' }}</small>
+          @for (id of r.shownIds; track id) {
+            @let s = segments().get(id)!;
+            <p>{{ id }} · {{ time(s.startMs) }} — {{ time(s.endMs) }} · {{ s.text }}</p>
+          }
+          <div class="frames">
+            @for (f of r.frames; track f.frameId) {
+              <figure><img [src]="'data:image/png;base64,' + f.png" [alt]="'Кадр ' + f.frameId">
+                <figcaption>{{ f.frameId }} · {{ time(f.timeMs) }}</figcaption></figure>
+            }
+          </div>
+          @if (r.proposal; as edit) {
+            <h4>Абзац {{ edit.paragraph }} · цитата {{ r.judgement.quoteId }}</h4>
+            <p>Было: {{ edit.before }}</p>
+            <p>Станет: {{ edit.after }}</p>
+            @if (r.kind === 'verification') {
+              <button class="accept" [disabled]="locked()" (click)="accept()">Принять и создать отдельный вариант</button>
+              <button class="reject" [disabled]="locked()" (click)="result.set(null)">Отклонить</button>
+            }
+          } @else { <p>Нет обоснованной замены отдельного утверждения.</p> }
+        </article>
       }
       @case ('draft') {
         <h3>Отдельный пересказ</h3>
