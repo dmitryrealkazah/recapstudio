@@ -103,6 +103,7 @@
             <strong>{{ f.id }} · {{ kinds[f.kind] }} @if (f.important) { · Важно }</strong>
             <p>{{ f.text }}</p>
             <small>Свидетельство: {{ time(f.startMs) }} — {{ time(f.endMs) }}</small>
+            @if (f.relation) { <p class="relation">{{ relationText(f) }}</p> }
             @if (f.participants; as people) {
               <p>Достоверность: {{ certainty[f.certainty!] }} · Раскрыто: {{ time(f.revealedMs!) }}</p>
               <p>Время события: @if (f.eventTime; as at) { «{{ at.text }}» · {{ at.segmentId }} } @else { не установлено }</p>
@@ -244,6 +245,7 @@
                 <article>
                   <strong>{{ f.id }} · {{ kinds[f.kind] }} · {{ time(f.revealedMs ?? f.endMs) }}</strong>
                   <p>{{ f.text }} @if (f.certainty) { · {{ certainty[f.certainty] }} }</p>
+                  @if (f.relation && f.revealedMs! <= p.throughMs) { <p class="relation">{{ relationText(f) }}</p> }
                   @for (key of participants; track key) {
                     @let person = f.participants?.[key];
                     @if (person || f.roles[key]) {
@@ -273,7 +275,7 @@
                     @let phrase = segments().get(sid)!;
                     <p>{{ sid }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
                   }
-                  @for (eid of f.eventIds; track eid) {
+                  @for (eid of visibleEvents(f, p.throughMs); track eid) {
                     <button class="ask" [disabled]="locked()" (click)="ask.emit({id: eid, claim: p.text})">Спросить о событии {{ eid }}</button>
                   } @empty { <small>Без связанного события</small> }
                 </article>

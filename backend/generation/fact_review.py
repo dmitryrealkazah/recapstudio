@@ -21,6 +21,7 @@ from backend.generation.claim_comparison import (
 from backend.generation.dialogue import Json, _Budget, _check, _Stages
 from backend.generation.draft_evidence import snapshot, timeline
 from backend.generation.fact_draft import _LABELS
+from backend.generation.relations import current_positions
 from backend.generation.scenes import _object, _text
 from backend.inference.local_api import Target
 from backend.inference.server import ContextOverflow, Server
@@ -79,6 +80,8 @@ uncertain — иначе (если свидетельств нет, refs пус�
 план с действием, подозрение с фактом. Учитывай kind и knownBy, не переноси позднее
 знание назад. Разные имена одного героя или отсутствие роли не доказывают конфликт.
 Убеждение или замысел подтверждают только утверждение об убеждении или замысле.
+В relation связь направлена от fromId к toId. holderId — автор свидетельства,
+не обязательно участник связи. Признание и отрицание не доказывают знание другого.
 Не скрывай свидетельства, противоречащие предварительной оценке."""
 )
 
@@ -292,6 +295,7 @@ def _candidates(
                         "certainty",
                         "revealedMs",
                         "knowledge",
+                        "relation",
                     )
                     if k in f
                 },
@@ -345,13 +349,24 @@ def _sources(
     }
     if {e["eventId"] for e in story["events"]} != scenes.keys():
         raise ValueError("Источники проверки не совпадают.")
+    # Блок раскрытия может находиться раньше блока конца общего события.
+    # Это две независимые границы: фраза уже доступна, ссылка на событие ещё нет.
+    disclosures = {
+        key: i
+        for i, scene in enumerate(analysis["scenes"], 1)
+        for block in scene["blocks"]
+        for key in block.get("factIds", [])
+    }
     # Те же проверки ссылок и запрет раскрытия общей фразы, что в варианте T111.
     windows = timeline(
         story, speech, memory, memory.get("memoryId", story["dialogueId"]), stop
     )
     available: dict[str, int] = {}
+    shown: dict[str, int] = {}
     for window in windows:
         for item in window:
+            for event in item["eventIds"]:
+                shown[event] = item["timeMs"]
             for fact in item["facts"]:
                 available.setdefault(fact["id"], item["timeMs"])
     result = []
@@ -368,8 +383,11 @@ def _sources(
             {
                 **f,
                 "availableMs": available[f["id"]],
+                "eventLimits": {key: (shown[key], scenes[key]) for key in event_ids},
                 "eventIds": event_ids,
-                "sceneIds": sorted({scenes[k] for k in event_ids}),
+                "sceneIds": [disclosures[f["id"]]]
+                if "relation" in f and f["id"] in disclosures
+                else sorted({scenes[k] for k in event_ids}),
             }
         )
     return sorted(result, key=lambda f: f["availableMs"])
@@ -528,9 +546,15 @@ def generate_review(
     ) > 1 or ("facts" in narrative and narrative["facts"] != memory["facts"]):
         raise ValueError("Пересказ относится к другой памяти.")
     pool = _sources(story, speech, analysis, memory, stop)
+    # В прежних вариантах фраза могла предшествовать явному раскрытию.
+    # Такие записи остаются в памяти, но до availableMs не входят в local.
+    ends = {f["id"]: f["endMs"] for f in pool}
     blocks = _blocks(story, speech, analysis)
     for sentence in sentences:
         _scope(sentence, analysis, memory, blocks)
+        through = max(limit[0] for limit in sentence["limits"].values())
+        if any(ends[key] > through for key in sentence.get("factIds", [])):
+            raise ValueError("Абзац ссылается на ещё не раскрытый факт.")
     total = 2 * len(sentences)
     progress(0, total)
     budget = _Budget(target)
@@ -561,13 +585,20 @@ def generate_review(
                     if item["kind"] == "knowledge":
                         item["ambiguous"] = True
             local = [
-                snapshot(f, end_ms)
+                snapshot(f, end_ms, local_review=True)
                 for f in facts.relevant({"facts": pool}, 0, end_ms)
                 if f["availableMs"] <= end_ms
                 and (not f["sceneIds"] or max(f["sceneIds"]) <= scene)
             ]
             literal: dict[str, list[Json]] = {}
+            current_positions(local)
             for fact in local:
+                if "relation" in fact:
+                    fact["eventIds"] = [
+                        key
+                        for key, (time, number) in fact["eventLimits"].items()
+                        if time <= end_ms and number <= scene
+                    ]
                 literal.setdefault(literal_key(_text(fact["text"])), []).append(fact)
 
             def compare(

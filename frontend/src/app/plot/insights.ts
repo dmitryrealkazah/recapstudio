@@ -125,6 +125,20 @@ export class Insights {
     missing: 'Возможный пропуск' };
   readonly roles = roleNames;
   readonly participants: FactRole[] = ['speaker', 'addressee', 'subject', 'actor'];
+  readonly relationStatus = { suspicion: 'Подозрение', knowledge: 'Узнавание', belief: 'Убеждение',
+    admission: 'Признание', denial: 'Отрицание', report: 'Сообщение' };
+
+  // @requirement REQ-FACT-001
+  relationText(f: Fact) {
+    const r = f.relation!;
+    return `${r.fromId} → ${r.toId} · ${r.negated ? 'не ' : ''}${r.predicate} · ${this.relationStatus[r.status]}: ` +
+      `${r.holderId || 'говорящий не установлен'} · с ${this.time(f.revealedMs!)} · ${f.segmentIds[0]}`;
+  }
+
+  visibleEvents(f: Fact, through: number) {
+    if (!f.relation) return f.eventIds;
+    return f.eventIds.filter(id => this.draftBlocks().some(b => b.throughMs! <= through && b.eventIds.includes(id)));
+  }
   readonly basis = { direct: 'Совпадение речи и движения губ', profile: 'Гипотеза по голосовому профилю',
     narrator: 'Возможный рассказчик', unknown: 'Личность не установлена', phrase: 'По словам в реплике',
     reply: 'По ответу собеседника', introduction: 'По представлению в реплике' };
@@ -351,6 +365,7 @@ export class Insights {
     const after = new Set<number>();
     const times = new Map(facts.map(f => {
       const at = Math.max(f.endMs, ...f.segmentIds.map(id => embargo.get(id) ?? 0));
+      if (f.relation) { before.add(at); after.add(at); }
       if (at > f.endMs || f.kind === 'knowledge' || f.certainty === 'admission' || f.certainty === 'confirmed') before.add(at);
       if (f.kind === 'suspicion') after.add(at);
       for (const k of f.knowledge ?? []) if (k.sinceMs > at) {
@@ -400,7 +415,7 @@ export class Insights {
     const ids = new Set(f.segmentIds);
     if (!ids.size || ids.size !== f.segmentIds.length || new Set(f.eventIds).size !== f.eventIds.length ||
       f.eventIds.some(id => !this.events().get(id)?.segmentIds.some(s => ids.has(s)))) return false;
-    if (!f.participants) return true; // Память до появления привязок.
+    if (!f.participants) return !f.relation; // Память до появления привязок.
     const sources = f.segmentIds.map(id => this.segments().get(id)!);
     const frames = new Set(f.frames?.map(ref => ref.frameId));
     if (f.startMs !== Math.min(...sources.map(s => s.startMs)) || f.endMs !== Math.max(...sources.map(s => s.endMs)) ||
@@ -412,6 +427,15 @@ export class Insights {
       (f.eventTime && (!ids.has(f.eventTime.segmentId) ||
         !this.segments().get(f.eventTime.segmentId)?.text.includes(f.eventTime.text)))) return false;
     const people = f.participants;
+    const r = f.relation;
+    const target = f.relationTarget;
+    if (r && (ids.size !== 1 || f.text !== sources[0].text || f.revealedMs !== f.endMs ||
+      !r.fromId || !r.toId || r.fromId === r.toId ||
+      target?.characterId !== r.toId || target.basis !== 'phrase' || !ids.has(target.segmentId) ||
+      !target.quote || f.text.match(/([а-яё]+)[.!]?\s*$/i)?.[1] !== target.quote ||
+      r.fromId !== people.subject?.characterId || !this.relationStatus[r.status] ||
+      r.holderId !== (people.speaker?.basis === 'direct' ? people.speaker.characterId : '') ||
+      f.knowledge?.some(k => k.characterId !== r.holderId || k.kind !== r.status || k.sinceMs !== f.endMs))) return false;
     return this.participants.every(key => {
       const p = people[key];
       return p && ids.has(p.segmentId) && (!p.replyId || ids.has(p.replyId)) && (!p.identityId || ids.has(p.identityId)) &&
@@ -437,13 +461,15 @@ export class Insights {
     return ['Проверка утверждений', 'Возможные пропуски'].map((title, i) => ({
       title, rows: result.rows.filter(row => (row.status === 'missing') === !!i).map(row => {
         const ids = new Set(row.eventIds);
-        if (!ids.size) {
+        // В проверяемых по claimId строках пустой список — тоже результат
+        // среза. Достраиваем ссылки только для прежних отчётов без ID.
+        if (!row.claimId && !ids.size) {
           for (const [id, event] of this.events()) {
             if (event.segmentIds.some(s => row.segmentIds.includes(s))) ids.add(id);
           }
-        }
-        if (!ids.size) for (const id of row.sceneIds) {
-          for (const block of this.scenes()[id - 1].blocks) block.eventIds.forEach(e => ids.add(e));
+          if (!ids.size) for (const id of row.sceneIds) {
+            for (const block of this.scenes()[id - 1].blocks) block.eventIds.forEach(e => ids.add(e));
+          }
         }
         return { row, ids: [...ids] };
       }),

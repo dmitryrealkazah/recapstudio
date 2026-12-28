@@ -162,6 +162,11 @@ export type Fact = {
   participants?: Record<FactRole, Participant>;
   certainty?: 'reported' | 'confirmed' | 'admission' | 'uncertain';
   knowledge?: { person: string; characterId: string; sinceMs: number; kind: Fact['kind'] }[];
+  relationTarget?: Participant;
+  relation?: {
+    fromId: string; toId: string; predicate: string; negated: boolean; holderId: string;
+    status: 'suspicion' | 'knowledge' | 'belief' | 'admission' | 'denial' | 'report';
+  };
   revealedMs?: number;
   eventTime?: { segmentId: string; text: string } | null;
   frames?: { frameId: string; timeMs: number | null; segmentIds: string[]; eventIds: string[] }[];

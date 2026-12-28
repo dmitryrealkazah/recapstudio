@@ -261,7 +261,7 @@ class Sources:
         if any(not pair[0] or not repeated(direct[pair]) for pair in profiles):
             raise ValueError("Нет независимых опор голосового профиля.")
 
-    def _named(self, value: str) -> str:
+    def named(self, value: str) -> str:
         ids = self.aliases.get(_words(value), set())
         return next(iter(ids)) if len(ids) == 1 else ""
 
@@ -297,7 +297,7 @@ class Sources:
             )
             and not _address(text, token)
         }
-        gid = self._named(value)
+        gid = self.named(value)
         if (
             gid
             and word != _words(self.names[gid])
@@ -396,7 +396,7 @@ class Sources:
         address = _address(text, value)
         if role == "addressee" and not address:
             return unknown
-        gid = self._named(value)
+        gid = self.named(value)
         if not gid:
             # «Я отец» в собственной реплике: имя в каталоге не требуется.
             if (
@@ -640,7 +640,7 @@ class Sources:
         else:
             direct = (
                 speaker["basis"] == "direct"
-                and self._named(roles["speaker"]) == speaker["characterId"]
+                and self.named(roles["speaker"]) == speaker["characterId"]
             )
         if (
             roles["speaker"]

@@ -4,6 +4,150 @@ from backend.contracts.generation import Dialogue, Segment, Transcript
 from backend.generation.dialogue import Json
 from backend.generation.fact_roles import Sources
 from backend.generation.facts import _ground, differences, relevant
+from backend.generation.relations import check_relation, matches_relation, relation_fact
+
+
+def _relation(text: str, *, duplicate: bool = False, direct: bool = True) -> Json:
+    seg = Segment(segmentId="s", startMs=20, endMs=45, text=text)
+    speech = Transcript(
+        transcriptId="t",
+        streamIndex=0,
+        segments=[seg],
+        title="",
+        revision="r",
+        bundleId="b",
+    )
+    story = Dialogue(transcriptId="t", dialogueId="d", events=[], lines=[])
+    people = [
+        {"id": "P1", "name": "Игорь"},
+        {"id": "P2", "name": "Виктор"},
+        {"id": "P3", "name": "Лена"},
+    ]
+    if duplicate:
+        people.append({"id": "P4", "name": "Лена"})
+    voices = {"speakers": [dict(seg, basis="direct", faceId="P1", frameIds=["f0"])]}
+    sources = Sources(story, speech, voices if direct else None, {0: people}, None)
+    return relation_fact(sources, "s") or {}
+
+
+# @verifies REQ-FACT-001
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Виктор — отец Лены?",
+        "Я не знаю, что Виктор — отец Лены.",
+        "Ольга сказала: «Я знаю, что Виктор — отец Лены».",
+        "Лена — мать Лены.",
+        "Я знаю, что он — отец Лены.",
+    ],
+)
+def test_ambiguous_relationship_is_only_a_quote(text: str) -> None:
+    fact = _relation(text)
+    assert fact["text"] == text and fact["kind"] == "uncertain"
+    assert not fact["knowledge"] and "relation" not in fact
+
+
+# @verifies REQ-FACT-001
+def test_kinship_does_not_identify_a_face_or_a_namesake() -> None:
+    assert "relation" not in _relation("Я отец Лены.", direct=False)
+    assert "relation" not in _relation("Я отец Лены.", duplicate=True)
+    assert not _relation("Мой отец болен.")
+    quote = "Я узнал, что Лена — сестра Виктора."
+    fact = _relation(quote, direct=False)
+    assert fact["relation"] == {
+        "fromId": "P3",
+        "toId": "P2",
+        "predicate": "сестра",
+        "negated": False,
+        "holderId": "",
+        "status": "knowledge",
+    }
+    assert not fact["knowledge"] and fact["kind"] == "uncertain"
+    check_relation(fact, quote)
+    fact["relation"]["holderId"] = "P2"
+    with pytest.raises(ValueError):
+        check_relation(fact, quote)
+
+
+# @verifies REQ-FACT-001
+@pytest.mark.parametrize("field", ["toId", "characterId", "quote", "segmentId"])
+def test_relation_target_needs_its_original_phrase_binding(field: str) -> None:
+    text = "Я отец Лены."
+    fact = _relation(text)
+    assert fact["relationTarget"] == {
+        "characterId": "P3",
+        "basis": "phrase",
+        "segmentId": "s",
+        "quote": "Лены",
+    }
+    check_relation(fact, text)
+    target = fact["relation"] if field == "toId" else fact["relationTarget"]
+    target[field] = "P2" if field != "quote" else "Елены"
+    with pytest.raises(ValueError):
+        check_relation(fact, text)
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    ("state", "change", "kind"),
+    [
+        ("знаю", "узнал", "knowledge"),
+        ("подозреваю", "заподозрил", "suspicion"),
+    ],
+)
+def test_state_does_not_prove_a_transition(state: str, change: str, kind: str) -> None:
+    text = f"Игорь {change}, что Виктор — отец Лены."
+    row: Json = {
+        "claim": text,
+        "text": text,
+        "kind": kind,
+        "roles": {"actor": "Игорь", "speaker": "", "addressee": ""},
+    }
+    assert not matches_relation(row, _relation(f"Я {state}, что Виктор — отец Лены."))
+    assert matches_relation(row, _relation(f"Я {change}, что Виктор — отец Лены."))
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize("source", ["", "всё ещё ", "по-прежнему "])
+@pytest.mark.parametrize("continuation", ["", "всё ещё ", "по-прежнему "])
+def test_continued_belief_requires_explicit_evidence(
+    source: str, continuation: str
+) -> None:
+    fact = _relation(f"Я {source}верю, что Виктор — отец Лены.")
+    text = f"Игорь {continuation}верит, что Виктор — отец Лены."
+    claim: Json = {
+        "claim": text,
+        "text": text,
+        "kind": "belief",
+        "roles": {"actor": "Игорь", "speaker": "", "addressee": ""},
+    }
+    assert matches_relation(claim, fact) == (not continuation or bool(source))
+
+
+# @verifies REQ-FACT-002
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "Игорь знает, что Лена — отец Виктора.",
+        "Игорь знает, что Виктор не отец Лены.",
+        "Игорь знает, что Виктор — брат Лены.",
+        "Ольга знает, что Виктор — отец Лены.",
+        "Игорь подозревает, что Виктор — отец Лены.",
+    ],
+)
+def test_comparison_does_not_confirm_changed_relation_or_holder(claim: str) -> None:
+    fact = _relation("Я узнал, что Виктор — отец Лены.")
+    row: Json = {
+        "claim": claim,
+        "text": claim,
+        "kind": "knowledge",
+        "roles": {"actor": "Игорь", "speaker": "", "addressee": ""},
+    }
+    assert not matches_relation(row, fact)
+    row["claim"] = "Игорь знает, что Виктор — отец Лены."
+    assert not matches_relation(row, fact)
+    row["text"] = row["claim"]
+    assert matches_relation(row, fact)
 
 
 # @verifies REQ-FACT-001

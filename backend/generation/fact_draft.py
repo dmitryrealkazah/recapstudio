@@ -46,6 +46,42 @@ def _union(rows: Iterable[Json], field: str) -> list[str]:
     return list(dict.fromkeys(i for row in rows for i in row[field]))
 
 
+# @requirement REQ-FACT-008
+def _relation_slices(windows: list[list[Json]]) -> dict[str, Json]:
+    # timeline изолирует момент раскрытия целиком. Даже если бюджет разделит
+    # окно на несколько запросов, одновременные реплики не предшествуют друг другу.
+    history: dict[tuple[str, str, str], dict[str, list[Json]]] = {}
+    result: dict[str, Json] = {}
+    for window in windows:
+        pending: dict[tuple[str, str, str], dict[str, list[Json]]] = {}
+        for item in window:
+            for fact in item["facts"]:
+                if not (link := fact.get("relation")):
+                    continue
+                pair = (link["fromId"], link["predicate"], link["toId"])
+                prior = history.get(pair, {})
+                row = result[fact["id"]] = dict(fact)
+                if prior:
+                    row["previousStatements"] = [
+                        entry for entries in prior.values() for entry in entries
+                    ]
+                if holder := link["holderId"]:
+                    pending.setdefault(pair, {}).setdefault(holder, []).append(
+                        {
+                            **link,
+                            "sinceMs": item["timeMs"],
+                            "segmentIds": fact["segmentIds"],
+                        }
+                    )
+        for pair, positions in pending.items():
+            for entries in positions.values():
+                if len(entries) > 1:
+                    for entry in entries:
+                        entry["ambiguous"] = True
+            history.setdefault(pair, {}).update(positions)
+    return result
+
+
 def _check_scope(row: Json, expected: Json) -> None:
     if (
         any(row.get(k) != v for k, v in expected.items())
@@ -205,6 +241,9 @@ def generate_draft(
         "recap": [],
     }
     facts = {f["id"]: f for f in memory["facts"]}
+    # У связи единственный срез: фраза могла закончиться до события,
+    # которое её включает. Не возвращаем позднюю ссылку из полной памяти.
+    facts.update(_relation_slices(windows))
     segments = {s["segmentId"]: s for s in speech["segments"]}
     events = {e["eventId"]: e for e in story["events"]}
     size = len(batches)

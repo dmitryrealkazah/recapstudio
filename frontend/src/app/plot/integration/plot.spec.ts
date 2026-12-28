@@ -29,7 +29,8 @@ const analysis: SceneAnalysis = {
     blocks: [{ text: 'Начало', eventIds: ['e1', 'e2'] }, { text: 'Финал', eventIds: ['e3'] }] }],
 };
 
-async function setup(sources = [plain, source], chronology = events, versions: Record<string, object> = {}) {
+async function setup(sources = [plain, source], chronology = events, versions: Record<string, object> = {},
+  phrase = 'Добрый день!', later?: string) {
   const confirm = vi.fn(() => true);
   vi.stubGlobal('confirm', confirm);
   const commands: Command[] = [];
@@ -42,7 +43,8 @@ async function setup(sources = [plain, source], chronology = events, versions: R
     commands.push(cmd);
     if (cmd.method === 'sceneSources') reply(cmd, { sources });
     if (cmd.method === 'transcript') reply(cmd, { transcript: { ...model, title: 'Речь',
-      segments: [{ segmentId: 's', text: 'Добрый день!', startMs: 25, endMs: 330 }] } });
+      segments: [{ segmentId: 's', text: phrase, startMs: 25, endMs: 330 },
+        ...(later ? [{ segmentId: 's2', text: later, startMs: 340, endMs: 680 }] : [])] } });
     if (cmd.method === 'dialogue') reply(cmd, { dialogue: { ...cmd.params, lines: [], castId: 'c',
       ...(cmd.params.models ? { elapsedMs: 13500 } : {}),
       events: cmd.params.mode === 'characters' ? chronology : events.slice(0, 1),
@@ -87,6 +89,37 @@ const target = { baseUrl: 'http://localhost:9000/v1', model: 'alpha', context: 3
 const models = { events: target };
 const sceneModels = { blocks: target };
 const storyModels = { recap: target };
+
+// @verifies REQ-FACT-001
+it('показывает направление, источник и момент подозрения, отвергает подмену участника или цитаты', async () => {
+  const text = 'Я подозреваю, что Виктор — отец Лены.';
+  const { root, click, calls, reply, settle } = await setup([source], events, {}, text);
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  const saved = { kind: 'facts', insightId: 'm', target: null, elapsedMs: 42 };
+  await click(root.querySelector<HTMLButtonElement>('app-insights .toggle')!);
+  reply(calls('insights')[0], { items: [saved] });
+  await settle();
+  const unknown = { segmentId: 's', basis: 'unknown', characterId: '' };
+  const fact = { id: 'fact1', text, kind: 'suspicion', certainty: 'uncertain', important: true,
+    segmentIds: ['s'], eventIds: ['e1'], startMs: 25, endMs: 330, revealedMs: 330,
+    roles: { subject: 'Виктор', state: 'отец Лены' }, frames: [], knownBy: ['я'],
+    participants: { speaker: { ...unknown, basis: 'direct', characterId: 'P1' },
+      subject: { ...unknown, basis: 'phrase', characterId: 'P2' }, actor: unknown, addressee: unknown },
+    knowledge: [{ person: 'я', characterId: 'P1', kind: 'suspicion', sinceMs: 330 }] };
+  const variants = [['P1', 'P3', 'Лены'], ['P3', 'P3', 'Лены'], ['P1', 'P4', 'Лены'], ['P1', 'P3', 'Елены']];
+  for (const [i, [holderId, toId, quote]] of variants.entries()) {
+    await click(root.querySelector<HTMLButtonElement>('[data-kind=facts]')!);
+    const relation = { fromId: 'P2', toId, predicate: 'отец', negated: false, holderId, status: 'suspicion' };
+    const relationTarget = { ...unknown, basis: 'phrase', characterId: 'P3', quote };
+    reply(calls('insight')[i], { result: { ...saved, facts: [{ ...fact, relation, relationTarget }] } });
+    await settle();
+    if (!i) {
+      expect(root.querySelector('.relation')?.textContent).toBe('P2 → P3 · отец · Подозрение: P1 · с 00:00:00.330 · s');
+      expect(root.querySelector('app-insights article')?.textContent).toContain(text);
+    } else expect(root.textContent).toContain('Анализ не соответствует источникам');
+  }
+});
 
 // @verifies REQ-CAST-010
 // @verifies REQ-GEN-013
@@ -181,6 +214,40 @@ const comparison: SceneSource = {
     ] },
   ],
 };
+
+// @verifies REQ-FACT-007
+it('не восстанавливает позднее событие по фразе или сцене проверяемой строки, читает старый отчёт', async () => {
+  const phrase = 'Я подозреваю, что Виктор — отец Лены.';
+  const admission = 'Виктор признал отцовство.';
+  const variant = { ...comparison.variants![1], sceneModels: {} };
+  const chronology = [{ eventId: 'e1', segmentIds: ['s', 's2'], text: admission }, ...events.slice(1)];
+  const { root, click, calls, reply, settle } = await setup(
+    [{ ...source, variants: [variant] }], chronology, {}, phrase, 'Я отец Лены.');
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  reply(calls('narrative')[0], { result: story });
+  await settle();
+  const saved = { kind: 'review', memoryId: 'm', insightId: 'r', target: null, elapsedMs: 1 };
+  await click(root.querySelector<HTMLButtonElement>('app-insights .toggle')!);
+  reply(calls('insights')[0], { items: [saved] });
+  await settle();
+  await click(root.querySelector<HTMLButtonElement>('[data-kind=review]')!);
+  const row = { paragraph: 1, sentence: 1, claim: 'Игорь подозревает, что Виктор — отец Лены.',
+    status: 'confirmed', text: phrase, reason: 'Подозрение', correction: '', factIds: ['fact1'],
+    segmentIds: ['s'], eventIds: [], sceneIds: [1] };
+  reply(calls('insight')[0], { result: { ...saved, rows: [
+    { ...row, claimId: 'early' }, { ...row, claimId: 'scene', segmentIds: [] }, row,
+  ] } });
+  await settle();
+  const articles = root.querySelectorAll('app-insights article');
+  expect(articles).toHaveLength(3);
+  expect(articles[0].textContent).toContain('s · 00:00:00.025');
+  for (const article of [articles[0], articles[1]]) {
+    expect(article.textContent).not.toContain(admission);
+    expect(article.querySelector('.ask')?.textContent).toContain('Выбрать событие');
+  }
+  expect(articles[2].querySelector('.ask')?.textContent).toContain(admission);
+});
 
 const phase = { status: 'present', text: 'Встреча', sceneIds: [1], segmentIds: [] };
 const report = {

@@ -8,8 +8,10 @@ import pytest
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json
-from backend.generation.fact_draft import generate_draft
+from backend.generation.draft_evidence import timeline
+from backend.generation.fact_draft import _relation_slices, generate_draft
 from backend.generation.fact_review import generate_review
+from backend.generation.facts import generate_facts
 from backend.inference.local_api import Target
 from backend.inference.server import Cancelled, ContextOverflow
 
@@ -81,6 +83,324 @@ def _reply(data: Json) -> Json:
     return {
         "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(data)}}]
     }
+
+
+# @verifies REQ-FACT-001
+@pytest.mark.parametrize(
+    ("text", "actor", "action"),
+    [
+        ("Сегодня отец пришёл.", "отец", "прийти"),
+        ("А отец пришёл.", "отец", "прийти"),
+        ("Тут мать ушла.", "мать", "уйти"),
+    ],
+)
+def test_kin_acting_is_not_a_relationship(text: str, actor: str, action: str) -> None:
+    story, speech, _, _ = _inputs(1)
+    speech["segments"][0]["text"] = text
+    result = {
+        "facts": [
+            {
+                "text": text,
+                "kind": "fact",
+                "knownBy": [],
+                "important": True,
+                "segmentIds": ["s1"],
+                "roles": {
+                    **dict.fromkeys(_ROLES, ""),
+                    "actor": actor,
+                    "action": action,
+                },
+                "evidence": {
+                    "speaker": "s1",
+                    "actor": "s1",
+                    "subject": "",
+                    "addressee": "",
+                    "time": "",
+                    "certainty": "confirmed",
+                },
+            }
+        ]
+    }
+    server = Mock()
+    server.chat.return_value = _reply(result)
+    with patch("backend.generation.facts.connect", return_value=nullcontext(server)):
+        (fact,) = generate_facts(story, speech, _TARGET, Event(), Mock())["facts"]
+    assert fact["kind"] == "fact" and "relation" not in fact
+    assert fact["roles"]["actor"] == actor and fact["roles"]["action"] == action
+
+
+def _family() -> tuple[Dialogue, Transcript, Json, Json]:
+    phrases = [
+        ("P1", "Я подозреваю, что Виктор — отец Лены."),
+        ("P2", "Я отец Лены."),
+        ("P1", "Теперь я знаю, что Виктор — отец Лены."),
+        ("P4", "Я узнала, что Виктор — отец Лены."),
+        ("P1", "Виктор не отец Лены."),
+        ("P4", "Я всё ещё верю, что Виктор — отец Лены."),
+    ]
+    story, speech, analysis, _ = _inputs(len(phrases))
+    voices = []
+    for seg, (person, text) in zip(speech["segments"], phrases, strict=True):
+        seg["text"] = text
+        voices.append(dict(seg, basis="direct", faceId=person, frameIds=["f0"]))
+    faces = {
+        0: [
+            {"id": f"P{i}", "name": name}
+            for i, name in enumerate(["Игорь", "Виктор", "Лена", "Ольга"], 1)
+        ]
+    }
+    original = deepcopy(faces)
+
+    def chat(body: Json) -> Json:
+        raw = body["messages"][1]["content"]
+        assert "Игорь" not in raw and "Ольга" not in raw and "P1" not in raw
+        return _reply(
+            {
+                "facts": [
+                    {
+                        "text": "Виктор — отец Лены.",
+                        "kind": "fact",
+                        "knownBy": ["Виктор"],
+                        "important": True,
+                        "segmentIds": ["s1"],
+                        "roles": {**dict.fromkeys(_ROLES, ""), "state": "отец Лены"},
+                        "evidence": {
+                            "speaker": "s1",
+                            "actor": "",
+                            "subject": "",
+                            "addressee": "",
+                            "time": "",
+                            "certainty": "confirmed",
+                        },
+                    }
+                ]
+            }
+        )
+
+    with patch(
+        "backend.generation.facts.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        memory = generate_facts(
+            story, speech, _TARGET, Event(), Mock(), {"speakers": voices}, faces=faces
+        )
+    assert faces == original
+    faces[0][1]["name"] = "Другое имя"
+    return story, speech, analysis, memory
+
+
+# @verifies REQ-FACT-001
+# @verifies REQ-FACT-007
+def test_family_reports_are_not_proof_or_shared_knowledge() -> None:
+    story, speech, analysis, memory = _family()
+    facts = memory["facts"]
+    assert [
+        (f["relation"]["status"], f["relation"]["holderId"], f["revealedMs"])
+        for f in facts
+    ] == [
+        ("suspicion", "P1", 180),
+        ("admission", "P2", 280),
+        ("knowledge", "P1", 380),
+        ("knowledge", "P4", 480),
+        ("denial", "P1", 580),
+        ("belief", "P4", 680),
+    ]
+    assert all(
+        f["relation"]["fromId"] == "P2" and f["relation"]["toId"] == "P3" for f in facts
+    )
+    assert [f["relation"]["negated"] for f in facts] == [False] * 4 + [True, False]
+    assert [k["characterId"] for f in facts for k in f["knowledge"]] == [
+        "P1",
+        "P1",
+        "P4",
+        "P4",
+    ]
+    for scene, person, verb, kind, expected in [
+        (1, "Игорь", "подозревает", "suspicion", "confirmed"),
+        (1, "Игорь", "заподозрил", "suspicion", "uncertain"),
+        (1, "Игорь", "узнал", "knowledge", "uncertain"),
+        (2, "Игорь", "узнал", "knowledge", "uncertain"),
+        (2, "Виктор", "признался", "fact", "confirmed"),
+        (3, "Ольга", "узнала", "knowledge", "uncertain"),
+        (3, "Игорь", "узнал", "knowledge", "uncertain"),
+        (3, "Игорь", "знает", "knowledge", "confirmed"),
+        (4, "Ольга", "узнала", "knowledge", "confirmed"),
+        (4, "Игорь", "знает", "knowledge", "confirmed"),
+        (4, "Игорь", "узнал", "knowledge", "uncertain"),
+        (5, "Игорь", "знает", "knowledge", "uncertain"),
+        (5, "Ольга", "знает", "knowledge", "confirmed"),
+        (5, "Игорь", "отрицает", "fact", "confirmed"),
+        (6, "Ольга", "всё ещё верит", "belief", "confirmed"),
+    ]:
+        sentence = f"{person} {verb}, что Виктор — отец Лены."
+        narrative = {"recap": [{"sceneIds": [scene], "text": sentence}]}
+        server = Mock()
+        server.chat.side_effect = [
+            _reply(
+                {
+                    "rows": [
+                        {
+                            "n": 1,
+                            "scene": scene,
+                            "kind": kind,
+                            "claim": sentence,
+                            "roles": {**dict.fromkeys(_ROLES, ""), "actor": person},
+                        }
+                    ]
+                }
+            ),
+            _reply({"rows": [{"n": 1, "refs": [1], "status": "confirmed"}]}),
+        ]
+        with patch(
+            "backend.generation.dialogue.connect", return_value=nullcontext(server)
+        ):
+            row = generate_review(
+                story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+            )["rows"][0]
+        assert row["status"] == expected, row
+        assert f"s{scene}" in row["segmentIds"]
+        assert all(int(i[1:]) <= scene for i in row["segmentIds"])
+        assert "P2 → P3" in row["reason"]
+        pool = json.loads(server.chat.call_args.args[0]["messages"][1]["content"])[
+            "facts"
+        ]
+        assert (
+            len(pool) == scene and pool[-1]["relation"] == facts[scene - 1]["relation"]
+        )
+
+
+# @verifies REQ-FACT-007
+def test_review_does_not_accept_later_relation_as_a_paragraph_source() -> None:
+    story, speech, analysis, memory = _family()
+    narrative = {
+        "recap": [{"sceneIds": [1], "text": "Игорь знает.", "factIds": ["fact3"]}]
+    }
+    with (
+        patch("backend.generation.dialogue.connect") as connect,
+        pytest.raises(ValueError, match="не раскрытый"),
+    ):
+        generate_review(
+            story, speech, analysis, narrative, memory, _TARGET, Event(), Mock()
+        )
+    connect.assert_not_called()
+
+
+# @verifies REQ-FACT-007
+# @verifies REQ-FACT-008
+def test_each_relation_statement_has_its_own_draft_cut() -> None:
+    story, speech, _, memory = _family()
+    # Вся беседа — одно событие, но его ещё нет в ранних срезах.
+    story["events"] = [
+        {
+            "eventId": "e1",
+            "segmentIds": [s["segmentId"] for s in speech["segments"]],
+            "text": "Полный разговор.",
+        }
+    ]
+    for row in memory["facts"]:
+        row["eventIds"] = ["e1"]
+    seen = []
+
+    def chat(body: Json) -> Json:
+        name = body["response_format"]["json_schema"]["name"]
+        data = json.loads(body["messages"][1]["content"])
+        if name == "blocks":
+            assert len(data["items"]) == 1
+            item = data["items"][0]
+            assert item["facts"][0]["eventIds"] == (
+                ["e1"] if item["timeMs"] == 680 else []
+            )
+            return _reply({"ends": [1]})
+        if name == "scenes":
+            return _reply({"join": False, "ends": [1, 6]})
+        if name == "sceneText":
+            return _reply({"title": "Дом", "summary": "Разговор", "importance": "high"})
+        if name == "threads":
+            return _reply({"threads": [{"sceneIds": [1, 2]}], "links": []})
+        if name == "boundaries":
+            return _reply({"ends": [1, 2]})
+        if name == "threadText":
+            return _reply(
+                {
+                    "threads": [{"title": "Разговор", "text": "Разговор дома."}],
+                    "links": [],
+                }
+            )
+        (fact,) = data["facts"]
+        assert fact["eventIds"] == (["e1"] if data["throughMs"] == 680 else [])
+        seen.append((name, fact["relation"]["status"]))
+        assert "holderName" not in fact
+        assert all(
+            k["sinceMs"] < data["throughMs"] for k in fact.get("previousStatements", [])
+        )
+        if fact["relation"]["status"] == "belief":
+            assert {k["holderId"]: k["status"] for k in fact["previousStatements"]} == {
+                "P1": "denial",
+                "P2": "admission",
+                "P4": "knowledge",
+            }
+        return _reply({"text": fact["text"]})
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        draft = generate_draft(story, speech, memory, {}, Event(), Mock(), "version")
+    assert seen == [
+        (stage, f["relation"]["status"])
+        for stage in ("plan", "recap")
+        for f in memory["facts"]
+    ]
+    assert [p["factIds"] for p in draft["recap"]] == [[f"fact{i}"] for i in range(1, 7)]
+    assert draft["recap"][0]["sceneIds"] == [1] and draft["recap"][1]["sceneIds"] == [2]
+    text = "Игорь подозревает, что Виктор — отец Лены."
+    narrative = {"recap": [{**draft["recap"][0], "text": text}]}
+    server = Mock()
+    server.chat.side_effect = [
+        _reply(
+            {
+                "rows": [
+                    {
+                        "n": 1,
+                        "scene": 1,
+                        "kind": "suspicion",
+                        "claim": text,
+                        "roles": {**dict.fromkeys(_ROLES, ""), "actor": "Игорь"},
+                    }
+                ]
+            }
+        ),
+        _reply({"rows": [{"n": 1, "refs": [1], "status": "confirmed"}]}),
+    ]
+    with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
+        (row,) = generate_review(
+            story, speech, draft, narrative, memory, _TARGET, Event(), Mock()
+        )["rows"]
+    assert row["status"] == "confirmed" and row["factIds"] == ["fact1"]
+    assert (
+        row["sceneIds"] == [1] and row["segmentIds"] == ["s1"] and not row["eventIds"]
+    )
+    pool = json.loads(server.chat.call_args.args[0]["messages"][1]["content"])["facts"]
+    assert len(pool) == 1 and pool[0]["sceneIds"] == [1]
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("reverse", [False, True])
+def test_simultaneous_positions_stay_ambiguous_across_draft_cuts(reverse: bool) -> None:
+    story, speech, _, memory = _family()
+    speech["segments"][2]["endMs"] = 580
+    fact = memory["facts"][2]
+    fact.update(endMs=580, revealedMs=580)
+    fact["knowledge"][0]["sinceMs"] = 580
+    if reverse:
+        memory["facts"].reverse()
+    windows = timeline(story, speech, memory, "version", Event())
+    slices = _relation_slices(windows)
+    for key in ("fact3", "fact5"):
+        assert all(r["sinceMs"] < 580 for r in slices[key]["previousStatements"])
+    previous = [
+        r for r in slices["fact6"]["previousStatements"] if r["holderId"] == "P1"
+    ]
+    assert {r["status"] for r in previous} == {"knowledge", "denial"}
+    assert all(r["ambiguous"] and r["sinceMs"] == 580 for r in previous)
 
 
 # @verifies REQ-FACT-002

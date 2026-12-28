@@ -9,6 +9,7 @@ from backend.generation.dialogue import Json
 from backend.generation.fact_draft import _LABELS
 from backend.generation.fact_roles import PEOPLE
 from backend.generation.facts import _addressed, _known, _norm, differences
+from backend.generation.relations import matches_relation
 
 ROLES = {
     "speaker": "говорящий",
@@ -225,6 +226,10 @@ def in_episode(claim: Json, fact: Json) -> bool:
         and fact["id"] in claim["scopeFacts"][claim["sceneIds"][0]]
     ):
         return True
+    if "relation" in fact and "blockIds" in claim and "factIds" in claim:
+        # Раскрытие внутри длинного события получает собственный блок
+        # ещё до появления самого события в плане.
+        return False
     if (
         claim.get("sceneIds")
         and fact.get("sceneIds")
@@ -245,7 +250,14 @@ def local_candidates(claim: Json, pool: list[Json]) -> list[Json]:
         if _quote_size(claim, fact):
             result.append(fact)
             continue
-        if not in_episode(claim, fact):
+        here = in_episode(claim, fact)
+        if "relation" in fact:
+            if fact["relation"]["predicate"] in _norm(
+                claim.get("claim", "")
+            ).split() and (here or matches_relation(claim, fact, same_episode=False)):
+                result.append(fact)
+            continue
+        if not here:
             continue
         a, b = _pair(fact, claim)
         if not b["action"] and not b["state"]:
@@ -269,6 +281,18 @@ def local_candidates(claim: Json, pool: list[Json]) -> list[Json]:
 
 def details(fact: Json, claim: Json) -> str:
     parts = []
+    if link := fact.get("relation"):
+        label = {
+            **_LABELS,
+            "admission": "признание",
+            "denial": "отрицание",
+            "report": "сообщение",
+        }[link["status"]]
+        parts.append(
+            f"{link['fromId']} → {link['toId']}: "
+            f"{'не ' if link['negated'] else ''}{link['predicate']}; "
+            f"{label} · {link['holderId'] or 'говорящий не установлен'}"
+        )
     for k, label in ROLES.items():
         a = fact["roles"].get(k) or "—"
         b = claim["roles"].get(k) or "—"
@@ -334,6 +358,16 @@ def _unclear_identity(fact: Json, roles: set[str], delta: set[str]) -> bool:
 
 # @requirement REQ-FACT-002
 def _judge(claim: Json, fact: Json) -> tuple[str, str]:
+    if "relation" in fact:
+        if matches_relation(claim, fact, same_episode=in_episode(claim, fact)):
+            return (
+                "confirmed",
+                "Совпадают участники, направление и статус свидетельства.",
+            )
+        return (
+            "uncertain",
+            "Не подтверждены направление связи, статус или момент раскрытия этому герою.",
+        )
     a, b = _pair(fact, claim)
     text = _norm(claim.get("claim", ""))
     literal = bool(text) and literal_key(claim["claim"]) == literal_key(
@@ -448,7 +482,8 @@ def evaluate(claim: Json, selected: list[Json]) -> Json:
         related = [
             f
             for f in selected
-            if _quote_size(claim, f)
+            if "relation" in f
+            or _quote_size(claim, f)
             or literal_key(f.get("text", "")) == literal_key(claim.get("claim", ""))
             or not _values(f)["subject"]
             or _values(f)["subject"] == roles["subject"]

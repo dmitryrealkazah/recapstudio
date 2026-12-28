@@ -117,10 +117,11 @@ class Conversation:
         self.memory: list[Json] = []
         self.prior: list[Segment] = []
         if memory:
+            from backend.generation.draft_evidence import snapshot
             from backend.generation.facts import relevant
 
             # Память служит указателем на исходные фразы, не новой версией истины.
-            self.memory = relevant(memory, start, end)
+            self.memory = [snapshot(f, end) for f in relevant(memory, start, end)]
             ids = {key for f in self.memory for key in f["segmentIds"]}
             self.prior = [
                 s for s in self.phrases if s["segmentId"] in ids and s["endMs"] <= start

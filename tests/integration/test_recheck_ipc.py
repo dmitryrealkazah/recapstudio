@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from backend.cache.files import Files
+from backend.generation.evidence import Conversation
 from backend.generation.transcription import _key
 from backend.ipc import dialogue_commands
 from backend.project import ProjectFile, open_project
@@ -19,6 +20,7 @@ from tests.integration import test_audit_ipc as audit
 from tests.integration import test_continuity_ipc as continuity
 from tests.integration import test_scenes_ipc as scenes
 from tests.integration.test_dialogue_ipc import dialogue_client
+from tests.integration.test_fact_review_flow import _family
 from tests.integration.test_model_ipc import Client
 from tests.integration.test_speech_model_ipc import BUNDLES
 from tests.integration.test_variants_ipc import PASSAGE, SOURCE, TARGET, run
@@ -43,6 +45,27 @@ ANSWER = {
     "startMs": 0,
     "endMs": 1000,
 }
+
+
+# @verifies REQ-FACT-001
+def test_recheck_hints_never_send_local_holder_name() -> None:
+    story, speech, _, memory = _family()
+    first = speech["segments"][0]
+    conversation = Conversation(
+        story,
+        speech,
+        story["events"][0],
+        None,
+        first["startMs"],
+        first["endMs"],
+        memory,
+        None,
+    )
+    hints = conversation.hints([first], 10000)
+    (fact,) = hints["memory"]
+    assert fact["relation"]["holderId"] == "P1"
+    assert "holderName" not in fact and "Игорь" not in str(hints)
+    assert memory["facts"][0]["holderName"] == "Игорь"
 
 
 @pytest.fixture

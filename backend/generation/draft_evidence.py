@@ -5,6 +5,7 @@ from threading import Event
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json, _check
+from backend.generation.relations import check_relation
 
 
 def _ids(values: list[str]) -> set[str]:
@@ -22,10 +23,12 @@ def _time(value: int) -> int:
 
 
 # @requirement REQ-FACT-001
-def snapshot(fact: Json, through: int) -> Json:
+def snapshot(fact: Json, through: int, *, local_review: bool = False) -> Json:
     if through < max(fact["endMs"], fact.get("revealedMs", 0)):
         raise ValueError("Свидетельство ещё не раскрыто.")
     row = deepcopy(fact)
+    if not local_review:
+        row.pop("holderName", None)
     if "knowledge" in row:
         row["knowledge"] = [k for k in row["knowledge"] if k["sinceMs"] <= through]
         row["knownBy"] = [k["person"] for k in row["knowledge"]]
@@ -97,6 +100,8 @@ def timeline(
         ):
             raise ValueError("Нет источника факта в выбранной версии.")
         _check_roles(fact, ids)
+        if "relation" in fact:
+            check_relation(fact, segments[fact["segmentIds"][0]]["text"])
         when = fact.get("eventTime")
         if when and (
             when["segmentId"] not in ids
@@ -129,6 +134,9 @@ def timeline(
     after: set[int] = set()
     for fact in memory["facts"]:
         at = max(fact["endMs"], *(embargo.get(i, 0) for i in fact["segmentIds"]))
+        if "relation" in fact:
+            before.add(at)
+            after.add(at)
         if (
             at > fact["endMs"]
             or fact["kind"] == "knowledge"
@@ -180,12 +188,16 @@ def timeline(
 
     windows: list[list[Json]] = []
     current: list[Json] = []
+    visible: set[str] = set()
     for t in sorted(shown.keys() | reveals.keys()):
         items = shown.get(t, [])
+        visible.update(key for item in items for key in item["eventIds"])
         if t in before and current:
             windows.append(current)
             current = []
         for fact in reveals.get(t, []):
+            if "relation" in fact:
+                fact["eventIds"] = [key for key in fact["eventIds"] if key in visible]
             item = next(
                 (
                     r

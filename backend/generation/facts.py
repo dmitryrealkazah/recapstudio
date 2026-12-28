@@ -18,6 +18,7 @@ from backend.generation.dialogue import (
 from backend.generation.fact_roles import CERTAINTY, FrameGrid, Sources
 from backend.generation.fact_roles import PEOPLE as _PEOPLE
 from backend.generation.fact_roles import InvalidFact as _InvalidFact
+from backend.generation.relations import relation_fact
 from backend.generation.scenes import _input_json, _object, _text
 from backend.inference.local_api import StructuredOutputError, Target, connect
 from backend.inference.server import ContextOverflow, Server, ServerError
@@ -545,6 +546,34 @@ def generate_facts(
             start += len(part)
             progress(start, len(phrases))
             _check(stop)
+    _check(stop)
+    # Не оставляем второй, модельный вариант того же свидетельства: он мог
+    # объединить несколько раскрытий или объявить подозрение фактом.
+    relations = {
+        key: row for key in links.segments if (row := relation_fact(links, key))
+    }
+    if relations:
+        retained = []
+        for fact in facts:
+            keys = relations.keys() & set(fact["segmentIds"])
+            if not keys:
+                retained.append(fact)
+            elif len(keys) < len(fact["segmentIds"]):
+                # Смешанная запись не должна потерять прочие фразы, но и
+                # выдавать их общий пересказ за доказательство нельзя.
+                fact.update(
+                    kind="uncertain",
+                    certainty="uncertain",
+                    knownBy=[],
+                    knowledge=[],
+                    text=" ".join(
+                        links.segments[k]["text"] for k in fact["segmentIds"]
+                    ),
+                )
+                retained.append(fact)
+            if len(fact["segmentIds"]) == 1 and keys:
+                relations[fact["segmentIds"][0]]["important"] |= fact["important"]
+        facts = [*retained, *relations.values()]
     _check(stop)
     facts.sort(key=lambda f: (f["endMs"], f["startMs"]))
     for number, fact in enumerate(facts, 1):
