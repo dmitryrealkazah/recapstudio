@@ -1,7 +1,15 @@
+import json
+from threading import Event
+from unittest.mock import Mock, patch
+
+import pytest
+
 from backend.contracts.generation import Segment
+from backend.generation import voice_map
 from backend.generation.speakers import _Evidence
 from backend.generation.speakers_audio import Voice
 from backend.generation.voice_map import _summaries, support
+from backend.inference.local_api import Target
 
 
 def _segments(count: int) -> list[Segment]:
@@ -18,6 +26,149 @@ def _seen(i: int, face: str = "P001") -> _Evidence:
 
 
 VOICE = Voice("A", frozenset(range(0, 900, 20)), "")
+
+
+# @verifies REQ-FACT-013
+# @verifies REQ-FACT-011
+def test_context_cannot_override_dialogue_mixed_voice_or_incomplete_check() -> None:
+    segments = _segments(11)
+    segments[0]["text"] = "Тем временем в порту стемнело."
+    segments[1]["text"] = "На берегу зажглись фонари."
+    segments[2]["text"] = "Петя, он ушёл."
+    segments[3]["text"] = "Куда он пошёл?"
+    segments[4]["text"] = "В порт."
+    segments[5]["text"] = "— Он вошёл."
+    roles = dict.fromkeys((s["segmentId"] for s in segments), "story")
+    roles["S6"] = "reply"
+    evidence = [_Evidence([f"f{i}"]) for i in range(11)]
+    evidence[7] = _Evidence()
+    evidence[8].unstable = True
+    evidence[9].partial.add("P002")
+    mixed = Voice("", VOICE.active_ms, "Смена голоса.")
+    rows = _summaries(segments, [VOICE] * 10 + [mixed], evidence, roles=roles)
+    assert [r["basis"] for r in rows] == ["narrator"] * 2 + ["unknown"] * 9
+    assert "диалога" in rows[4]["reason"] and "Смена голоса" in rows[-1]["reason"]
+    evidence[1] = _Evidence(["f0"])
+    assert all(
+        r["basis"] == "unknown"
+        for r in _summaries(segments, [VOICE] * 10 + [mixed], evidence, roles=roles)
+    )
+
+
+# @verifies REQ-FACT-012
+@pytest.mark.parametrize("role", ["speech", "story", "unknown"])
+def test_context_does_not_veto_direct_observation(role: str) -> None:
+    rows = _summaries(
+        _segments(3),
+        [VOICE] * 3,
+        [_Evidence(["f0"]), _Evidence(["f1"]), _seen(2)],
+        roles={"S0": "story", "S1": "story", "S2": role},
+    )
+    assert [r["basis"] for r in rows] == ["unknown", "unknown", "direct"]
+    assert rows[2]["faceId"] == rows[2]["observedFaceId"] == "P001"
+    assert rows[2]["contextRole"] == role
+
+
+# @verifies REQ-FACT-013
+def test_competing_faces_do_not_cancel_clean_narration() -> None:
+    evidence = [_Evidence([f"f{i}"]) for i in range(10)]
+    evidence[4].competing = True
+    rows = _summaries(
+        _segments(10),
+        [VOICE] * 10,
+        evidence,
+        roles={f"S{i}": "story" for i in range(10)},
+    )
+    assert rows[4]["basis"] == "unknown" and rows[4]["competing"]
+    assert sum(r["basis"] == "narrator" for r in rows) == 9
+
+
+# @verifies REQ-FACT-012
+# @verifies REQ-FACT-010
+def test_context_preserves_observations_without_confirming_outliers() -> None:
+    segments = _segments(10)
+    roles = {s["segmentId"]: "story" for s in segments}
+    roles["S9"] = "reply"
+    evidence = [_Evidence([f"f{i}"]) for i in range(8)] + [_seen(8), _Evidence()]
+    rows = _summaries(segments, [VOICE] * 10, evidence, roles=roles)
+    assert [r["basis"] for r in rows] == ["narrator"] * 8 + ["unknown"] * 2
+    assert rows[8]["observedFaceId"] == "P001" and not rows[8]["faceId"]
+    assert "противоречит" in rows[8]["reason"]
+    evidence[7] = _Evidence(["f7"], competing=True)
+    rows = _summaries(segments, [VOICE] * 10, evidence, roles=roles)
+    assert [r["basis"] for r in rows] == ["narrator"] * 7 + ["unknown"] * 3
+    assert rows[7]["competing"] and not rows[7]["faceId"]
+    evidence[:7] = [_seen(i) for i in range(7)]
+    rows = _summaries(segments, [VOICE] * 10, evidence, roles=roles)
+    assert rows[0]["basis"] == "direct" and "противоречит" in rows[0]["reason"]
+    assert [r["basis"] for r in rows] == ["direct"] * 7 + [
+        "unknown",
+        "direct",
+        "profile",
+    ]
+    assert rows[9]["faceId"] == "P001"
+    evidence.extend([_seen(10, "P002"), _seen(11, "P002")])
+    roles.update(S10="speech", S11="speech")
+    rows = _summaries(_segments(12), [VOICE] * 12, evidence, roles=roles)
+    assert rows[0]["basis"] == "direct"
+    assert rows[9]["basis"] == "unknown"
+
+
+# @verifies REQ-FACT-013
+def test_context_overlap_is_read_only() -> None:
+    segments = _segments(19)
+    target = Target(
+        baseUrl="http://localhost:1234/v1", model="test", reasoning="off", context=12288
+    )
+    with patch("backend.inference.local_api.connect") as connect:
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {s["segmentId"]: "story" for s in batch}
+                            )
+                        },
+                    }
+                ]
+            }
+            for batch in (segments[:16], segments[16:])
+        ]
+        roles = voice_map._context(segments, target, Event(), Mock())
+        assert len(roles) == 19
+        windows = [
+            json.loads(c.args[0]["messages"][1]["content"]) for c in chat.call_args_list
+        ]
+        assert windows[0]["segments"] == segments[:18]
+        assert windows[1]["segments"] == segments[14:]
+        assert windows[1]["required"] == ["S16", "S17", "S18"]
+        segments[0]["text"] = "Я" * target["context"]
+        with pytest.raises(ValueError, match="не помещается"):
+            voice_map._context(segments, target, Event(), Mock())
+        assert chat.call_count == 2
+
+
+# @verifies REQ-FACT-013
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{}",
+        '{"S0":"story","S1":"reply"}',
+        '{"S0":"story","S0":"reply"}',
+        '{"S0":"narrator"}',
+        '{"S0":[]}',
+        "not JSON",
+    ],
+)
+def test_reject_invalid_roles(content: str) -> None:
+    with pytest.raises(ValueError, match="роли"):
+        voice_map._roles(
+            {"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+            ["S0"],
+        )
 
 
 # @verifies REQ-FACT-010
@@ -82,13 +233,21 @@ def test_repeated_outliers_are_not_a_second_profile() -> None:
 
 # @verifies REQ-FACT-013
 # @verifies REQ-CAST-011
-def test_large_narrative_group_does_not_confirm_faces_or_pairs() -> None:
+@pytest.mark.parametrize("contextual", [False, True])
+def test_large_narrative_group_does_not_confirm_faces_or_pairs(
+    contextual: bool,
+) -> None:
+    roles = {f"S{i}": "story" for i in range(67)} if contextual else None
+    if roles is not None:
+        roles["S66"] = "reply"
     evidence = [_Evidence([f"f{i}"]) for i in range(60)]
     evidence.extend(_seen(i) for i in range(60, 66))
     for split in (False, True):
         if split:
             evidence[-2:] = [_seen(64, "P002"), _seen(65, "P002")]
-        rows = _summaries(_segments(67), [VOICE] * 67, evidence + [_Evidence()])
+        rows = _summaries(
+            _segments(67), [VOICE] * 67, evidence + [_Evidence()], roles=roles
+        )
         assert [r["basis"] for r in rows] == ["narrator"] * 60 + ["unknown"] * 7
         assert all(not r["faceId"] and not r["name"] for r in rows)
         faces = {

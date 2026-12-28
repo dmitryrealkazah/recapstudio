@@ -39,14 +39,18 @@ def narrative(text: str) -> bool:
     return _narrative(clause) or bool(_PRESENT.match(clause))
 
 
+def _independent(a: Json, b: Json) -> bool:
+    return (
+        a["segmentId"] != b["segmentId"]
+        and (a["endMs"] <= b["startMs"] or b["endMs"] <= a["startMs"])
+        and set(a["frameIds"]).isdisjoint(b["frameIds"])
+    )
+
+
 def repeated(rows: list[Json], check: Callable[[], None] = lambda: None) -> bool:
     for a, b in combinations(rows, 2):
         check()
-        if (
-            a["segmentId"] != b["segmentId"]
-            and (a["endMs"] <= b["startMs"] or b["endMs"] <= a["startMs"])
-            and set(a["frameIds"]).isdisjoint(b["frameIds"])
-        ):
+        if _independent(a, b):
             return True
     return False
 
@@ -76,13 +80,32 @@ def _count(rows: list[Json], check: Callable[[], None]) -> int:
 class Decision:
     direct: str = ""
     profile: str = ""
-    narrator: bool = False
+    narration: frozenset[str] = frozenset()
     block_pair: bool = False
 
 
 def _dominates(count: int, total: int) -> bool:
     # Экспериментальная граница для групп с шумом, не для чистой пары.
     return count >= 6 and 5 * count >= 4 * total
+
+
+def _story(row: Json, previous: Json | None) -> bool:
+    text = row["text"].strip()
+    if "contextRole" not in row:
+        return narrative(text)
+    if row["contextRole"] != "story":
+        return False
+    if (
+        not text
+        or _DIRECT.search(text)
+        or _ADDRESS.search(text)
+        or re.search(r"^[А-ЯЁ][а-яё-]+,\s", text)
+        or re.match(r"(?i)^(да|нет|конечно|ладно|хорошо|спасибо|понятно)\b", text)
+        or (previous and "?" in previous["text"])
+    ):
+        row["reason"] += " Есть признаки диалога."
+        return False
+    return True
 
 
 # @requirement REQ-FACT-010
@@ -95,7 +118,8 @@ def decisions(
     faces: dict[str, set[str]] = defaultdict(set)
     voices: dict[str, set[str]] = defaultdict(set)
     conflicts: set[str] = set()
-    for row, item in zip(rows, evidence, strict=True):
+    contextual = bool(rows and "contextRole" in rows[0])
+    for i, (row, item) in enumerate(zip(rows, evidence, strict=True)):
         check()
         if not (label := row["voice"]):
             continue
@@ -109,7 +133,7 @@ def decisions(
         elif (
             item.frames
             and not (item.unstable or item.partial or item.moving or item.competing)
-            and narrative(row["text"])
+            and _story(row, rows[i - 1] if i else None)
         ):
             stories[label].append(row)
 
@@ -123,9 +147,16 @@ def decisions(
         scores = counts.get(label, {})
         total = sum(scores.values())
         story = _count(stories[label], check)
-        noisy = label in conflicts or bool(faces[label])
+        noisy = label in conflicts or bool(scores if contextual else faces[label])
+        # Конкуренция лиц исключает саму фразу, но не отменяет преобладание
+        # независимых наблюдений в других фрагментах этой группы.
         if story >= 2 and (not noisy or _dominates(story, story + total)):
-            result[label] = Decision(narrator=True, block_pair=True)
+            confirmed = set()
+            for row in stories[label]:
+                check()
+                if any(_independent(row, other) for other in stories[label]):
+                    confirmed.add(row["segmentId"])
+            result[label] = Decision(narration=frozenset(confirmed), block_pair=True)
             continue
         if not scores:
             continue

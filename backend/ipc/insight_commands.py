@@ -311,6 +311,9 @@ def generate(
                 options["voiceModel"],
                 stop,
                 progress,
+                choice.scenes.source.models.get("events")
+                if options["voiceModel"] == "community"
+                else None,
             )
             return {"speakers": rows}
 

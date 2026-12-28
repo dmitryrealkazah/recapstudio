@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -6,11 +7,12 @@ import pytest
 
 from backend.cache.files import Files
 from backend.contracts.generation import Transcript
-from backend.generation import active_faces, source, turns, voice_map
+from backend.generation import active_faces, community, source, turns, voice_map
 from backend.generation.characters import Annotations
 from backend.generation.speakers import _Evidence
 from backend.generation.speakers_audio import Voice
-from backend.ipc import insight_commands
+from backend.inference import local_api
+from backend.ipc import cast_commands, insight_commands
 from backend.project import Draft, ProjectFile, create_project
 from tests.fixtures.vertical import ffmpeg
 from tests.integration import test_scenes_ipc as scenes
@@ -64,6 +66,150 @@ def _keys(project: ProjectFile) -> list[str]:
     files = Files(project)
     files.index()
     return files.keys("voicemap")
+
+
+TARGET = local_api.Target(
+    baseUrl="http://localhost:1234/v1", model="first", context=12288, reasoning="off"
+)
+
+
+# @verifies REQ-FACT-006
+# @verifies REQ-FACT-013
+def test_context_in_both_commands(project: ProjectFile, speech: Transcript) -> None:
+    texts = [
+        "Над морем рассвело.",
+        "Вера, ты где?",
+        "В порту.",
+        "Он ушёл.",
+        "День клонился к закату.",
+        "Она вошла.",
+        "Он ушёл.",
+    ]
+    for s, text in zip(speech["segments"], texts, strict=True):
+        s["text"] = text
+    inputs = Mock(
+        story={"mode": "characters", "castId": "v1", "transcriptId": "t"}, speech=speech
+    )
+    choice = Mock(project=project)
+    choice.scenes.source.models = {"events": TARGET}
+    second = TARGET.copy()
+    second["model"] = "second"
+    cast = cast_commands.Selection(
+        project, "key", "v1", "t", second, voice_model="community"
+    )
+    annotations = {80: [{"id": "P001", "name": "Секрет", "box": [0.1, 0.2, 0.3, 0.4]}]}
+    evidence = [_Evidence([f"f{i}"]) for i in range(7)]
+    evidence[3] = _Evidence(["f80"], {"P001": "Секрет"})
+    evidence[5] = _Evidence()
+    answer = {
+        f"S{i}": role
+        for i, role in enumerate(
+            ("story", "address", "reply", "story", "story", "story", "story")
+        )
+    }
+    reply = {
+        "choices": [
+            {"finish_reason": "stop", "message": {"content": json.dumps(answer)}}
+        ]
+    }
+    models = {"data": [{"id": "first"}, {"id": "second"}]}
+    options = {"kind": "speakers", "voiceModel": "community"}
+    with (
+        patch("backend.cast.store.annotations", return_value=("v1", annotations)),
+        patch("backend.cast.store._current") as current,
+        patch.object(
+            community,
+            "intervals",
+            return_value=[
+                (0, 3000, "A"),
+                (3000, 4000, "B"),
+                (4000, 7000, "A"),
+                (6500, 6600, "B"),
+            ],
+        ),
+        patch.object(active_faces, "inspect", return_value=evidence),
+        patch.object(
+            local_api, "_exchange", side_effect=[models, reply, models, reply]
+        ) as exchange,
+    ):
+        current.return_value.group.return_value.excluded = False
+        current.return_value.suggestions = []
+        rows = insight_commands.generate(choice, inputs, options, {}, Event(), Mock())[
+            "speakers"
+        ]
+        assert [r["basis"] for r in rows] == [
+            "narrator",
+            "unknown",
+            "unknown",
+            "direct",
+            "narrator",
+            "unknown",
+            "unknown",
+        ]
+        # @verifies REQ-FACT-011
+        assert "наложение" in rows[-1]["reason"] and rows[3]["name"] == "Секрет"
+        # @verifies REQ-FACT-012
+        assert rows[3]["contextRole"] == "story" and "противоречит" in rows[3]["reason"]
+        saved, _ = cast_commands._dialogues(cast, speech, Event(), Mock())
+        assert saved["speakers"] == [
+            {k: v for k, v in row.items() if k != "name"} for row in rows
+        ]
+        cast_commands._dialogues(cast, speech, Event(), Mock())
+        assert len(_keys(project)) == 2 and exchange.call_count == 4
+        for index, model in ((1, "first"), (3, "second")):
+            request = exchange.call_args_list[index].args[-1]
+            assert request["model"] == model
+            assert request["response_format"]["json_schema"]["schema"][
+                "required"
+            ] == list(answer)
+            assert json.loads(request["messages"][1]["content"]) == {
+                "required": list(answer),
+                "segments": speech["segments"],
+            }
+            assert "Секрет" not in str(request) and "P001" not in str(request)
+        choice.scenes.source.models = {}
+        legacy = insight_commands.generate(
+            choice, inputs, options, {}, Event(), Mock()
+        )["speakers"]
+        assert all("contextRole" not in r for r in legacy)
+        assert len(_keys(project)) == 3 and exchange.call_count == 4
+
+
+# @verifies REQ-FACT-006
+# @verifies REQ-FACT-013
+@pytest.mark.parametrize("failure", ["cancel", "refusal", "length", "wrong_id"])
+def test_failed_context_never_publishes(
+    project: ProjectFile, speech: Transcript, failure: str
+) -> None:
+    stop = Event()
+    answer = {s["segmentId"]: "story" for s in speech["segments"]}
+    if failure == "wrong_id":
+        answer["other"] = answer.pop("S0")
+
+    def chat(body: object) -> object:
+        if failure == "cancel":
+            stop.set()
+        return {
+            "choices": [
+                {
+                    "finish_reason": "length" if failure == "length" else "stop",
+                    "message": {
+                        "content": json.dumps(answer),
+                        "refusal": failure == "refusal",
+                    },
+                }
+            ]
+        }
+
+    with (
+        patch.object(community, "intervals", return_value=[(0, 7000, "A")]),
+        patch.object(active_faces, "inspect", return_value=[_Evidence(["f0"])] * 7),
+        patch.object(local_api, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = chat
+        with pytest.raises(InterruptedError if failure == "cancel" else ValueError):
+            voice_map.analyze(project, speech, {}, "community", stop, Mock(), TARGET)
+        assert not _keys(project)
 
 
 # @verifies REQ-FACT-012

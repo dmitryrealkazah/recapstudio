@@ -130,7 +130,13 @@ def _dialogues(
         for face in faces:
             face["name"] = ""
     rows = voice_map.analyze(
-        choice.project, speech, annotations, choice.voice_model, stop, progress
+        choice.project,
+        speech,
+        annotations,
+        choice.voice_model,
+        stop,
+        progress,
+        **({"target": choice.target} if choice.voice_model == "community" else {}),
     )
     if stop.is_set():
         raise InterruptedError
