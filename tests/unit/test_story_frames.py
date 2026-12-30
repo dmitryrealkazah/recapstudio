@@ -73,7 +73,9 @@ def test_pts_chunk_boundary_and_audio_edges(monkeypatch: pytest.MonkeyPatch) -> 
         )
     ]
     samples = [(i, i + 1) for i in range(129)]
-    batches = story_frames._batches(video, samples, segments, lambda: None)
+    batches = story_frames._batches(
+        video, story_frames._groups(samples, (), []), segments, lambda: None
+    )
     first = next(batches)
     assert calls == [128]
     assert first.segments == tuple(segments[:2])

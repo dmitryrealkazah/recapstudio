@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -90,6 +91,69 @@ def test_no_model_character_ids(row: dict[str, object]) -> None:
 
 def _leak() -> dict[str, object]:
     return answer(events=[{"sourceIds": ["F1"], "text": "P001 вошёл.", "roles": []}])
+
+
+# @verifies REQ-GEN-017
+# @verifies REQ-CAST-012
+def test_split_keeps_series_and_rejects_actor_from_neighbour() -> None:
+    batch = StoryBatch(
+        (_frame(1), *(replace(_frame(i), series=10) for i in (10, 13, 15))),
+        (Segment(segmentId="s8", startMs=400, endMs=560, text="Здесь."),),
+        0,
+        640,
+    )
+    annotations: characters.Annotations = {
+        10: [{"id": "P001", "name": "", "box": [0, 0, 0.2, 0.2]}]
+    }
+
+    def claim(source: str) -> dict[str, object]:
+        return answer(
+            events=[
+                {
+                    "sourceIds": ["F2", "F1"],
+                    "text": "Человек передал пакет.",
+                    "roles": [{"role": "actor", "source": source, "value": "P001"}],
+                }
+            ]
+        )
+
+    server = Mock()
+    server.chat.side_effect = [
+        ContextOverflow("лимит"),
+        answer(events=[]),
+        claim("F2"),
+        claim("F1"),
+    ]
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, annotations)
+    _, left, right, retry = server.chat.call_args_list
+    assert not json.loads(left.args[0]["messages"][1]["content"][0]["text"])["speech"]
+    assert right.args[0]["messages"][1] == retry.args[0]["messages"][1]
+    data = json.loads(right.args[0]["messages"][1]["content"][0]["text"])
+    assert data["series"] == [["F1", "F2", "F3"]]
+    assert data["faces"] == {"F1": {"P001": ""}, "F2": {}, "F3": {}}
+    assert data["speech"]["S1"]["text"] == "Здесь."
+    assert events[0]["roles"]["actor"][0]["sourceId"] == "f10"
+    assert [f["frameId"] for f in events[0]["frames"]] == ["f10", "f13"]
+
+
+# @verifies REQ-CAST-006
+def test_neutral_single_frame_keeps_motion_caution() -> None:
+    batch = StoryBatch((replace(_frame(5), series=5, cut_before=True),), (), 160, 240)
+    server = Mock()
+    server.chat.side_effect = [
+        _leak(),
+        _leak(),
+        answer(events=[{"text": "Предмет в руке.", "sourceIds": ["F1"], "roles": []}]),
+    ]
+    events: list[StoryEvent] = []
+    visual_story._analyse(server, Event(), batch, events, {})
+    system, user = server.chat.call_args.args[0]["messages"]
+    assert visual_story._ACTION in system["content"] and "без имён" in system["content"]
+    data = json.loads(user["content"][0]["text"])
+    assert data["series"] == [["F1"]] and "previous" not in data
+    assert data["cutsBefore"] == ["F1"] and visual_story._CUTS in system["content"]
+    assert not events[0]["roles"]["actor"]
 
 
 # @verifies REQ-CAST-006

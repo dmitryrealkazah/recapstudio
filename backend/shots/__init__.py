@@ -82,7 +82,11 @@ DETECTOR_SETTINGS = (
 
 
 def _detect(
-    video: AdmittedVideo, frames: Frames, checkpoint: Callable[[], None] = _noop
+    video: AdmittedVideo,
+    frames: Frames,
+    checkpoint: Callable[[], None] = _noop,
+    *,
+    observe: Callable[[int, bytes, bytes], None] | None = None,
 ) -> CheckedRegion:
     before = previous = None
     cuts: list[int] = []
@@ -96,6 +100,8 @@ def _detect(
     with closing(decoded):
         for index, rgb in decoded:
             checkpoint()
+            if observe is not None and previous is not None:
+                observe(index, previous, rgb)
             if previous is not None and _difference(previous, rgb) >= _THRESHOLD:
                 if (
                     before is not None
