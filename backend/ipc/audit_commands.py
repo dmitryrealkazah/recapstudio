@@ -4,10 +4,11 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from backend.cache.files import Files
@@ -39,6 +40,8 @@ class Snapshot(TypedDict):
 
 
 class Record(TypedDict):
+    auditKind: NotRequired[str]
+    checksum: NotRequired[str]
     auditModels: local_commands.Models
     report: Report
     copies: dict[str, Snapshot]
@@ -48,10 +51,13 @@ class Record(TypedDict):
 class Selection:
     source: dialogue_commands.Selection
     models: local_commands.Models
+    contradictions: bool = False
 
     @property
     def key(self) -> str:
         identity = json.dumps([self.source.key, self.source.dialogue_id]).encode()
+        if self.contradictions:
+            identity += b"\0contradictions"
         return local_commands.variant_key("audit", identity, self.models)
 
     def inputs(self) -> tuple[generation.Dialogue, generation.Transcript]:
@@ -65,8 +71,72 @@ class Selection:
 def selection(project: ProjectFile, fields: dict[str, object]) -> Selection:
     if "dialogueId" not in fields or "mode" not in fields:
         raise ValueError("Укажите хронологию и способ анализа")
-    models = targets(fields.pop("auditModels", {}), {"audit"})
-    return Selection(dialogue_commands.selection(project, fields, True), models)
+    kind = fields.pop("auditKind", "speech")
+    if kind not in ("speech", "contradictions") or (
+        kind == "contradictions" and fields["mode"] == "dialogue"
+    ):
+        raise ValueError("Для проверки противоречий нужна хронология с видеорядом.")
+    visual = kind == "contradictions"
+    models = targets(
+        fields.pop("auditModels", {}), {"audit", "events"} if visual else {"audit"}
+    )
+    return Selection(dialogue_commands.selection(project, fields, True), models, visual)
+
+
+def variant(source: dialogue_commands.Selection, record: Record) -> Selection:
+    return Selection(
+        source, record["auditModels"], record.get("auditKind") == "contradictions"
+    )
+
+
+# @requirement REQ-CAST-006
+def _voices(
+    project: ProjectFile, story: generation.Dialogue, speech: generation.Transcript
+) -> dict[str, generation.SpeechSource]:
+    if story.get("mode") != "characters" or "voiceModel" not in story:
+        return {}
+    catalog, voices = store.story_sources(project, speech)
+    if (
+        catalog[0] != story.get("castId")
+        or not voices
+        or voices.model != story["voiceModel"]
+        or speech["streamIndex"] != story.get("streamIndex")
+        or any(
+            e.get("speakers") != [voices.sources[k] for k in e["segmentIds"]]
+            for e in story["events"]
+        )
+    ):
+        raise ValueError("Исходное сопоставление голосов недоступно.")
+    return voices.sources
+
+
+def _checksum(
+    key: str,
+    record: Record,
+    story: generation.Dialogue,
+    speech: generation.Transcript,
+    voices: dict[str, generation.SpeechSource],
+) -> str:
+    content = {k: v for k, v in record.items() if k != "checksum"}
+    return sha256(
+        json.dumps([key, story, speech, voices, content], sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _verify(
+    choice: Selection,
+    record: Record,
+    story: generation.Dialogue,
+    speech: generation.Transcript,
+) -> None:
+    from backend.generation.audit import validate
+
+    if not choice.contradictions:
+        return
+    voices = _voices(choice.source.project, story, speech)
+    if record.get("checksum") != _checksum(choice.key, record, story, speech, voices):
+        raise ValueError("Изменились источники или данные проверки противоречий.")
+    validate(record["report"]["rows"], story, speech, contradictions=True)
 
 
 def _stored(files: Files, choice: Selection) -> Record | None:
@@ -76,9 +146,13 @@ def _stored(files: Files, choice: Selection) -> Record | None:
     record: Record = json.loads(data)
     if (
         record["auditModels"] != choice.models
+        or record.get("auditKind", "speech")
+        != ("contradictions" if choice.contradictions else "speech")
         or record["report"]["dialogueId"] != choice.source.dialogue_id
     ):
         raise ValueError("Отчёт не соответствует хронологии и настройкам")
+    if choice.contradictions:
+        _verify(choice, record, *choice.inputs())
     return record
 
 
@@ -98,9 +172,26 @@ def _apply(
     rows: list["Finding"],
     decisions: object,
     identity: str,
+    contradictions: bool = False,
 ) -> generation.Dialogue | None:
     from backend.generation.audit import apply
 
+    if contradictions:
+        annotations = (
+            store.story_sources(project, speech)[0][1]
+            if story.get("mode") == "characters"
+            else None
+        )
+        return apply(
+            story,
+            speech,
+            rows,
+            decisions,
+            identity,
+            sources=_voices(project, story, speech),
+            annotations=annotations,
+            contradictions=True,
+        )
     sources = None
     if story.get("mode") == "characters" and "voiceModel" in story:
         catalog, voices = store.story_sources(project, speech)
@@ -132,7 +223,7 @@ def corrected(
         report = record["report"]
         if (
             report["dialogueId"] != source.dialogue_id
-            or key != Selection(source, record["auditModels"]).key
+            or key != variant(source, record).key
         ):
             continue
         snapshot = record["copies"].get(corrected_id)
@@ -140,6 +231,8 @@ def corrected(
             speech = read_transcript_by_id(source.project, source.transcript_id)
             if speech is None:
                 return None
+            choice = variant(source, record)
+            _verify(choice, record, story, cast(generation.Transcript, speech))
             return _apply(
                 source.project,
                 story,
@@ -147,6 +240,7 @@ def corrected(
                 report["rows"],
                 snapshot["accepted"],
                 corrected_id,
+                choice.contradictions,
             )
     return None
 
@@ -176,7 +270,15 @@ def save(choice: Selection, version: object, decisions: object) -> Report:
         report = record["report"]
         story, speech = choice.inputs()
         candidate = uuid4().hex
-        copy = _apply(project, story, speech, report["rows"], decisions, candidate)
+        copy = _apply(
+            project,
+            story,
+            speech,
+            report["rows"],
+            decisions,
+            candidate,
+            choice.contradictions,
+        )
         if copy is None:
             raise ValueError("Исходное сопоставление голосов недоступно.")
         report["decisions"] = cast(list["Decision"], decisions)
@@ -194,6 +296,10 @@ def save(choice: Selection, version: object, decisions: object) -> Report:
                 )
                 report["correctedId"] = candidate
         report["auditId"] = uuid4().hex
+        if choice.contradictions:
+            record["checksum"] = _checksum(
+                choice.key, record, story, speech, _voices(project, story, speech)
+            )
 
         def commit(pending: Path, final: Path) -> None:
             current = _stored(files, choice)
@@ -241,22 +347,39 @@ def run(
             from backend.generation.audit_model import generate_audit
 
             started = monotonic_ns()
-            rows = generate_audit(story, speech, choice.models, stop, progress)
+            if choice.contradictions:
+                from backend.generation.contradictions import generate
+
+                voices = _voices(project, story, speech)
+                rows = generate(
+                    project, story, speech, voices, choice.models, stop, progress
+                )
+            else:
+                rows = generate_audit(story, speech, choice.models, stop, progress)
             report = Report(
                 auditId=uuid4().hex,
                 dialogueId=story["dialogueId"],
                 elapsedMs=(monotonic_ns() - started) // 1_000_000,
-                rows=validate(rows, story, speech),
+                rows=validate(
+                    rows, story, speech, contradictions=choice.contradictions
+                ),
                 decisions=[],
                 correctedId=None,
             )
             record = Record(auditModels=choice.models, report=report, copies={})
+            if choice.contradictions:
+                record["auditKind"] = "contradictions"
+                record["checksum"] = _checksum(
+                    choice.key, record, story, speech, voices
+                )
             data = json.dumps(record, ensure_ascii=False).encode()
 
             def commit(pending: Path, final: Path) -> None:
                 if _stored(files, choice) is not None:
                     raise ValueError("Проверка уже выполнена. Откройте отчёт заново.")
-                if choice.inputs() != (story, speech):
+                if choice.inputs() != (story, speech) or (
+                    choice.contradictions and voices != _voices(project, story, speech)
+                ):
                     raise ValueError("Источник изменился во время проверки.")
                 publish_first(pending, final)
 

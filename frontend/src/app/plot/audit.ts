@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, output, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { AuditModels, AuditReport, BRIDGE, Decision, Dialogue, Finding, Problem, RunEvent, SceneSource, Transcript } from '../../bridge';
+import { AuditModels, AuditReport, AuditVariant, BRIDGE, Decision, Dialogue, Finding, Problem, RunEvent, SceneSource, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, Profiles, same } from '../models/profiles';
 
@@ -29,13 +29,15 @@ export class Audit {
     covered: 'Учтено', merged: 'Объединено', repeat: 'Повтор', minor: 'Несущественно',
     uncertain: 'Требует проверки', missing: 'Пропущено', conflict: 'Противоречие',
   };
-  readonly configured = inject(Profiles).pick('audit');
+  private readonly profiles = inject(Profiles);
+  readonly visual = signal(false);
+  get configured(): AuditModels { return this.visual() ? this.profiles.pick('audit', 'events') : this.profiles.pick('audit'); }
   readonly models = signal<AuditModels>(this.configured);
-  private readonly published = signal<{ auditId: string; auditModels: AuditModels } | null>(null);
+  private readonly published = signal<AuditVariant[]>([]);
   readonly variants = computed(() => {
-    const saved = this.source().audits ?? [];
-    const published = this.published();
-    return published ? [...saved.filter(v => !same(v.auditModels, published.auditModels)), published] : saved;
+    const saved = (this.source().audits ?? []).filter(v => !!v.auditKind === this.visual());
+    const published = this.published().filter(v => !!v.auditKind === this.visual());
+    return [...saved.filter(v => !published.some(p => same(v.auditModels, p.auditModels))), ...published];
   });
   readonly hasConfigured = computed(() => this.variants().some(v => same(v.auditModels, this.configured)));
   readonly expanded = signal(false);
@@ -67,6 +69,8 @@ export class Audit {
   readonly proposalsOnly = signal(true);
   readonly facts = computed(() => this.report()?.rows.map((row, index) => ({ row, index, actionable: proposal(row) })) ?? []);
   readonly proposals = computed(() => this.facts().filter(f => f.actionable));
+  readonly findings = computed(() => this.visual()
+    ? this.facts().filter(f => f.actionable || f.row.status === 'uncertain') : this.proposals());
   readonly invalid = computed(() => {
     const replacements = new Set<string>();
     for (const decision of this.decisions().values()) {
@@ -90,12 +94,28 @@ export class Audit {
 
   ngOnDestroy() { ++this.request; }
 
+  // @requirement REQ-AUDIT-005
+  choose(visual: boolean) {
+    if (this.dirty() || this.active() || this.blocked() || (visual && this.source().mode === 'dialogue')) return;
+    this.visual.set(visual);
+    this.select(this.configured);
+  }
+
+  private publish(auditId: string) {
+    const auditModels = this.models();
+    this.published.update(list => [
+      ...list.filter(v => !!v.auditKind !== this.visual() || !same(v.auditModels, auditModels)),
+      { auditId, auditModels, auditKind: this.visual() ? 'contradictions' : undefined },
+    ]);
+  }
+
   private key() {
     const { transcriptId, dialogueId, mode, models } = this.source();
     const auditModels = this.models();
     return { inputRevision: this.revision(), transcriptId, dialogueId, mode,
       ...(models && Object.keys(models).length ? { models } : {}),
-      ...(auditModels.audit ? { auditModels } : {}) };
+      ...(this.visual() ? { auditKind: 'contradictions' as const } : {}),
+      ...(auditModels.audit || auditModels.events ? { auditModels } : {}) };
   }
 
   toggle() {
@@ -144,7 +164,10 @@ export class Audit {
     });
     if (!report.auditId || report.dialogueId !== this.source().dialogueId ||
       phrases.length !== this.segments().size || this.speech().segments.some((s, i) => phrases[i] !== s.segmentId) ||
-      report.rows.some(r => !r.segmentIds.length || !Object.hasOwn(this.labels, r.status) ||
+      report.rows.some(r => (this.visual()
+        ? !r.reason?.trim() || !!r.frames?.length === !!r.segmentIds.length ||
+          !r.checkedIds || r.checkedIds.some(id => !this.events().has(id)) || r.eventIds.some(id => !r.checkedIds!.includes(id))
+        : !r.segmentIds.length || !!r.frames) || !Object.hasOwn(this.labels, r.status) ||
         r.eventIds.some(id => !this.events().has(id))) ||
       report.decisions.some(d => !report.rows[d.index] || !proposal(report.rows[d.index]))) {
       throw new Error('Отчёт не соответствует хронологии. Обновите список.');
@@ -180,17 +203,17 @@ export class Audit {
       if (request !== this.request) return;
       if (report.auditId === auditId) throw new Error('Не получена новая версия отчёта. Обновите список.');
       this.accept(report);
-      this.published.set({ auditId: report.auditId, auditModels: this.models() });
+      this.publish(report.auditId);
       this.saved.emit();
       const { sources } = await this.bridge.call('sceneSources', { inputRevision: this.revision() });
       if (request !== this.request) return;
       const source = sources.find(s => s.dialogueId === report.dialogueId);
-      if (!source?.audits?.some(v => v.auditId === report.auditId && same(v.auditModels, this.models()))) {
+      if (!source?.audits?.some(v => !!v.auditKind === this.visual() && v.auditId === report.auditId && same(v.auditModels, this.models()))) {
         this.report.set(null);
         this.gaps.set(null);
         throw new Error('Хронология изменилась. Обновите список.');
       }
-      this.published.set(null);
+      this.published.set([]);
       this.finish('Решения сохранены');
       this.updated.emit(sources);
     } catch (problem) {
@@ -246,7 +269,7 @@ export class Audit {
       case 'auditReady': {
         this.runId.set('');
         this.status.set('Чтение отчёта…');
-        this.published.set({ auditId: event.auditId, auditModels: this.models() });
+        this.publish(event.auditId);
         const request = this.request;
         try {
           const result = await this.bridge.call('audit', this.key());

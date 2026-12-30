@@ -3,7 +3,14 @@
 from copy import deepcopy
 from typing import Literal, NotRequired, TypedDict, cast, get_args
 
-from backend.contracts.generation import Dialogue, SpeechSource, StoryEvent, Transcript
+from backend.contracts.generation import (
+    Dialogue,
+    FrameRef,
+    SpeechSource,
+    StoryEvent,
+    Transcript,
+)
+from backend.generation import characters
 from backend.generation.event_roles import speech_roles
 from backend.generation.visual_story import _event_time
 
@@ -18,6 +25,10 @@ class Finding(TypedDict):
     fact: str
     eventIds: list[str]
     text: str
+    frames: NotRequired[list[FrameRef]]
+    cutsBefore: NotRequired[list[str]]
+    reason: NotRequired[str]
+    checkedIds: NotRequired[list[str]]
 
 
 class Decision(TypedDict):
@@ -51,7 +62,9 @@ def _ids(value: object) -> list[str]:
 
 
 # @requirement REQ-AUDIT-002
-def validate(rows: object, story: Dialogue, speech: Transcript) -> list[Finding]:
+def validate(
+    rows: object, story: Dialogue, speech: Transcript, *, contradictions: bool = False
+) -> list[Finding]:
     if not isinstance(rows, list) or story["transcriptId"] != speech["transcriptId"]:
         raise ValueError("Неверный отчёт или другая расшифровка.")
     expected = [s["segmentId"] for s in speech["segments"]]
@@ -60,13 +73,16 @@ def validate(rows: object, story: Dialogue, speech: Transcript) -> list[Finding]
     previous: list[str] = []
     seen: set[str] = set()
     for row in rows:
-        if not isinstance(row, dict) or row.keys() != Finding.__required_keys__:
+        fields = Finding.__required_keys__ | (
+            Finding.__optional_keys__ if contradictions else set()
+        )
+        if not isinstance(row, dict) or row.keys() != fields:
             raise ValueError("Неверные поля строки отчёта.")
         segments = _ids(row["segmentIds"])
         events = _ids(row["eventIds"])
         status, fact, text = row["status"], row["fact"], row["text"]
         if (
-            not segments
+            (not segments and not contradictions)
             or status not in get_args(Status)
             or not isinstance(fact, str)
             or not fact.strip()
@@ -89,6 +105,12 @@ def validate(rows: object, story: Dialogue, speech: Transcript) -> list[Finding]
         elif text:
             raise ValueError("Для этого статуса нельзя предлагать правку.")
 
+        if contradictions:
+            from backend.generation.contradictions import check_evidence
+
+            check_evidence(cast(Finding, row), story, speech)
+            if not segments:
+                continue
         # Несколько разных фактов могут относиться к одной и той же группе.
         if segments != previous:
             covered.extend(segments)
@@ -151,8 +173,10 @@ def apply(
     dialogue_id: str,
     *,
     sources: dict[str, SpeechSource] | None = None,
+    annotations: characters.Annotations | None = None,
+    contradictions: bool = False,
 ) -> Dialogue:
-    validate(rows, story, speech)
+    validate(rows, story, speech, contradictions=contradictions)
     accepted = _accepted(rows, decisions)
     result = deepcopy(story)
     result["dialogueId"] = dialogue_id
@@ -181,6 +205,17 @@ def apply(
                 )
             )
             changed.append(events[-1])
+        if contradictions and row["frames"]:
+            target = changed[-1]
+            target["frames"] = deepcopy(row["frames"])
+            if story.get("mode") == "characters":
+                if annotations is None:
+                    raise ValueError("Нет исходных рамок.")
+                target["characters"] = characters.visible(
+                    annotations, [f["frameId"] for f in row["frames"]]
+                )
+        elif contradictions and story.get("mode") == "characters":
+            changed[-1]["characters"] = []
     # @requirement REQ-CAST-006
     if story.get("mode") == "characters" and "voiceModel" in story:
         if sources is None:

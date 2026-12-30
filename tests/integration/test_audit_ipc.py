@@ -357,11 +357,14 @@ def restore(
     dialogue_id: str,
     *,
     sources: dict[str, SpeechSource] | None = None,
+    **options: Any,
 ) -> Dialogue:
     root = Path(os.environ["XDG_DATA_HOME"])
     if (root / "replace-film").exists():
         (root / "Серия.mkv").write_bytes(b"replacement")
-    return apply(story, speech, rows, decisions, dialogue_id, sources=sources)
+    return apply(
+        story, speech, rows, decisions, dialogue_id, sources=sources, **options
+    )
 
 
 # @verifies REQ-AUDIT-004
@@ -471,10 +474,139 @@ def test_regeneration_cannot_hide_edits(
     assert client.call("dialogue", **source)["result"]["dialogue"] == ORIGINAL
 
 
+def visual(
+    project: object,
+    story: Dialogue,
+    speech: Transcript,
+    voices: object,
+    models: local_commands.Models,
+    stop: Event,
+    progress: Callable[[int, int], None],
+) -> list[Finding]:
+    assert not models and not voices and story["mode"] != "dialogue"
+    progress(1, 2)
+    if (Path(os.environ["XDG_DATA_HOME"]) / "wait").exists():
+        assert stop.wait(10)
+        raise InterruptedError
+    result: list[Finding] = [
+        Finding(
+            segmentIds=[],
+            eventIds=[],
+            fact="Ключ падает.",
+            status="missing",
+            text="Ключ падает.",
+            frames=[
+                {"frameId": "f1000", "timeMs": 40000},
+                {"frameId": "f1001", "timeMs": 40040},
+            ],
+            cutsBefore=[],
+            reason="Изменилось положение ключа",
+            checkedIds=[],
+        )
+    ]
+    for event in story["events"]:
+        result.append(
+            Finding(
+                segmentIds=event["segmentIds"],
+                eventIds=[event["eventId"]],
+                fact=event["text"],
+                status="covered",
+                text="",
+                frames=[],
+                cutsBefore=[],
+                reason="Подтверждено",
+                checkedIds=[event["eventId"]],
+            )
+        )
+    return result
+
+
+# @verifies REQ-AUDIT-005
+# @verifies REQ-AUDIT-004
+@pytest.mark.parametrize("mode", ["multimodal", "characters"])
+def test_visual_versions(
+    client: Client, source: dict[str, Any], tmp_path: Path, mode: Any
+) -> None:
+    assert "error" in client.call("audit", **source, auditKind="contradictions")
+    if mode == "characters":
+        project = open_project(tmp_path / "Проект")
+        _save(project, _faces())
+        original_story = dict(
+            STORY, mode=mode, dialogueId="video", castId=store.cast_id(project)
+        )
+        key = dialogue_commands.Selection(project, "t1", "video", mode).key
+        Files(project).put(key, json.dumps(original_story).encode())
+    else:
+        seed(tmp_path, mode, "video")
+    base = dict(source, mode=mode, dialogueId="video")
+    params = dict(base, auditKind="contradictions")
+    assert client.call("audit", **params)["result"]["report"] is None
+    (tmp_path / "wait").touch()
+    request = client.call("generateAudit", **params)["result"]
+    assert client.read()["event"] == "progress"
+    assert client.call("stop", **request)["result"]["accepted"]
+    assert client.read()["event"] == "stopped"
+    (tmp_path / "wait").unlink()
+    assert client.call("audit", **params)["result"]["report"] is None
+    end = check(client, params)
+    assert end["event"] == "auditReady"
+    assert client.call("audit", **base)["result"]["report"] is None
+    assert (
+        client.call("audit", **params, auditModels={"events": EXTERNAL["audit"]})[
+            "result"
+        ]["report"]
+        is None
+    )
+    saved = save(client, params, end["auditId"], [{"index": 0, "action": "accept"}])
+    assert client.call("audit", **params)["result"]["report"] == saved
+    assert "error" in client.call(
+        "saveAudit", **params, auditId=end["auditId"], decisions=[]
+    )
+    sources = client.call("sceneSources", inputRevision=source["inputRevision"])[
+        "result"
+    ]["sources"]
+    original = next(s for s in sources if s["dialogueId"] == "video")
+    copy = next(s for s in sources if s["dialogueId"] == saved["correctedId"])
+    assert copy["auditKind"] == original["audits"][0]["auditKind"] == "contradictions"
+    corrected = dict(base, dialogueId=saved["correctedId"])
+    result = client.call("dialogue", **corrected)["result"]["dialogue"]
+    assert result["events"][-1]["frames"] == saved["rows"][0]["frames"]
+    assert not result["events"][-1]["segmentIds"]
+    assert (
+        client.call("dialogue", **base)["result"]["dialogue"]["events"]
+        == STORY["events"]
+    )
+    project = open_project(tmp_path / "Проект")
+    files = Files(project)
+    files.index()
+    key = audit_commands.Selection(
+        dialogue_commands.Selection(project, "t1", "video", mode), {}, True
+    ).key
+    record = json.loads(files.get(key) or b"")
+    other = save(client, source, check(client, source)["auditId"])
+    record["report"]["rows"][0]["frames"][0]["frameId"] = "f999"
+    files.put(key, json.dumps(record).encode())
+    assert "error" in client.call("audit", **params)
+    assert "error" in client.call(
+        "saveAudit", **params, auditId=saved["auditId"], decisions=[]
+    )
+    assert "error" in client.call("dialogue", **corrected)
+    remaining = client.call("sceneSources", inputRevision=source["inputRevision"])[
+        "result"
+    ]["sources"]
+    by_id = {item["dialogueId"]: item for item in remaining}
+    assert saved["correctedId"] not in by_id and not by_id["video"].get("audits")
+    assert (
+        other["correctedId"] in by_id
+        and by_id["d1"]["audits"][0]["auditId"] == other["auditId"]
+    )
+
+
 if __name__ == "__main__":
     with (
         patch("backend.generation.audit.apply", restore),
         patch("backend.generation.audit_model.generate_audit", generate),
+        patch("backend.generation.contradictions.generate", visual),
         patch("backend.generation.scenes.generate_scenes", scenes),
         patch(
             "backend.generation.narrative.generate_narrative",

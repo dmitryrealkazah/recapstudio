@@ -15,7 +15,10 @@
           <span>{{ modes[source.mode] }}</span>
           <small>Событий: {{ source.eventCount }}</small>
           @if (source.originalId) {
-            <strong class="wide">Исправленная · {{ source.dialogueId.slice(0, 10) }} · {{ describe(source.auditModels?.audit) }}</strong>
+            <strong class="wide">Исправленная · {{ source.dialogueId.slice(0, 10) }} · {{ describe(source.auditModels?.audit) }}
+              @if (source.auditKind) { · Противоречия · События: {{ describe(source.auditModels?.events) }} }
+              @else { · По речи }
+            </strong>
           }
           <small class="wide">{{ profile('dialogue', source.models) }}</small>
         </button>

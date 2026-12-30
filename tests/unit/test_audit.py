@@ -6,6 +6,63 @@ from backend.contracts.generation import Dialogue, Segment, Transcript
 from backend.generation.audit import Finding, apply, gaps, validate
 from backend.generation.event_roles import speech_roles
 
+
+# @verifies REQ-AUDIT-005
+# @verifies REQ-CAST-012
+def test_silent_replacement_rebuilds_only_its_own_frames_and_roles() -> None:
+    speech = deepcopy(SPEECH)
+    speech["segments"] = []
+    story = deepcopy(STORY)
+    story["events"] = story["events"][2:]
+    event = story["events"][0]
+    event["roles"] = speech_roles(event)
+    event["roles"]["actor"].append(
+        {
+            "sourceId": "f2",
+            "basis": "frame",
+            "faceId": "p2",
+            "name": "Лев",
+            "quote": "",
+            "confirmed": False,
+        }
+    )
+    row = Finding(
+        segmentIds=[],
+        eventIds=["e3"],
+        checkedIds=["e3"],
+        fact="Машина тронулась.",
+        reason="Колёса вращаются",
+        status="conflict",
+        text="Машина тронулась.",
+        cutsBefore=[],
+        frames=[{"frameId": "f1", "timeMs": 450}, {"frameId": "f2", "timeMs": 490}],
+    )
+    decisions = [{"index": 0, "action": "accept"}]
+    copy = apply(
+        story,
+        speech,
+        [row],
+        decisions,
+        "copy",
+        contradictions=True,
+        annotations={
+            2: [{"id": "p2", "name": "Лев"}],
+            3: [{"id": "p3", "name": "Анна"}],
+        },
+    )
+    edited = copy["events"][0]
+    assert edited["characters"] == [{"id": "p2", "name": "Лев"}]
+    assert edited["roles"]["actor"] == [] and event["roles"]["actor"]
+    assert edited["segmentIds"] == [] and edited["frames"] == row["frames"]
+    row["cutsBefore"] = ["f2"]
+    with pytest.raises(ValueError, match="оснований"):
+        validate([row], story, speech, contradictions=True)
+    row["cutsBefore"] = []
+    row["frames"][1]["frameId"] = "f3"
+    with pytest.raises(ValueError, match="оснований"):
+        validate([row], story, speech, contradictions=True)
+
+
 SPEECH = Transcript(
     bundleId="test",
     revision="1",

@@ -60,6 +60,43 @@ async function setup() {
   return { root, fixture, commands, last, button, click, reply, emit, settle };
 }
 
+// @verifies REQ-AUDIT-005
+it('различает встроенные проверки и показывает немые сомнения без кнопки принятия', async () => {
+  const { root, reply, click, last, emit, commands } = await setup();
+  await reply({ gaps, report });
+  await click('Противоречия · речь и видеоряд');
+  const params = { ...key, auditKind: 'contradictions' };
+  expect(last().params).toEqual(params);
+  await reply({ gaps, report: null });
+  expect(root.textContent).toContain('События: Встроенная');
+  await click('Проверить противоречия');
+  expect(last()).toMatchObject({ method: 'generateAudit', params });
+  await reply({ runId: 'v' });
+  await emit({ type: 'event', stage: 'audit', runId: 'v', event: 'auditReady', auditId: 'video' });
+  const visual = { ...report, auditId: 'video', rows: [
+    { status: 'uncertain', fact: 'Движение', frames: [{ frameId: 'f4', timeMs: 1200 }], cutsBefore: ['f4'],
+      reason: 'Не видно начала', segmentIds: [], eventIds: [], checkedIds: ['a'], text: '' },
+    ...rows.map(r => ({ ...r, reason: 'По словам', checkedIds: r.eventIds, frames: [], cutsBefore: [] })),
+  ] };
+  await reply({ gaps, report: visual });
+  const first = root.querySelector('[data-index="0"]')!;
+  expect(first.textContent).toContain('Требует проверки');
+  expect(first.textContent).toContain('Склейка · Кадр f4 · 00:00:01.200');
+  expect(first.textContent).toContain('Не видно начала');
+  expect(first.textContent).toContain('Входит.');
+  expect(first.querySelector('button')).toBeNull();
+  await click('По речи');
+  expect(last().params).toEqual(key);
+  await reply({ gaps, report });
+  await click('Противоречия · речь и видеоряд');
+  expect(last().params).toEqual(params);
+  await reply({ gaps, report: visual });
+  expect(commands.filter(c => c.method === 'generateAudit')).toHaveLength(1);
+  await click('Принять');
+  await click('Сохранить решения');
+  expect(last()).toMatchObject({ method: 'saveAudit', params: { ...params, auditId: 'video', decisions: [{ index: 2, action: 'accept' }] } });
+});
+
 // @verifies REQ-AUDIT-001
 // @verifies REQ-AUDIT-002
 it('показывает участки без сервера, запускает обе фазы одной командой и читает только готовый отчёт', async () => {

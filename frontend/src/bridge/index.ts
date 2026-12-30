@@ -95,8 +95,10 @@ export type Target = {
   reasoning: 'default' | 'off' | 'low' | 'high';
 };
 export type DialogueModels = Partial<Record<'events' | 'draft', Target>>;
-export type AuditModels = { audit?: Target };
+export type AuditModels = { audit?: Target; events?: Target };
+export type AuditVariant = { auditKind?: 'contradictions'; auditModels: AuditModels; auditId: string };
 export type Finding = {
+  frames?: { frameId: string; timeMs: number }[]; cutsBefore?: string[]; reason?: string; checkedIds?: string[];
   segmentIds: string[]; fact: string; eventIds: string[]; text: string;
   status: 'covered' | 'merged' | 'repeat' | 'minor' | 'uncertain' | 'missing' | 'conflict';
 };
@@ -137,15 +139,15 @@ export type Narrative = {
   plan: Fragment[]; recap: Fragment[];
 };
 export type SceneSource = Model & {
-  audits?: { auditModels: AuditModels; auditId: string }[];
-  originalId?: string; auditModels?: AuditModels;
+  audits?: AuditVariant[];
+  originalId?: string; auditModels?: AuditModels; auditKind?: 'contradictions';
   models?: DialogueModels; variants?: SceneVariant[];
   transcriptId: string; dialogueId: string; mode: DialogueMode;
   streamIndex: number; title: string; eventCount: number;
 };
 type SceneKey = Revision & Pick<SceneSource, 'transcriptId' | 'dialogueId' | 'mode' | 'models'> &
   { sceneModels?: SceneModels };
-type AuditKey = Omit<SceneKey, 'sceneModels'> & { auditModels?: AuditModels };
+type AuditKey = Omit<SceneKey, 'sceneModels'> & { auditModels?: AuditModels; auditKind?: 'contradictions' };
 type StoryKey = SceneKey & { analysisId: string; storyModels?: StoryModels };
 export type ContinuityKey = StoryKey & { narrativeId: string; continuityModels?: ContinuityModels };
 export type RecheckKey = SceneKey & Partial<Pick<ContinuityKey, 'analysisId' | 'storyModels' | 'narrativeId' | 'continuityModels'>> &

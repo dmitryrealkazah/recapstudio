@@ -5,6 +5,7 @@ from backend.project import Draft, create_project
 
 
 # @verifies REQ-AUDIT-004
+# @verifies REQ-AUDIT-005
 def test_report_identity_includes_source_version_and_both_profiles(
     tmp_path: Path,
 ) -> None:
@@ -24,6 +25,16 @@ def test_report_identity_includes_source_version_and_both_profiles(
     external = key(auditModels={"audit": target})
     assert external == key(auditModels={"audit": dict(reversed(list(target.items())))})
     variants = [
+        key(mode="multimodal", auditKind="contradictions"),
+        key(
+            mode="multimodal",
+            auditKind="contradictions",
+            auditModels={"events": target},
+        ),
+        key(
+            mode="multimodal", auditKind="contradictions", auditModels={"audit": target}
+        ),
+        key(mode="characters", auditKind="contradictions"),
         key(),
         key(dialogueId="d2"),
         key(transcriptId="t2"),

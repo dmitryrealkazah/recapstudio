@@ -54,7 +54,7 @@ def versions(files: Files, source: dialogue_commands.Selection) -> dict[str, str
     result = {}
     identities = {source.dialogue_id}
     for key, audit in audit_commands.records(files):
-        if key == audit_commands.Selection(source, audit["auditModels"]).key:
+        if key == audit_commands.variant(source, audit).key:
             result[key] = audit["report"]["auditId"]
             identities.update(audit["copies"])
     for key, record in _records(files, "scenes"):
@@ -70,16 +70,27 @@ def versions(files: Files, source: dialogue_commands.Selection) -> dict[str, str
 # @requirement REQ-AUDIT-004
 def _sources(
     source: dialogue_commands.Selection,
-    count: int,
+    story: generation.Dialogue,
+    speech: generation.Transcript,
     records: dict[str, audit_commands.Record],
 ) -> Iterator[tuple[dialogue_commands.Selection, dict[str, object]]]:
     audits = []
     copies: list[tuple[dialogue_commands.Selection, dict[str, object]]] = []
     for key, record in records.items():
         models = record["auditModels"]
-        if key != audit_commands.Selection(source, models).key:
+        variant = audit_commands.variant(source, record)
+        if key != variant.key:
             continue
-        audits.append({"auditModels": models, "auditId": record["report"]["auditId"]})
+        if variant.contradictions:
+            try:
+                audit_commands._verify(variant, record, story, speech)
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Пропущена повреждённая проверка %s", key)
+                continue
+        kind = {"auditKind": "contradictions"} if variant.contradictions else {}
+        audits.append(
+            {**kind, "auditModels": models, "auditId": record["report"]["auditId"]}
+        )
         for identity, snapshot in record["copies"].items():
             copies.append(
                 (
@@ -87,11 +98,15 @@ def _sources(
                     {
                         "originalId": source.dialogue_id,
                         "auditModels": models,
+                        **kind,
                         "eventCount": snapshot["eventCount"],
                     },
                 )
             )
-    yield source, {"eventCount": count, **({"audits": audits} if audits else {})}
+    yield (
+        source,
+        {"eventCount": len(story["events"]), **({"audits": audits} if audits else {})},
+    )
     yield from copies
 
 
@@ -120,14 +135,17 @@ def sources(project: ProjectFile) -> list[dict[str, object]]:
         if (
             key != choice.key
             or not story["events"]
-            or not dialogue_commands.original(choice)
+            or not (original := dialogue_commands.original(choice))
         ):
             continue
         speech = read_transcript_by_id(project, choice.transcript_id)
         if speech is None:
             continue
         for parent, metadata in _sources(
-            choice, len(story["events"]), audits.get(story["dialogueId"], {})
+            choice,
+            original,
+            cast(generation.Transcript, speech),
+            audits.get(story["dialogueId"], {}),
         ):
             variants = []
             assert parent.dialogue_id

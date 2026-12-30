@@ -1,12 +1,19 @@
 """Два последовательных прохода одной локальной модели по сохранённой речи."""
 
 import json
+from base64 import b64encode
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from threading import Event
 from typing import get_args
 
-from backend.contracts.generation import Dialogue, Segment, StoryEvent, Transcript
+from backend.contracts.generation import (
+    Dialogue,
+    Segment,
+    SpeechSource,
+    StoryEvent,
+    Transcript,
+)
 from backend.generation.audit import Finding, Status, validate
 from backend.generation.dialogue import (
     Json,
@@ -17,6 +24,7 @@ from backend.generation.dialogue import (
     _Stages,
     _unique,
 )
+from backend.generation.story_frames import StoryFrame
 from backend.inference.local_api import StructuredOutputError, Target
 from backend.inference.server import ContextOverflow, Server, ServerError
 
@@ -74,6 +82,7 @@ _MATCHES = _schema(
 class _Fact:
     segments: list[Segment]
     text: str
+    clear: bool = True
 
 
 @dataclass(frozen=True)
@@ -82,27 +91,39 @@ class _Audit:
     budget: _Budget
     stop: Event
 
-    def ask(self, system: str, data: Json, schema: Json) -> list[Json]:
+    def ask(
+        self, system: str, data: Json, schema: Json, frames: tuple[StoryFrame, ...] = ()
+    ) -> list[Json]:
         user = _escaped_json(data)
-        if len((system + user).encode()) + 256 > self.budget.input_budget(
-            "audit", schema
-        ):
-            raise ContextOverflow("Проверка речи: превышен контекст модели.")
+        stage = "events" if frames else "audit"
+        if len((system + user).encode()) + 256 + 288 * len(
+            frames
+        ) > self.budget.input_budget(stage, schema):
+            raise ContextOverflow("Проверка хронологии: превышен контекст модели.")
+        parts: list[Json] = [{"type": "text", "text": user}]
+        for frame in frames:
+            parts.append(
+                {"type": "text", "text": f"\n{frame.frame_id} ({frame.time_ms} мс):\n"}
+            )
+            url = "data:image/png;base64," + b64encode(frame.png).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": url}})
         _check(self.stop)
-        reply = self.server.chat(_request_body(system, user, "audit", schema))
+        reply = self.server.chat(
+            _request_body(system, parts if frames else user, stage, schema)
+        )
         _check(self.stop)
         choices = reply["choices"]
         if not isinstance(choices, list) or len(choices) != 1:
             raise ValueError
         choice = choices[0]
         if choice["finish_reason"] == "length":
-            raise StructuredOutputError("Оборванный ответ проверки речи.")
+            raise StructuredOutputError("Оборванный ответ проверки хронологии.")
         if choice["finish_reason"] != "stop":
-            raise ServerError("Модель не завершила проверку речи.")
+            raise ServerError("Модель не завершила проверку хронологии.")
         if not isinstance(choice["message"], dict):
             raise TypeError
         if choice["message"].get("refusal"):
-            raise ServerError("Модель отказалась от проверки речи.")
+            raise ServerError("Модель отказалась от проверки хронологии.")
         result = json.loads(choice["message"]["content"], object_pairs_hook=_unique)
         if not isinstance(result, dict) or result.keys() != {"rows"}:
             raise ValueError
@@ -116,7 +137,12 @@ class _Audit:
         return rows
 
     def batches[T, R](
-        self, items: list[T], limit: int, run: Callable[[int, list[T], str], list[R]]
+        self,
+        items: list[T],
+        limit: int,
+        run: Callable[[int, list[T], str], list[R]],
+        *,
+        label: str = "Проверка речи",
     ) -> Iterator[tuple[int, list[R]]]:
         start = 0
         capacity = size = limit * self.budget.scale
@@ -143,7 +169,7 @@ class _Audit:
                     raise
                 if correction:
                     raise ServerError(
-                        f"Проверка речи: неверный ответ модели у записи {start + 1}."
+                        f"{label}: неверный ответ модели у записи {start + 1}."
                     ) from None
                 correction = "\nПовтори строго по схеме: только одна входная запись, её номер 1. Проверь ссылки."
                 continue
@@ -154,17 +180,37 @@ class _Audit:
             correction = ""
             yield start, result
 
-    def extract(self, _: int, part: list[Segment], correction: str) -> list[_Fact]:
-        data = {
+    def extract(
+        self,
+        _: int,
+        part: list[Segment],
+        correction: str,
+        *,
+        sources: dict[str, SpeechSource] | None = None,
+    ) -> list[_Fact]:
+        data: Json = {
             "speech": [(i, s["text"]) for i, s in enumerate(part, 1)],
             "last": len(part),
         }
-        rows = self.ask(_EXTRACT + correction, data, _FACTS)
+        schema = _FACTS
+        if sources is not None:
+            schema = _schema(
+                {"end": _NUMBER, "fact": _TEXT, "clear": {"type": "boolean"}}
+            )
+            data["speakers"] = {
+                i: sources.get(s["segmentId"]) for i, s in enumerate(part, 1)
+            }
+            correction = (
+                "\nДобавь clear: false при нехватке или конфликте оснований, иначе true. Разделяй вопрос и ответ, реплики разных говорящих. Вопрос, знание, подозрение и слова не доказывают действия. В признании от первого лица «я» — говорящий, не адресат, предмет речи или иной исполнитель. speakers по номеру фразы: при direct с именем начни fact точным именем говорящего, затем пробел и содержание его слов от третьего лица. Иначе не назначай говорящего: profile — гипотеза, narrator — рассказчик. Не переноси имя или адресата на соседнюю реплику."
+                + correction
+            )
+        rows = self.ask(_EXTRACT + correction, data, schema)
         facts: list[_Fact] = []
         end = 0
         seen: set[str] = set()
         for row in rows:
-            if row.keys() != {"end", "fact"}:
+            clear = row.pop("clear") if sources is not None else True
+            if row.keys() != {"end", "fact"} or type(clear) is not bool:
                 raise ValueError
             number, text = row["end"], _text(row["fact"])
             if type(number) is not int or not 1 <= number <= len(part) or number < end:
@@ -176,7 +222,7 @@ class _Audit:
             if not text or text in seen:
                 raise ValueError
             seen.add(text)
-            facts.append(_Fact(group, text))
+            facts.append(_Fact(group, text, clear))
         if end != len(part):
             raise ValueError
         return facts
