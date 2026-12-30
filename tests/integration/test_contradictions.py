@@ -401,6 +401,256 @@ def test_nearby_event_is_not_itself_coverage(status: str, support: str) -> None:
 
 
 # @verifies REQ-AUDIT-005
+@pytest.mark.parametrize("status", ["covered", "merged"])
+@pytest.mark.parametrize(
+    ("text", "refs", "expected"),
+    [
+        ("Сделано объявление.", [1], False),
+        ("Павел Орлов объявил старт.", [1], False),
+        ("Иван Орловский объявил старт.", [1], False),
+        ("Иван Орлов-Серов объявил старт.", [1], False),
+        ("Старт объявил ИВАН ОРЛОВ.", [1], True),
+        ("Сделано объявление.", [1, 2], True),
+    ],
+)
+def test_direct_speaker_name_in_selected_events(
+    status: str, text: str, refs: list[int], expected: bool
+) -> None:
+    transcript = speech("Объявляю старт.")
+    source = SpeechSource(
+        **transcript["segments"][0],
+        basis="direct",
+        faceId="p1",
+        name="Иван Орлов",
+        reason="Видно лицо",
+        frameIds=["f75"],
+    )
+    original = story()
+    original["mode"] = "characters"
+    original["events"] = [
+        StoryEvent(eventId=f"e{i}", segmentIds=["s1"], speakers=[source], text=t)
+        for i, t in enumerate((text, "Иван Орлов объявил старт."), 1)
+    ]
+    with (
+        patch.object(
+            contradictions, "story_batches", return_value=nullcontext((0, iter([])))
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = [
+            answer(
+                rows=[{"end": 1, "fact": "Иван Орлов объявил старт.", "clear": True}]
+            ),
+            answer(
+                rows=[
+                    {
+                        "n": 1,
+                        "status": status,
+                        "refs": refs,
+                        "text": "",
+                        "reason": "Есть объявление",
+                    }
+                ]
+            ),
+        ]
+        (row,) = contradictions.generate(
+            Mock(), original, transcript, {"s1": source}, {}, Event(), Mock()
+        )
+    assert row["status"] == (status if expected else "uncertain")
+    assert not row["text"]
+    if not expected:
+        assert (
+            "нет имени «Иван Орлов»" in row["reason"] and "кто говорит" in row["reason"]
+        )
+
+
+# @verifies REQ-AUDIT-005
+@pytest.mark.parametrize("status", ["covered", "merged"])
+def test_speaker_name_cannot_come_from_disjoint_selected_event(status: str) -> None:
+    transcript = speech("Объявляю старт.", "Иван Орлов, подождите!")
+    transcript["segments"][1]["startMs"] = 3900
+    source = SpeechSource(
+        **transcript["segments"][0],
+        basis="direct",
+        faceId="p1",
+        name="Иван Орлов",
+        reason="Видно лицо",
+        frameIds=["f75"],
+    )
+    original = story()
+    original["mode"] = "characters"
+    original["events"] = [
+        StoryEvent(
+            eventId="e1", segmentIds=["s1"], speakers=[source], text="Объявлен старт."
+        ),
+        StoryEvent(eventId="e2", segmentIds=["s2"], text="Иван Орлов услышал просьбу."),
+    ]
+    with (
+        patch.object(
+            contradictions, "story_batches", return_value=nullcontext((0, iter([])))
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = [
+            answer(
+                rows=[
+                    {"end": 1, "fact": "Иван Орлов объявил старт.", "clear": True},
+                    {"end": 2, "fact": "Просьба подождать.", "clear": True},
+                ]
+            ),
+            answer(
+                rows=[
+                    {
+                        "n": 1,
+                        "status": status,
+                        "refs": [1, 2],
+                        "text": "",
+                        "reason": "Есть объявление",
+                    },
+                    {
+                        "n": 2,
+                        "status": "covered",
+                        "refs": [2],
+                        "text": "",
+                        "reason": "Есть просьба",
+                    },
+                ]
+            ),
+        ]
+        first, second = contradictions.generate(
+            Mock(), original, transcript, {"s1": source}, {}, Event(), Mock()
+        )
+    assert first["eventIds"] == ["e1", "e2"] and first["status"] == "uncertain"
+    assert "нет имени «Иван Орлов»" in first["reason"] and "фразы s1" in first["reason"]
+    assert not first["text"] and second["status"] == "covered"
+
+
+# @verifies REQ-AUDIT-005
+# @verifies REQ-GEN-017
+@pytest.mark.parametrize("status", ["covered", "merged"])
+@pytest.mark.parametrize(
+    ("cuts", "anchors", "missing"),
+    [
+        ([3], [[5]], ""),
+        ([5], [[5]], "начала"),
+        ([5], [[2, 5]], "начала"),
+        ([5], [[3, 7]], "результата"),
+        ([5], [[3, 5]], ""),
+        ([3, 5], [[3], [6]], ""),
+        ([4, 6], [[3], [6]], "начала"),
+        ([4, 6], [[3], [5], [6]], ""),
+    ],
+)
+def test_visual_coverage_needs_frames_across_internal_cuts(
+    status: str, cuts: list[int], anchors: list[list[int]], missing: str
+) -> None:
+    batch = StoryBatch(
+        tuple(StoryFrame(f"f{i}", 100 * i, b"png", i in cuts, 3) for i in range(3, 7)),
+        (),
+        300,
+        700,
+    )
+    original = story()
+    original["events"] = [
+        StoryEvent(
+            eventId=f"e{i}",
+            segmentIds=[],
+            frames=[{"frameId": f"f{j}", "timeMs": 100 * j} for j in points],
+            text="Движение.",
+        )
+        for i, points in enumerate(anchors, 1)
+    ]
+    refs = list(range(1, len(anchors) + 1))
+    with (
+        patch.object(
+            contradictions,
+            "story_batches",
+            return_value=nullcontext((1, iter([batch]))),
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = [
+            observation(),
+            answer(
+                rows=[
+                    {
+                        "n": 1,
+                        "status": status,
+                        "refs": refs,
+                        "text": "",
+                        "reason": "Есть движение",
+                    }
+                ]
+            ),
+        ]
+        (row,) = contradictions.generate(
+            Mock(), original, speech(), {}, {}, Event(), Mock()
+        )
+    assert row["status"] == ("uncertain" if missing else status)
+    assert row["eventIds"] == [f"e{i}" for i in refs] and not row["text"]
+    if missing:
+        assert missing in row["reason"]
+
+
+# @verifies REQ-AUDIT-005
+@pytest.mark.parametrize(
+    ("frame_id", "time_ms", "expected"),
+    [
+        ("f15", 600, "uncertain"),
+        ("f15", 400, "uncertain"),
+        ("f10", 600, "uncertain"),
+        ("f10", 400, "merged"),
+    ],
+)
+def test_sparse_series_requires_exact_anchor_before_cut(
+    frame_id: str, time_ms: int, expected: str
+) -> None:
+    batch = StoryBatch(
+        (
+            StoryFrame("f10", 400, b"png", False, 10),
+            StoryFrame("f20", 800, b"png", True, 10),
+        ),
+        (),
+        400,
+        900,
+    )
+    original = story()
+    original["events"][0]["frames"] = [
+        {"frameId": frame_id, "timeMs": time_ms},
+        {"frameId": "f20", "timeMs": 800},
+    ]
+    with (
+        patch.object(
+            contradictions,
+            "story_batches",
+            return_value=nullcontext((1, iter([batch]))),
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = [
+            observation(),
+            answer(
+                rows=[
+                    {
+                        "n": 1,
+                        "status": "merged",
+                        "refs": [1],
+                        "text": "",
+                        "reason": "Есть движение",
+                    }
+                ]
+            ),
+        ]
+        (row,) = contradictions.generate(
+            Mock(), original, speech(), {}, {}, Event(), Mock()
+        )
+    assert row["status"] == expected
+    if expected == "uncertain":
+        assert "склейки перед кадром f20" in row["reason"]
+        assert "800" not in row["reason"]
+
+
+# @verifies REQ-AUDIT-005
 def test_foreign_ref_context_and_cancel() -> None:
     with (
         patch.object(contradictions, "story_batches", side_effect=lambda *_: batches()),

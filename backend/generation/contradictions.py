@@ -148,20 +148,36 @@ def _safe(row: Finding, events: dict[str, StoryEvent]) -> bool:
     return not target.get("frames") and target["segmentIds"] == row["segmentIds"]
 
 
-def _speech_overlap(
-    fact: _Fact, event: StoryEvent, segments: dict[str, Segment]
+def _phrase_overlap(
+    phrase: Segment, event: StoryEvent, segments: dict[str, Segment]
 ) -> bool:
     # Граница между двумя репликами не является общей опорой.
-    for phrase in fact.segments:
-        start, end = phrase["startMs"], phrase["endMs"]
-        if any(start <= f["timeMs"] < end for f in event.get("frames", [])):
-            return True
-        if any(
-            segments[k]["startMs"] < end and start < segments[k]["endMs"]
-            for k in event["segmentIds"]
-        ):
-            return True
-    return False
+    start, end = phrase["startMs"], phrase["endMs"]
+    return any(start <= f["timeMs"] < end for f in event.get("frames", [])) or any(
+        segments[k]["startMs"] < end and start < segments[k]["endMs"]
+        for k in event["segmentIds"]
+    )
+
+
+def _missing_cut_support(row: Finding, events: dict[str, StoryEvent]) -> str:
+    frames = row["frames"]
+    cuts = [i for i, f in enumerate(frames) if i and f["frameId"] in row["cutsBefore"]]
+    if not cuts:
+        return ""
+    anchors = {
+        (f["frameId"], f["timeMs"])
+        for key in row["eventIds"]
+        for f in events[key].get("frames", [])
+    }
+    # Склейка где-то между опорами: по времени промежуточного кадра план неизвестен.
+    start = 0
+    for cut in cuts:
+        if not any((f["frameId"], f["timeMs"]) in anchors for f in frames[start:cut]):
+            return f" Нет опоры начала действия до склейки перед кадром {frames[cut]['frameId']}."
+        start = cut
+    if not any((f["frameId"], f["timeMs"]) in anchors for f in frames[start:]):
+        return f" Нет опоры результата после склейки перед кадром {frames[start]['frameId']}."
+    return ""
 
 
 # @requirement REQ-AUDIT-005
@@ -260,12 +276,16 @@ def _compare(
             match["reason"] = reason
             covered = match["status"] in ("covered", "merged")
             uncertain = r["status"] == "uncertain"
+            if covered and (missing := _missing_cut_support(match, events)):
+                uncertain = True
+                match["reason"] += missing
             if (
                 covered
                 and fact.segments
                 and not any(
-                    _speech_overlap(fact, events[key], segments)
+                    _phrase_overlap(phrase, events[key], segments)
                     for key in match["eventIds"]
+                    for phrase in fact.segments
                 )
             ):
                 uncertain = True
@@ -309,6 +329,21 @@ def _compare(
                         match["reason"] += " В событии эта роль не подтверждена."
                     if not r["fact"].startswith(speaker + " "):
                         doubtful = True
+                    if covered:
+                        full_name = re.compile(
+                            rf"(?<![\w‐‑-]){re.escape(speaker)}(?![\w‐‑-])",
+                            re.IGNORECASE,
+                        )
+                        if full_name.search(r["fact"]) and not any(
+                            _phrase_overlap(segments[key], events[k], segments)
+                            and full_name.search(events[k]["text"])
+                            for k in match["eventIds"]
+                        ):
+                            uncertain = True
+                            match["reason"] += (
+                                f" В выбранных событиях с опорой на время фразы {key} нет имени «{speaker}» из прямой привязки."
+                                " Проверьте, кто говорит."
+                            )
                 else:
                     match["reason"] += f" Говорящий {key} не подтверждён."
                     doubtful = True
