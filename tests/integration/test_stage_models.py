@@ -153,8 +153,12 @@ def test_repeat_with_same_faces_and_eight_images() -> None:
         ):
             chat = connect.return_value.__enter__.return_value.chat
             chat.side_effect = [
-                answer(events=[{"text": "Анна вошла.", "sourceIds": ["F1"]}]),
-                answer(events=[{"text": "Анна вошла.", "sourceIds": ["F8"]}]),
+                answer(
+                    events=[{"text": "Анна вошла.", "sourceIds": ["F1"], "roles": []}]
+                ),
+                answer(
+                    events=[{"text": "Анна вошла.", "sourceIds": ["F8"], "roles": []}]
+                ),
                 _LINE,
             ]
             result = visual_story.generate_visual_story(
@@ -189,9 +193,13 @@ def test_eight_frames_retry_then_split_with_inherited_name_check(mixed: bool) ->
     batch = StoryBatch(frames, tuple(source["segments"]), 0, 24000)
     face = {"id": "P001", "name": "Анна", "box": [0.2, 0.2, 0.3, 0.3]}
     invalid = answer(
-        events=[{"text": "Вошла.", "sourceIds": ["F1", "F2", "F3", "F4", "F5"]}]
+        events=[
+            {"text": "Вошла.", "sourceIds": ["F1", "F2", "F3", "F4", "F5"], "roles": []}
+        ]
     )
-    unsupported = answer(events=[{"text": "Анна вошла.", "sourceIds": ["F1"]}])
+    unsupported = answer(
+        events=[{"text": "Анна вошла.", "sourceIds": ["F1"], "roles": []}]
+    )
     with (
         patch.object(
             visual_story, "story_batches", return_value=nullcontext((1, iter([batch])))
@@ -204,7 +212,7 @@ def test_eight_frames_retry_then_split_with_inherited_name_check(mixed: bool) ->
             unsupported if mixed else invalid,
             unsupported,
             answer(events=[]),
-            answer(events=[{"text": "Анна вошла.", "sourceIds": ["F4"]}]),
+            answer(events=[{"text": "Анна вошла.", "sourceIds": ["F4"], "roles": []}]),
             _LINE,
         ]
         result = visual_story.generate_visual_story(

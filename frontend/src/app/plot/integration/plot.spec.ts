@@ -127,7 +127,12 @@ it('показывает сохранённый способ в исходном
   const row = { segmentId: 's', text: 'Добрый день!', startMs: 25, endMs: 330, basis: 'profile',
     faceId: 'p7', name: 'Ира', reason: 'Совпал профиль.', frameIds: ['check1'] };
   const version = (text: string) => ({ voiceModel: 'tracks', streamIndex: 7,
-    events: events.map(e => ({ ...e, speakers: e.segmentIds.length ? [{ ...row, text }] : [] })) });
+    events: events.map(e => ({ ...e, speakers: e.segmentIds.length ? [{ ...row, text }] : [],
+      roles: { subject: [], addressee: [],
+        speaker: e.segmentIds.length ? [{ sourceId: 's', basis: 'profile', faceId: 'p7',
+          name: 'Ира', quote: '', confirmed: false }] : [],
+        actor: e.eventId === 'e2' ? [{ sourceId: 'f', basis: 'frame', faceId: 'p',
+          name: 'Маша', quote: '', confirmed: false }] : [] } })) });
   const { root, click, calls, expand, reply, settle } = await setup(
     [source, { ...source, dialogueId: 'old' }, { ...source, dialogueId: 'bad' }], events,
     { cast: version(row.text), bad: version('Подмена') });
@@ -138,6 +143,10 @@ it('показывает сохранённый способ в исходном
     await expand('Исходные события');
   };
   await open(0, 'cast');
+  // @verifies REQ-CAST-012
+  const roles = root.querySelectorAll('.event app-event-roles');
+  expect(roles[0].textContent).toContain('s · предположение по профилю · Ира · p7');
+  expect(roles[1].textContent).toContain('f · предположение по кадру · Маша · p');
   const phrase = root.querySelector('.event blockquote')!;
   for (const text of ['s · 00:00:00.025 — 00:00:00.330', row.text, 'Предположение по профилю',
     'Ира · p7', row.reason, 'WeSpeaker + TalkNet', 'Кадры проверки речи: check1']) {
@@ -146,6 +155,7 @@ it('показывает сохранённый способ в исходном
   const buttons = root.querySelectorAll<HTMLButtonElement>('.sources button');
   await click(buttons[1]);
   await open(1, 'old');
+  expect(root.querySelector('app-event-roles')).toBeNull();
   expect(root.querySelector('.event blockquote')?.textContent).toContain(row.text);
   expect(root.textContent).not.toContain('Ира · p7');
   await click(buttons[2]);

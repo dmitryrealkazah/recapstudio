@@ -14,7 +14,7 @@ from backend.contracts.generation import (
     StoryEvent,
     Transcript,
 )
-from backend.generation import characters
+from backend.generation import characters, event_roles
 from backend.generation.dialogue import (
     _DEFAULT,
     Json,
@@ -26,6 +26,7 @@ from backend.generation.dialogue import (
     _unique,
     write_script,
 )
+from backend.generation.event_roles import Hint
 from backend.generation.story_frames import StoryBatch, story_batches
 from backend.generation.transcript_csv import _time as _timecode
 from backend.inference.local_api import StructuredOutputError, Target
@@ -72,6 +73,10 @@ class _VoiceLeak(_LabelLeak):
     reason = "модель указала метку голосовой группы."
 
 
+class _UnsupportedRole(_UnsupportedName):
+    reason = "роль участника не подтверждается источником события."
+
+
 def _scene_error(
     batch: StoryBatch, reason: str, error_type: type[ServerError] = ServerError
 ) -> ServerError:
@@ -90,19 +95,21 @@ def _neutral_user(user: str) -> str:
     return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
 
 
-def _source_hint(ids: list[str]) -> str:
+def _source_hint(ids: list[str], *, with_roles: bool = False) -> str:
     examples = ['["F1"]']
     if "S1" in ids:
         examples.extend(['["S1"]', '["F1","S1"]'])
     elif "F2" in ids:
         examples.append('["F1","F2"]')
     count = "1 ID" if len(ids) == 1 else f"1–{min(_MAX_SOURCES, len(ids))} разных ID"
+    field = " для sourceIds" if with_roles else ""
+    restriction = "В sourceIds не" if with_roles else "Не"
     return (
-        f"\nДопустимые ID: {', '.join(ids)}. "
+        f"\nДопустимые ID{field}: {', '.join(ids)}. "
         f"Примеры sourceIds: {', '.join(examples)}. "
         f"Выбери {count} на событие. "
         "Не перечисляй все кадры длинного действия: выбери самые показательные. "
-        "Не используй диапазоны, время и ID персонажей."
+        f"{restriction} используй диапазоны, время и ID персонажей."
     )
 
 
@@ -111,7 +118,9 @@ def _anchors(refs: set[str]) -> set[str]:
     return {key for key in refs if key.startswith("F")} or refs
 
 
-def _read(reply: Json, ids: list[str]) -> list[tuple[str, list[str]]]:
+def _read(
+    reply: Json, ids: list[str], hints: list[list[Hint]] | None = None
+) -> list[tuple[str, list[str]]]:
     choices = reply["choices"]
     if not isinstance(choices, list) or len(choices) != 1:
         raise ValueError
@@ -138,9 +147,12 @@ def _read(reply: Json, ids: list[str]) -> list[tuple[str, list[str]]]:
         or len(data["events"]) > _MAX_EVENTS
     ):
         raise ValueError
-    rows: list[tuple[str, set[str]]] = []
+    rows: list[tuple[str, set[str], list[Hint]]] = []
     for item in data["events"]:
-        if not isinstance(item, dict) or set(item) != {"text", "sourceIds"}:
+        if not isinstance(item, dict):
+            raise TypeError
+        raw = item.pop("roles", None) if hints is not None else []
+        if set(item) != {"text", "sourceIds"}:
             raise ValueError
         text, refs = item["text"], item["sourceIds"]
         if not isinstance(text, str) or not text.strip() or len(text) > _MAX_TEXT:
@@ -155,24 +167,30 @@ def _read(reply: Json, ids: list[str]) -> list[tuple[str, list[str]]]:
             raise _Correction(
                 "Неверные ссылки. Укажи только подтверждающие ID из списка."
             )
+        claims = event_roles.parse(raw, refs)
         # Лимит действует на запись Qwen, не отбрасываем опоры при объединении.
         text = text.strip()
         sources = set(refs)
         anchors = _anchors(sources)
         matches = [
             i
-            for i, (previous, known) in enumerate(rows)
+            for i, (previous, known, _) in enumerate(rows)
             if previous == text and _anchors(known) & anchors
         ]
         if not matches:
-            rows.append((text, sources))
+            rows.append((text, sources, claims))
             continue
         # Новая запись может связать несколько до сих пор раздельных событий.
-        merged = rows[matches[0]][1]
+        _, merged, combined = rows[matches[0]]
         merged.update(sources)
+        combined.extend(claims)
         for i in reversed(matches[1:]):
-            merged.update(rows.pop(i)[1])
-    return [(text, [key for key in ids if key in refs]) for text, refs in rows]
+            _, additional, more = rows.pop(i)
+            merged.update(additional)
+            combined.extend(more)
+    if hints is not None:
+        hints.extend(claims for _, _, claims in rows)
+    return [(text, [key for key in ids if key in refs]) for text, refs, _ in rows]
 
 
 # @requirement REQ-GEN-002
@@ -186,8 +204,9 @@ def _request(
     annotations: characters.Annotations | None,
     name_frames: dict[str, set[str]],
     limits: _Budget,
+    build: Callable[[str, list[str], list[Hint]], StoryEvent],
     speakers: bool = False,
-) -> list[tuple[str, list[str]]] | None:
+) -> list[StoryEvent] | None:
     """None требует дробления группы, [] означает отсутствие событий."""
     schema = _schema("events", "sourceIds", ids)
     events = schema["properties"]["events"]
@@ -196,7 +215,12 @@ def _request(
     fields = events["items"]["properties"]
     fields["sourceIds"]["maxItems"] = min(_MAX_SOURCES, len(ids))
     fields["text"]["maxLength"] = _MAX_TEXT
-    hint = _source_hint(ids) if limits.target else ""
+    if annotations is not None:
+        fields["roles"] = event_roles.schema(ids)
+        events["items"]["required"].append("roles")
+    hint = (
+        _source_hint(ids, with_roles=annotations is not None) if limits.target else ""
+    )
     # До 16×16 визуальных токенов на PNG 512 px, плюс подписи, шаблон и уточнение.
     prompt = task + user + (hint or ", ".join(ids))
     estimate = len(prompt.encode()) + 512 + 288 * len(batch.frames)
@@ -230,7 +254,11 @@ def _request(
         except Cancelled:
             raise
         except ServerError as exc:
-            if speakers and isinstance(exc, ContextOverflow) and len(batch.frames) > 1:
+            if (
+                annotations is not None
+                and isinstance(exc, ContextOverflow)
+                and len(batch.frames) > 1
+            ):
                 _check(stop)
                 return None
             if not neutral:
@@ -239,7 +267,19 @@ def _request(
             raise _scene_error(batch, str(exc), type(exc)) from exc
         _check(stop)
         try:
-            rows = _read(reply, ids)
+            claims: list[list[Hint]] = []
+            try:
+                rows = _read(reply, ids, claims if annotations is not None else None)
+                if neutral and any(claims):
+                    raise event_roles.InvalidRole
+                scene = [
+                    build(text, refs, claims[i] if claims else [])
+                    for i, (text, refs) in enumerate(rows)
+                ]
+            except event_roles.InvalidRole:
+                raise _UnsupportedRole(
+                    "В каждом событии обязательны roles. Используй только источники события, точную цитату S или рамку исполнителя F. При сомнении roles: []."
+                ) from None
             if neutral and not rows:
                 raise ValueError
             if speakers and any(
@@ -276,7 +316,7 @@ def _request(
                     "Содержание речи передай без имён, без указания говорящего, например: "
                     "«В разговоре упомянули поездку» со ссылкой S."
                 )
-            return rows
+            return scene
         except _Correction as exc:
             if neutral:
                 raise _scene_error(batch, exc.reason) from None
@@ -290,13 +330,19 @@ def _request(
             ):
                 return None
             if isinstance(exc, (_LabelLeak, _UnsupportedName)) and correction:
-                if previous_error not in (_LabelLeak, _VoiceLeak, _UnsupportedName):
+                if previous_error not in (
+                    _LabelLeak,
+                    _VoiceLeak,
+                    _UnsupportedName,
+                    _UnsupportedRole,
+                ):
                     raise _scene_error(batch, exc.reason) from None
                 if len(batch.frames) > 1:
                     return None
                 # Последняя попытка: тот же PNG и та же схема, без подсказок имён.
                 parts = [{"type": "text", "text": _neutral_user(user)}, *parts[1:]]
                 task = _TASK + characters.GUIDE + characters.NEUTRAL_GUIDE
+                task += " Верни roles: [] для каждого события."
                 correction = ""
                 neutral = True
                 continue
@@ -318,7 +364,8 @@ def _request(
             raise ServerError(f"Сцена с {batch.start_ms} мс: {reason}")
         correction = f"\nИсправь ответ. {reason}"
         if not hint:
-            correction += f" Допустимые ID: {', '.join(ids)}."
+            field = " для sourceIds" if annotations is not None else ""
+            correction += f" Допустимые ID{field}: {', '.join(ids)}."
 
 
 # @requirement REQ-GEN-005
@@ -338,6 +385,7 @@ def _analyse(
     group_names: frozenset[str] = frozenset(),
     limits: _Budget = _DEFAULT,
     voices: StorySpeech | None = None,
+    catalog: event_roles.Names | None = None,
 ) -> None:
     _check(stop)
     frames = {f"F{i}": f for i, f in enumerate(batch.frames, 1)}
@@ -349,7 +397,9 @@ def _analyse(
     }
     name_frames: dict[str, set[str]] = {}
     if annotations is not None:
-        task += characters.GUIDE
+        task += characters.GUIDE + event_roles.GUIDE
+        if catalog is None:
+            catalog = event_roles.names(annotations)
         faces = {
             key: {
                 p["id"]: p["name"]
@@ -393,7 +443,38 @@ def _analyse(
             name_frames.setdefault(name, set())
     user = json.dumps(context, ensure_ascii=False).replace("<", "\\u003c")
     ids = [*frames, *speech]
-    rows = _request(
+    source_ids = {k: f.frame_id for k, f in frames.items()} | {
+        k: s["segmentId"] for k, s in speech.items()
+    }
+    segments = {s["segmentId"]: s for s in batch.segments}
+
+    # @requirement REQ-GEN-005
+    def build(text: str, refs: list[str], claims: list[Hint]) -> StoryEvent:
+        event = StoryEvent(
+            eventId="",
+            text=text,
+            segmentIds=[s["segmentId"] for key, s in speech.items() if key in refs],
+            frames=[
+                FrameRef(frameId=f.frame_id, timeMs=f.time_ms)
+                for key, f in frames.items()
+                if key in refs
+            ],
+        )
+        # @requirement REQ-CAST-006
+        # @requirement REQ-CAST-012
+        if annotations is not None:
+            event["characters"] = characters.visible(
+                annotations, [f["frameId"] for f in event["frames"]]
+            )
+            if voices:
+                event["speakers"] = [voices.sources[sid] for sid in event["segmentIds"]]
+            hints = [Hint(role, source_ids[key], value) for role, key, value in claims]
+            event["roles"] = event_roles.resolve(
+                event, hints, segments, annotations, catalog or {}
+            )
+        return event
+
+    scene = _request(
         server,
         stop,
         batch,
@@ -403,9 +484,10 @@ def _analyse(
         annotations,
         name_frames,
         limits,
+        build,
         speakers=voices is not None,
     )
-    if rows is None:
+    if scene is None:
         _check(stop)
         if len(frames) < 2:
             raise ContextOverflow(
@@ -417,32 +499,15 @@ def _analyse(
         left = StoryBatch(batch.frames[:mid], batch.segments[:j], batch.start_ms, cut)
         right = StoryBatch(batch.frames[mid:], batch.segments[j:], cut, batch.end_ms)
         names = frozenset(name_frames)
-        _analyse(server, stop, left, events, annotations, names, limits, voices)
-        _analyse(server, stop, right, events, annotations, names, limits, voices)
+        _analyse(
+            server, stop, left, events, annotations, names, limits, voices, catalog
+        )
+        _analyse(
+            server, stop, right, events, annotations, names, limits, voices, catalog
+        )
         return
 
     starts = {s["segmentId"]: s["startMs"] for s in batch.segments}
-    scene: list[StoryEvent] = []
-    for text, refs in rows:
-        event = StoryEvent(
-            eventId="",
-            text=text,
-            segmentIds=[s["segmentId"] for key, s in speech.items() if key in refs],
-            frames=[
-                FrameRef(frameId=f.frame_id, timeMs=f.time_ms)
-                for key, f in frames.items()
-                if key in refs
-            ],
-        )
-        # @requirement REQ-GEN-005
-        # @requirement REQ-CAST-006
-        if annotations is not None:
-            event["characters"] = characters.visible(
-                annotations, [f["frameId"] for f in event["frames"]]
-            )
-            if voices:
-                event["speakers"] = [voices.sources[sid] for sid in event["segmentIds"]]
-        scene.append(event)
     events.extend(sorted(scene, key=lambda event: _event_time(event, starts)))
 
 
@@ -464,6 +529,7 @@ def generate_visual_story(
         raise ValueError("Повтор ID сегмента расшифровки.")
 
     events: list[StoryEvent] = []
+    names = event_roles.names(catalog[1]) if catalog else None
     extraction = _Budget((models or {}).get("events"))
     draft = _Budget((models or {}).get("draft"))
     with _Stages(stop, Server) as stages:
@@ -478,6 +544,7 @@ def generate_visual_story(
                     catalog[1] if catalog else None,
                     limits=extraction,
                     voices=voices,
+                    catalog=names,
                 )
                 progress(index, 2 * count)
                 _check(stop)

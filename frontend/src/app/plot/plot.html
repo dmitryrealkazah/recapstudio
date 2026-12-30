@@ -225,6 +225,7 @@
                     @for (person of event.characters; track person.id) {
                       <span class="accent">В кадре: {{ person.name }} {{ person.id }}</span>
                     }
+                    @if (event.roles; as roles) { <app-event-roles [roles]="roles" /> }
                     @for (phrase of event.phrases; track phrase.segmentId) {
                       <blockquote>
                         <small>{{ phrase.segmentId }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }}</small>

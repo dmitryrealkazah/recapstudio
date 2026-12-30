@@ -9,7 +9,7 @@ import pytest
 
 from backend.cast.store import StorySpeech
 from backend.contracts.generation import Segment, SpeechSource, StoryEvent, Transcript
-from backend.generation import characters, visual_story
+from backend.generation import characters, event_roles, visual_story
 from backend.generation.story_frames import StoryBatch, StoryFrame
 from backend.inference.server import (
     Cancelled,
@@ -69,8 +69,13 @@ def test_only_standalone_character_ids_are_forbidden() -> None:
 @pytest.mark.parametrize(
     "row",
     [
-        {"sourceIds": ["P999"], "text": "Он вошёл."},
-        {"sourceIds": ["F1"], "text": "Он вошёл.", "characters": [{"id": "P999"}]},
+        {"sourceIds": ["P999"], "text": "Он вошёл.", "roles": []},
+        {
+            "sourceIds": ["F1"],
+            "text": "Он вошёл.",
+            "characters": [{"id": "P999"}],
+            "roles": [],
+        },
     ],
 )
 def test_no_model_character_ids(row: dict[str, object]) -> None:
@@ -84,14 +89,19 @@ def test_no_model_character_ids(row: dict[str, object]) -> None:
 
 
 def _leak() -> dict[str, object]:
-    return answer(events=[{"sourceIds": ["F1"], "text": "P001 вошёл."}])
+    return answer(events=[{"sourceIds": ["F1"], "text": "P001 вошёл.", "roles": []}])
 
 
 # @verifies REQ-CAST-006
 # @verifies REQ-GEN-011
 @pytest.mark.parametrize(
     "leak",
-    [_leak(), answer(events=[{"sourceIds": ["F1", "S1"], "text": "Анна вошла."}])],
+    [
+        _leak(),
+        answer(
+            events=[{"sourceIds": ["F1", "S1"], "text": "Анна вошла.", "roles": []}]
+        ),
+    ],
 )
 def test_repeated_leak_splits_and_rebinds_both_halves(leak: dict[str, object]) -> None:
     server = Mock()
@@ -99,7 +109,10 @@ def test_repeated_leak_splits_and_rebinds_both_halves(leak: dict[str, object]) -
     server.chat.side_effect = [
         leak,
         leak,
-        *(answer(events=[{"sourceIds": ["F1", "S1"], "text": t}]) for t in texts),
+        *(
+            answer(events=[{"sourceIds": ["F1", "S1"], "text": t, "roles": []}])
+            for t in texts
+        ),
     ]
     batch = StoryBatch(
         (_frame(5), _frame(9)),
@@ -131,7 +144,10 @@ def test_repeated_leak_splits_and_rebinds_both_halves(leak: dict[str, object]) -
         if face["name"]:
             assert system == original.args[0]["messages"][0]
         else:
-            assert system["content"] == visual_story._TASK + characters.GUIDE
+            assert (
+                system["content"]
+                == visual_story._TASK + characters.GUIDE + event_roles.GUIDE
+            )
         data = json.loads(user["content"][0]["text"])
         assert data["faces"] == {"F1": {face["id"]: face["name"]}}
         assert event["frames"] == [{"frameId": f"f{i}", "timeMs": i * 40}]
@@ -142,15 +158,21 @@ def test_repeated_leak_splits_and_rebinds_both_halves(leak: dict[str, object]) -
 # @verifies REQ-GEN-011
 def test_previous_name_stays_checked_across_nested_splits() -> None:
     server = Mock()
-    leak = answer(events=[{"sourceIds": ["S1"], "text": "Анна обещала вернуться."}])
+    leak = answer(
+        events=[{"sourceIds": ["S1"], "text": "Анна обещала вернуться.", "roles": []}]
+    )
     server.chat.side_effect = [
         leak,
         leak,
-        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла.", "roles": []}]),
         leak,
         leak,  # правая половина тоже дробится
         leak,
-        answer(events=[{"sourceIds": ["S1"], "text": "Кто-то обещал вернуться."}]),
+        answer(
+            events=[
+                {"sourceIds": ["S1"], "text": "Кто-то обещал вернуться.", "roles": []}
+            ]
+        ),
         answer(events=[]),
     ]
     batch = StoryBatch(
@@ -193,11 +215,15 @@ def test_previous_name_stays_checked_across_nested_splits() -> None:
 def test_original_dotted_i_and_case_insensitive_support(other: str) -> None:
     server = Mock()
     server.chat.side_effect = [
-        answer(events=[{"sourceIds": ["S1"], "text": "İpek вошла."}]),
+        answer(events=[{"sourceIds": ["S1"], "text": "İpek вошла.", "roles": []}]),
         answer(
             events=[
-                {"sourceIds": ["F2" if other else "F1"], "text": "İpek вошла."},
-                {"sourceIds": ["S2"], "text": "Упоминалась İpek."},
+                {
+                    "sourceIds": ["F2" if other else "F1"],
+                    "text": "İpek вошла.",
+                    "roles": [],
+                },
+                {"sourceIds": ["S2"], "text": "Упоминалась İpek.", "roles": []},
             ]
         ),
     ]
@@ -227,12 +253,12 @@ def test_original_dotted_i_and_case_insensitive_support(other: str) -> None:
 def test_name_requires_its_own_frame_or_phrase(refs: list[str]) -> None:
     server = Mock()
     server.chat.side_effect = [
-        answer(events=[{"sourceIds": refs, "text": "Вышла АННА."}]),
+        answer(events=[{"sourceIds": refs, "text": "Вышла АННА.", "roles": []}]),
         answer(
             events=[
-                {"sourceIds": ["S1"], "text": "Кто-то вышел."},
-                {"sourceIds": ["F1"], "text": "Анна вышла."},
-                {"sourceIds": ["S2"], "text": "Упоминалась «Анна»."},
+                {"sourceIds": ["S1"], "text": "Кто-то вышел.", "roles": []},
+                {"sourceIds": ["F1"], "text": "Анна вышла.", "roles": []},
+                {"sourceIds": ["S2"], "text": "Упоминалась «Анна».", "roles": []},
             ]
         ),
     ]
@@ -279,13 +305,13 @@ def test_literal_name_boundaries_and_last_retry() -> None:
         ],
     }
     server.chat.return_value = answer(
-        events=[{"sourceIds": ["S1"], "text": "Лиза и Али ушли к Джо К."}]
+        events=[{"sourceIds": ["S1"], "text": "Лиза и Али ушли к Джо К.", "roles": []}]
     )
     events: list[StoryEvent] = []
     visual_story._analyse(server, Event(), batch, events, annotations)
     assert server.chat.call_count == len(events) == 1
     server.chat.return_value = answer(
-        events=[{"sourceIds": ["S1"], "text": "Ушёл Дж. К."}]
+        events=[{"sourceIds": ["S1"], "text": "Ушёл Дж. К.", "roles": []}]
     )
     with pytest.raises(ServerError, match=r"00:00:00\.080"):
         visual_story._analyse(server, Event(), batch, events, annotations)
@@ -306,17 +332,21 @@ def test_mixed_errors_split_then_hide_only_prompt_names() -> None:
         9: [{"id": "P002", "name": "Мария", "box": [0, 0, 0.2, 0.2]}],
     }
     server = Mock()
-    leak = answer(events=[{"sourceIds": ["S1"], "text": "Анна вернётся."}])
+    leak = answer(events=[{"sourceIds": ["S1"], "text": "Анна вернётся.", "roles": []}])
     server.chat.side_effect = [
         _leak(),
         leak,
-        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+        answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла.", "roles": []}]),
         leak,
         _leak(),
         answer(
             events=[
-                {"sourceIds": ["F1"], "text": "Женщина закрыла дверь."},
-                {"sourceIds": ["S1"], "text": "Прозвучало обещание вернуться."},
+                {"sourceIds": ["F1"], "text": "Женщина закрыла дверь.", "roles": []},
+                {
+                    "sourceIds": ["S1"],
+                    "text": "Прозвучало обещание вернуться.",
+                    "roles": [],
+                },
             ]
         ),
     ]
@@ -359,15 +389,17 @@ def test_mixed_errors_split_then_hide_only_prompt_names() -> None:
     [
         (_leak(), "метку рамки"),
         (
-            answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла."}]),
+            answer(events=[{"sourceIds": ["F1"], "text": "Анна вошла.", "roles": []}]),
             "имя персонажа",
         ),
         (
-            answer(events=[{"sourceIds": ["S1"], "text": "Мария вернётся."}]),
+            answer(
+                events=[{"sourceIds": ["S1"], "text": "Мария вернётся.", "roles": []}]
+            ),
             "имя персонажа",
         ),
         (
-            answer(events=[{"sourceIds": ["F2"], "text": "Она вошла."}]),
+            answer(events=[{"sourceIds": ["F2"], "text": "Она вошла.", "roles": []}]),
             "неверные источники",
         ),
         (answer(events=[]), "не вернула корректное описание"),
@@ -460,7 +492,7 @@ def test_cancel_on_repeated_label_prevents_split() -> None:
 def test_split_rebuilds_local_frame_numbers_and_names() -> None:
     server = Mock()
     server.chat.return_value = answer(
-        events=[{"sourceIds": ["F1"], "text": "Он вошёл."}]
+        events=[{"sourceIds": ["F1"], "text": "Он вошёл.", "roles": []}]
     )
     batch = StoryBatch((_frame(1), _frame(2)), (), 0, 120)
     annotations: characters.Annotations = {
@@ -522,7 +554,7 @@ def test_literal_v2_in_event_and_draft(with_map: bool, ref: str) -> None:
         else None
     )
     text = "На табличке видна надпись «V2»." if ref == "F1" else "Упоминалась V2."
-    scene = answer(events=[{"sourceIds": [ref], "text": text}])
+    scene = answer(events=[{"sourceIds": [ref], "text": text, "roles": []}])
     draft = answer(lines=[{"eventIds": ["e1"], "text": text}])
     with (
         patch.object(
@@ -540,7 +572,7 @@ def test_literal_v2_in_event_and_draft(with_map: bool, ref: str) -> None:
         if with_map:
             leak = "V2 сообщил о поездке."
             chat.side_effect = [
-                answer(events=[{"sourceIds": [ref], "text": leak}]),
+                answer(events=[{"sourceIds": [ref], "text": leak, "roles": []}]),
                 scene,
                 answer(lines=[{"eventIds": ["e1"], "text": leak}]),
             ]
@@ -578,13 +610,23 @@ def test_speaker_hints_rebind_on_split(overflow: str) -> None:
         },
     )
     server = Mock()
-    first = answer(events=[{"sourceIds": ["S1"], "text": "Возможно, Илья попрощался."}])
+    first = answer(
+        events=[
+            {"sourceIds": ["S1"], "text": "Возможно, Илья попрощался.", "roles": []}
+        ]
+    )
     server.chat.side_effect = [
         *([ContextOverflow("лимит")] if overflow == "server" else []),
         first,
         first,  # имя предыдущей S1 не подтверждает новую S1
         answer(
-            events=[{"sourceIds": ["S1"], "text": "Возможно, Егор обещал вернуться."}]
+            events=[
+                {
+                    "sourceIds": ["S1"],
+                    "text": "Возможно, Егор обещал вернуться.",
+                    "roles": [],
+                }
+            ]
         ),
     ]
     events: list[StoryEvent] = []

@@ -38,10 +38,13 @@ def visual_chat(server: Server, payload: dict[str, Any]) -> dict[str, object]:
             raise ServerError("Ошибка анализа кадра")
         if (root / "empty").exists():
             return answer(events=[])
+        extra: dict[str, object] = (
+            {"roles": []} if "faces" in json.loads(content[0]["text"]) else {}
+        )
         return answer(
             events=[
-                {"sourceIds": ["F2"], "text": "Она спрятала ключ."},
-                {"sourceIds": ["S1"], "text": "Она сообщила о находке."},
+                {"sourceIds": ["F2"], "text": "Она спрятала ключ.", **extra},
+                {"sourceIds": ["S1"], "text": "Она сообщила о находке.", **extra},
             ]
         )
     return chat(server, payload)

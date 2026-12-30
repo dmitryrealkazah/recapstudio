@@ -145,12 +145,27 @@ class SpeechSource(Segment, Speaker):
     frameIds: list[str]
 
 
+class Participant(TypedDict):
+    sourceId: str
+    basis: Literal["direct", "profile", "narrator", "unknown", "phrase", "frame"]
+    faceId: str
+    name: str
+    quote: str
+    confirmed: bool
+
+
+type EventRoles = dict[
+    Literal["speaker", "addressee", "subject", "actor"], list[Participant]
+]
+
+
 class StoryEvent(TypedDict):
     eventId: str
     segmentIds: list[str]
     frames: NotRequired[list[FrameRef]]
     characters: NotRequired[list[Character]]
     speakers: NotRequired[list[SpeechSource]]
+    roles: NotRequired[EventRoles]
     text: str
 
 

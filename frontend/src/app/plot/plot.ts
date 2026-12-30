@@ -9,6 +9,7 @@ import { Recheck } from './recheck';
 import { Insights } from './insights';
 import { timecode } from '../generation/dialogue';
 import { speechSources, SpeechSourceView } from '../generation/speech-source';
+import { EventRolesView } from '../generation/event-roles';
 
 // После публикации ID уже известен, но метрики появятся только после чтения.
 type StoryCard = StoryVariant | Pick<StoryVariant, 'storyModels' | 'narrativeId' | 'checks'>;
@@ -39,7 +40,7 @@ export class LazyDetails {
 
 @Component({
   selector: 'app-plot',
-  imports: [LazyDetails, Audit, Continuity, Recheck, Insights, SpeechSourceView],
+  imports: [LazyDetails, Audit, Continuity, Recheck, Insights, SpeechSourceView, EventRolesView],
   templateUrl: './plot.html',
   styleUrls: ['../shell/controls.css', './plot.css'],
 })

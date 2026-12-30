@@ -244,12 +244,17 @@ export type SceneAnalysis = {
 type DialogueSource = Revision & { transcriptId: string; mode?: DialogueMode; models?: DialogueModels };
 export type SpeechSource = Pick<DialogueRow,
   'segmentId' | 'startMs' | 'endMs' | 'text' | 'faceId' | 'name' | 'basis' | 'reason' | 'frameIds'>;
+export type EventRoles = Record<'speaker' | 'addressee' | 'subject' | 'actor', {
+  sourceId: string; basis: SpeechSource['basis'] | 'phrase' | 'frame';
+  faceId: string; name: string; quote: string; confirmed: boolean;
+}[]>;
 export type Dialogue = {
   dialogueId: string; transcriptId: string; mode?: DialogueMode; elapsedMs?: number; castId?: string;
   streamIndex?: number; voiceModel?: DialogueModel;
   events: {
     eventId: string; segmentIds: string[]; text: string;
     speakers?: SpeechSource[];
+    roles?: EventRoles;
     frames?: { frameId: string; timeMs: number }[];
     characters?: Character[];
   }[];

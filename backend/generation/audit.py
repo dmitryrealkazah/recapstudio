@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Literal, NotRequired, TypedDict, cast, get_args
 
 from backend.contracts.generation import Dialogue, SpeechSource, StoryEvent, Transcript
+from backend.generation.event_roles import speech_roles
 from backend.generation.visual_story import _event_time
 
 Status = Literal[
@@ -158,6 +159,7 @@ def apply(
     result["lines"] = []
     events = result["events"]
     originals = {event["eventId"]: event for event in events}
+    changed: list[StoryEvent] = []
     positions = {s["segmentId"]: i for i, s in enumerate(speech["segments"])}
     for index in sorted(accepted):
         row = rows[index]
@@ -166,6 +168,7 @@ def apply(
             target["text"] = accepted[index]
             merged = set(target["segmentIds"]).union(row["segmentIds"])
             target["segmentIds"] = sorted(merged, key=positions.__getitem__)
+            changed.append(target)
         else:
             event_id = f"audit-{index}"
             while event_id in originals:
@@ -177,12 +180,17 @@ def apply(
                     text=accepted[index],
                 )
             )
+            changed.append(events[-1])
     # @requirement REQ-CAST-006
     if story.get("mode") == "characters" and "voiceModel" in story:
         if sources is None:
             raise ValueError("Для правок нужны исходные основания речи.")
         for event in events:
             event["speakers"] = [sources[sid] for sid in event["segmentIds"]]
+    # @requirement REQ-CAST-012
+    if story.get("mode") == "characters" and any("roles" in e for e in story["events"]):
+        for event in changed:
+            event["roles"] = speech_roles(event)
     starts = {s["segmentId"]: s["startMs"] for s in speech["segments"]}
     events.sort(key=lambda event: _event_time(event, starts))
     return result

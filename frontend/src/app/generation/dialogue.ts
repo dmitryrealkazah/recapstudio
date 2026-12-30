@@ -2,6 +2,7 @@ import { Component, computed, input } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { Dialogue, Transcript } from '../../bridge';
 import { speechSources, SpeechSourceView } from './speech-source';
+import { EventRolesView } from './event-roles';
 
 export function timecode(ms: number) {
   const seconds = Math.floor(ms / 1000);
@@ -11,7 +12,7 @@ export function timecode(ms: number) {
 
 @Component({
   selector: 'app-dialogue',
-  imports: [NgTemplateOutlet, SpeechSourceView],
+  imports: [NgTemplateOutlet, SpeechSourceView, EventRolesView],
   templateUrl: './dialogue.html',
   styleUrl: './dialogue.css',
 })

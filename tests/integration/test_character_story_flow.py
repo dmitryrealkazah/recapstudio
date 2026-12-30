@@ -104,10 +104,14 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
         rename("Анна")
         scene = answer(
             events=[
-                {"text": "Дверь закрылась.", "sourceIds": ["F3"]},
-                {"text": "Анна передала мужчине ключ.", "sourceIds": ["F2", "F1"]},
-                {"text": "Анна достала ключ.", "sourceIds": ["F1"]},
-                {"text": "Кто-то обещал вернуться.", "sourceIds": ["S1"]},
+                {"text": "Дверь закрылась.", "sourceIds": ["F3"], "roles": []},
+                {
+                    "text": "Анна передала мужчине ключ.",
+                    "sourceIds": ["F2", "F1"],
+                    "roles": [{"role": "actor", "source": "F2", "value": "P001"}],
+                },
+                {"text": "Анна достала ключ.", "sourceIds": ["F1"], "roles": []},
+                {"text": "Кто-то обещал вернуться.", "sourceIds": ["S1"], "roles": []},
             ]
         )
         script = answer(
@@ -119,7 +123,9 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
             ]
         )
         ungrounded = answer(
-            events=[{"text": "Анна обещала вернуться.", "sourceIds": ["S1"]}]
+            events=[
+                {"text": "Анна обещала вернуться.", "sourceIds": ["S1"], "roles": []}
+            ]
         )
         chat.side_effect = [ungrounded, scene, script]
         ready = run(choice, "r", Event(), Mock(), os.replace)
@@ -144,6 +150,43 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
         assert alone["characters"] == [{"id": "P001", "name": "Анна"}]
         assert door["characters"] == []
         first, retry, script_call = chat.call_args_list
+        # @verifies REQ-CAST-012
+        item = first.args[0]["response_format"]["json_schema"]["schema"]["properties"][
+            "events"
+        ]["items"]
+        assert "roles" in item["required"] and "roles" not in str(script_call)
+        assert speech["roles"]["speaker"][0]["basis"] == "unknown"
+        assert action["roles"]["actor"] == [
+            {
+                "sourceId": "f50",
+                "basis": "frame",
+                "faceId": "P001",
+                "name": "Анна",
+                "quote": "",
+                "confirmed": False,
+            }
+        ]
+        assert not action["roles"]["speaker"] and not alone["roles"]["actor"]
+        assert not any(door["roles"].values())
+        raw = files.get(choice.key)
+        assert raw
+        for update in (
+            {"sourceId": "f83"},
+            {"confirmed": True},
+            {"name": "Подмена"},
+            {"faceId": "P003"},
+        ):
+            forged = json.loads(raw)
+            forged["events"][1]["roles"]["actor"][0].update(update)
+            files.put(choice.key, json.dumps(forged).encode())
+            assert read(choice) is None
+        legacy = json.loads(raw)
+        for entry in legacy["events"]:
+            del entry["roles"]
+        files.put(choice.key, json.dumps(legacy).encode())
+        assert read(choice) == legacy
+        files.put(choice.key, raw)
+        assert read(choice) == result
         system, user = first.args[0]["messages"]
         assert retry.args[0]["messages"][1] == user
         assert "Анна" not in retry.args[0]["messages"][0]["content"]
@@ -162,7 +205,9 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
         # @verifies REQ-GEN-015
         # @verifies REQ-GEN-016
         # Два сбоя на группе, затем на одиночном F1 с речью.
-        leak = answer(events=[{"text": "P001 вошла.", "sourceIds": ["F1"]}])
+        leak = answer(
+            events=[{"text": "P001 вошла.", "sourceIds": ["F1"], "roles": []}]
+        )
         failures = [ungrounded, leak, ungrounded, ungrounded]
         chat.side_effect = [*failures, ungrounded]
         rejected = run(choice, "r", Event(), Mock(), os.replace)
@@ -175,11 +220,17 @@ def test_cast_snapshot_and_other_modes(tmp_path: Path) -> None:
             *failures,
             answer(
                 events=[
-                    {"text": "Кто-то обещал вернуться.", "sourceIds": ["S1"]},
-                    {"text": "Женщина достала ключ.", "sourceIds": ["F1"]},
+                    {
+                        "text": "Кто-то обещал вернуться.",
+                        "sourceIds": ["S1"],
+                        "roles": [],
+                    },
+                    {"text": "Женщина достала ключ.", "sourceIds": ["F1"], "roles": []},
                 ]
             ),
-            answer(events=[{"text": "Дверь закрылась.", "sourceIds": ["F2"]}]),
+            answer(
+                events=[{"text": "Дверь закрылась.", "sourceIds": ["F2"], "roles": []}]
+            ),
             answer(
                 lines=[
                     {
@@ -408,9 +459,13 @@ def test_saved_speech_and_visible_action(tmp_path: Path) -> None:
     batch = StoryBatch((_frame(200),), segments, 4800, 9000)
     scene = answer(
         events=[
-            {"sourceIds": ["S1"], "text": "Мужчина обещал вернуться."},
-            {"sourceIds": ["S2", "F1"], "text": "Речь шла о позднем возвращении."},
-            {"sourceIds": ["S3"], "text": "Собеседник согласился."},
+            {"sourceIds": ["S1"], "text": "Мужчина обещал вернуться.", "roles": []},
+            {
+                "sourceIds": ["S2", "F1"],
+                "text": "Речь шла о позднем возвращении.",
+                "roles": [],
+            },
+            {"sourceIds": ["S3"], "text": "Собеседник согласился.", "roles": []},
         ]
     )
     script = answer(
@@ -429,8 +484,14 @@ def test_saved_speech_and_visible_action(tmp_path: Path) -> None:
         patch.object(Server, "chat") as chat,
     ):
         chat.side_effect = [
-            answer(events=[{"sourceIds": ["S2", "F1"], "text": "Елена ответила."}]),
-            answer(events=[{"sourceIds": ["S3"], "text": "Отец согласился."}]),
+            answer(
+                events=[
+                    {"sourceIds": ["S2", "F1"], "text": "Елена ответила.", "roles": []}
+                ]
+            ),
+            answer(
+                events=[{"sourceIds": ["S3"], "text": "Отец согласился.", "roles": []}]
+            ),
             scene,
             script,
         ]
@@ -454,6 +515,22 @@ def test_saved_speech_and_visible_action(tmp_path: Path) -> None:
         # @verifies REQ-FACT-012
         # @verifies REQ-FACT-010
         direct, profile, unknown = result["events"]
+        # @verifies REQ-CAST-012
+        assert [e["roles"]["speaker"][0]["confirmed"] for e in result["events"]] == [
+            True,
+            False,
+            False,
+        ]
+        files = Files(project)
+        original = files.get(choice.key)
+        assert original
+        forged_profile = json.loads(original)
+        altered = forged_profile["events"][1]
+        altered["speakers"][0].update(basis="direct", frameIds=["f123"])
+        altered["roles"]["speaker"][0].update(basis="direct", confirmed=True)
+        files.put(choice.key, json.dumps(forged_profile).encode())
+        assert read(choice) is None
+        files.put(choice.key, original)
         assert direct["characters"] == [] and direct["speakers"][0]["frameIds"] == [
             "f123"
         ]

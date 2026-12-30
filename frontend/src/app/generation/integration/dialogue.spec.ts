@@ -3,6 +3,36 @@ import { expect, it } from 'vitest';
 import { Dialogue, Transcript } from '../../../bridge';
 import { DialogueView } from '../dialogue';
 
+// @verifies REQ-CAST-012
+it('отделяет роли от присутствия в кадре и показывает цитату без догадки о личности', () => {
+  const fixture = TestBed.createComponent(DialogueView);
+  const base = { sourceId: 's9', faceId: '', name: '', quote: '', confirmed: false };
+  const story: Dialogue = {
+    dialogueId: 'd', transcriptId: 't', castId: 'c', mode: 'characters', lines: [],
+    events: [{ eventId: 'e', text: 'Обсуждают отъезд.', segmentIds: ['s9'],
+      frames: [{ frameId: 'f77', timeMs: 300 }], characters: [{ name: 'Ира', id: 'P002' }],
+      roles: {
+        speaker: [{ ...base, basis: 'unknown' }],
+        addressee: [{ ...base, basis: 'phrase', quote: 'Петя', name: 'Петя', faceId: 'P001' }],
+        subject: [{ ...base, basis: 'phrase', quote: 'он' }],
+        actor: [{ ...base, sourceId: 'f77', basis: 'frame', name: 'Ира', faceId: 'P002' }],
+      } }],
+  };
+  fixture.componentRef.setInput('transcript', { transcriptId: 't', segments: [
+    { segmentId: 's9', startMs: 50, endMs: 400, text: 'Петя, он уехал.' },
+  ] });
+  fixture.componentRef.setInput('story', story);
+  fixture.detectChanges();
+  const root: HTMLElement = fixture.nativeElement;
+  root.querySelector('summary')!.click();
+  const rows = root.querySelectorAll('app-event-roles div');
+  expect(rows[0].textContent).toContain('s9 · неизвестен');
+  expect(rows[1].textContent).toContain('Петя · P001');
+  expect(rows[2].textContent).toContain('«он» · личность неизвестна');
+  expect(rows[3].textContent).toContain('f77 · предположение по кадру · Ира · P002');
+  expect(root.querySelector('.characters')?.textContent).not.toContain('Петя');
+});
+
 // @verifies REQ-CAST-006
 // @verifies REQ-FACT-006
 it('связывает четыре основания по ID в строке и хронологии, не переносит голос в кадр или старую версию', () => {

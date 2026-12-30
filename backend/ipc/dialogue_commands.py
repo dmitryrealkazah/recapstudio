@@ -78,6 +78,30 @@ def original(choice: Selection) -> generation.Dialogue | None:
         or (choice.dialogue_id and choice.dialogue_id != result["dialogueId"])
     ):
         return None
+    # @requirement REQ-CAST-012
+    if any("roles" in e for e in result.get("events", [])):
+        from backend.generation.event_roles import valid
+
+        if choice.mode != "characters":
+            return None
+        speech = cast(generation.Transcript, transcript)
+        try:
+            (version, annotations), voices = store.story_sources(choice.project, speech)
+        except ValueError:
+            return None
+        if (
+            version != result.get("castId")
+            or result.get("voiceModel") != (voices.model if voices else None)
+            or result.get("streamIndex") != (speech["streamIndex"] if voices else None)
+            or not valid(
+                result,
+                {s["segmentId"]: s for s in speech["segments"]},
+                annotations,
+                voices,
+            )
+        ):
+            return None
+        return result
     if choice.mode == "characters" and (
         not result.get("castId") or result["castId"] != store.cast_id(choice.project)
     ):

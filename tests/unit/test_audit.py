@@ -4,6 +4,7 @@ import pytest
 
 from backend.contracts.generation import Dialogue, Segment, Transcript
 from backend.generation.audit import Finding, apply, gaps, validate
+from backend.generation.event_roles import speech_roles
 
 SPEECH = Transcript(
     bundleId="test",
@@ -235,6 +236,48 @@ def test_speech_correction_merges_sources_and_moves_to_first_phrase() -> None:
 def test_invalid_finding(change: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         validate([{**ROWS[0], **change}, *ROWS[1:]], STORY, SPEECH)
+
+
+# @verifies REQ-CAST-012
+# @verifies REQ-AUDIT-003
+def test_accepted_changes_reset_only_edited_roles() -> None:
+    story = deepcopy(STORY)
+    speech = deepcopy(SPEECH)
+    speech["segments"][1]["text"] = "Звонил друг."
+    for event in story["events"]:
+        event["roles"] = speech_roles(event)
+    story["events"][1]["roles"]["actor"].append(
+        {
+            "basis": "frame",
+            "faceId": "p1",
+            "name": "Анна",
+            "quote": "",
+            "sourceId": "f1",
+            "confirmed": False,
+        }
+    )
+    story["events"][0]["roles"]["subject"].append(
+        {
+            "basis": "phrase",
+            "faceId": "",
+            "name": "",
+            "quote": "друг",
+            "sourceId": "s2",
+            "confirmed": False,
+        }
+    )
+    result = apply(
+        story,
+        speech,
+        ROWS,
+        [{"index": 1, "action": "accept"}, {"index": 3, "action": "accept"}],
+        "new",
+    )
+    first, added, edited, last = result["events"]
+    assert first["roles"]["subject"][0]["quote"] == "друг"
+    assert added["roles"]["speaker"][0]["sourceId"] == "s3"
+    assert not edited["roles"]["actor"] and story["events"][1]["roles"]["actor"]
+    assert last == story["events"][2]
 
 
 # @verifies REQ-AUDIT-003

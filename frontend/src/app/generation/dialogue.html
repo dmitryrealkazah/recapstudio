@@ -13,6 +13,7 @@
         }
       </div>
     }
+    @if (event.roles; as roles) { <app-event-roles [roles]="roles" /> }
     <div class="references">
       @for (segment of event.source; track segment.segmentId) {
         <div class="phrase">
