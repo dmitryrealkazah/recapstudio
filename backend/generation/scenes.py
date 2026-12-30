@@ -8,9 +8,12 @@ from threading import Event
 from typing import Literal, TypedDict, cast
 
 from backend.contracts.generation import Dialogue, StoryEvent, Transcript
+from backend.generation import role_context
 from backend.generation.dialogue import Json, _Budget, _request_body, _Stages, _unique
 from backend.inference.local_api import StructuredOutputError, Target
 from backend.inference.server import Cancelled, ContextOverflow, Server, ServerError
+
+_input_json = role_context.encoded
 
 
 class Block(TypedDict):
@@ -211,13 +214,22 @@ def _check(stop: Event) -> None:
 def _too_broad(items: list[Json], start: int, end: int) -> bool:
     # Повторные кадры не расходуют лимит. При чрезмерном сжатии просим
     # заново разобрать меньший фрагмент, а не режем уже готовый текст.
-    return len({(i["text"], tuple(i["speech"])) for i in items[start:end]}) > 4
-
-
-def _input_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace(
-        "<", "\\u003c"
-    )
+    distinct = {
+        (
+            i["text"],
+            _input_json(
+                [
+                    {k: v for k, v in row.items() if k != "eventId"}
+                    for row in i["speech"]
+                ]
+            ),
+            _input_json([a["actor"] for a in i["actions"]]),
+        )
+        if "eventId" in i
+        else (i["text"], tuple(i["speech"]))
+        for i in items[start:end]
+    }
+    return len(distinct) > 4
 
 
 _EVIDENCE = """
@@ -291,10 +303,13 @@ def _group(
     progress: Callable[[int], None],
     limits: _Budget,
     downstream: _Budget,
+    evidence: list[list[Json]] | None = None,
 ) -> list[_Group]:
     stage = "сцены" if cards else "блоки"
     schema = _schema(cards)
     task = _RULES + (_SCENES if cards else _BLOCKS)
+    if evidence:
+        task += role_context.GUIDE + "В evidence item — номер n, 0 означает previous."
     if limits.target and not cards:
         task += (
             "\nНе объединяй в один блок больше 4 разных записей. "
@@ -308,6 +323,7 @@ def _group(
     # половину свободного контекста соседям и полям JSON.
     block_budget = (
         min(budget, downstream.input_budget("scenes", _schema(True)) - 256)
+        - (len(role_context.GUIDE.encode()) if evidence else 0)
         - max(
             len((_RULES + _BLOCKS + _BLOCK_JOIN).encode()),
             len((_RULES + _SCENES).encode()),
@@ -326,7 +342,7 @@ def _group(
         retry = False
         # Длинное событие T35 может включать речь из нескольких запросов.
         # Учитываем его в покрытии и прогрессе только после последней части.
-        remaining: list[str] | None = None
+        remaining: list[Json | str] | None = None
         part = 0
         continuation = False
         while True:
@@ -350,13 +366,48 @@ def _group(
                     system += "\nЭто начало речи события, далее будут другие части."
             if retry:
                 system += " Исправь формат. Одна группа с end=1. Без технических меток."
-            user = _input_json(
-                {
-                    "previous": previous,
-                    "tail": tail,
-                    "items": [{"n": i, **item} for i, item in enumerate(batch, 1)],
-                }
-            )
+            data: Json = {
+                "previous": previous,
+                "tail": tail,
+                "items": [{"n": i, **item} for i, item in enumerate(batch, 1)],
+            }
+            user = _input_json(data)
+            if evidence is not None:
+                free = budget - len(system.encode()) - len(user.encode())
+                context = (
+                    dict(enumerate(evidence[start : start + size], 1)) if cards else {}
+                )
+                if previous:
+                    left = result[-2].end if len(result) > 1 else 0
+                    # В блоках tail уже содержит свои опоры целиком.
+                    right = start - 1 if tail and not cards else start
+                    context[0] = [
+                        row for group in evidence[left:right] for row in group
+                    ]
+                    if continuation and remaining:
+                        context[0].extend(items[start]["speech"][: -len(remaining)])
+                chosen = role_context.sample(context, "item", free - 16)
+                if (
+                    cards
+                    and size == 1
+                    and previous
+                    and not any(r["item"] for r in chosen)
+                ):
+                    chosen = role_context.sample(
+                        {1: evidence[start]}, "item", free - 16
+                    )
+                if chosen:
+                    user = _input_json({**data, "evidence": chosen})
+                if cards and len({r["item"] for r in chosen if r["item"]}) < size:
+                    if size > 1:
+                        size //= 2
+                        continue
+                    if tail:
+                        tail = None
+                        continue
+                    raise ContextOverflow(
+                        f"Сцены: в контекст модели не помещается целая опора блока {start + 1}."
+                    )
             if len(system.encode()) + len(user.encode()) > budget:
                 if size > 1:
                     size //= 2
@@ -374,7 +425,20 @@ def _group(
                     if part > 1:
                         part //= 2
                         continue
-                    if part == 1 and len(remaining[0]) > 1:
+                    if (
+                        part == 1
+                        and isinstance(remaining[0], dict)
+                        and remaining[0]["speech"]
+                    ):
+                        # Не приписываем участникам обрывок цитаты. Сохраняем
+                        # текст события, источник и основания этой фразы.
+                        remaining = [{**remaining[0], "speech": None}, *remaining[1:]]
+                        continue
+                    if (
+                        part == 1
+                        and isinstance(remaining[0], str)
+                        and len(remaining[0]) > 1
+                    ):
                         # Лишь когда даже одна фраза не входит целиком.
                         phrase = remaining[0]
                         middle = len(phrase) // 2
@@ -388,6 +452,10 @@ def _group(
                 reply = server.chat(body)
                 _check(stop)
                 join, groups = _parse(reply, start, size, cards)
+                if evidence:
+                    for group in groups:
+                        for value in group.fields.values():
+                            role_context.check_text(value)
                 if (join and previous is None) or (continuation and not join):
                     raise ValueError
                 if not cards:
@@ -463,6 +531,8 @@ def _group(
 
 # @requirement REQ-SCN-002
 def _duplicate(first: StoryEvent, previous: StoryEvent, event: StoryEvent) -> bool:
+    if first.get("roles") != event.get("roles"):
+        return False
     if first["text"] != event["text"]:
         return False
     if event["segmentIds"] and event["segmentIds"] != first["segmentIds"]:
@@ -527,10 +597,25 @@ def generate_scenes(
 ) -> list[Scene]:
     _check(stop)
     items, ends = _sources(dialogue, transcript, stop)
+    sources = role_context.sources(dialogue, transcript)
+    ids = [e["eventId"] for e in dialogue["events"]]
+    grouped = []
+    if sources:
+        for item, start, end in zip(items, ends[:-1], ends[1:], strict=True):
+            rows = sources[ids[start]]
+            grouped.append(rows)
+            if end > start + 1:
+                item["eventIds"] = ids[start:end]
+            item["speech"] = [r for r in rows if "speech" in r]
+            item["eventId"] = rows[0]["eventId"]
+            item["actions"] = [
+                {"sourceId": r["sourceId"], "actor": r["actor"]}
+                for r in rows
+                if "action" in r and "actor" in r
+            ]
     count = len(dialogue["events"])
     progress(0, 2 * count)
     _check(stop)
-    ids = [e["eventId"] for e in dialogue["events"]]
     blocks: list[Block] = []
     scenes: list[Scene] = []
     # @requirement REQ-LLM-003
@@ -545,6 +630,7 @@ def generate_scenes(
             lambda n: progress(ends[n], 2 * count),
             grouping,
             scene_limits,
+            grouped or None,
         )
         start = 0
         summaries = []
@@ -552,6 +638,8 @@ def generate_scenes(
             text = group.fields["text"]
             blocks.append(Block(text=text, eventIds=ids[ends[start] : ends[group.end]]))
             summaries.append({"text": text, "timeMs": items[start].get("timeMs")})
+            if sources:
+                summaries[-1]["eventIds"] = blocks[-1]["eventIds"]
             start = group.end
         cards = _group(
             stages.use(scene_limits),
@@ -561,6 +649,9 @@ def generate_scenes(
             lambda n: progress(count + ends[groups[n - 1].end], 2 * count),
             scene_limits,
             scene_limits,
+            [[row for eid in b["eventIds"] for row in sources[eid]] for b in blocks]
+            if sources
+            else None,
         )
         start = 0
         for card in cards:

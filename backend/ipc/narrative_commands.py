@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from time import monotonic_ns
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from backend.cache.files import Files
 from backend.cast import store
 from backend.contracts import ipc
+from backend.contracts.generation import Transcript
 from backend.inference.local_api import targets
 from backend.ipc import local_commands, scene_commands
 from backend.project import ProjectFile
@@ -114,18 +115,31 @@ def run(
         )
 
     try:
+        from backend.generation import role_context
         from backend.generation.narrative import generate_narrative
+        from backend.generation.scenes import validate_scenes
+        from backend.generation.transcription import read_transcript_by_id
 
         project = choice.analysis.source.project
-        _, analysis = choice.analysis.check()
+        story, analysis = choice.analysis.check(with_edits=True)
         if analysis is None:
             raise ValueError("Нет разбора для пересказа")
+        # @requirement REQ-PLT-006
+        options: dict[str, Any] = {}
+        if role_context.enabled(story):
+            validate_scenes(analysis["scenes"], story)
+            speech = read_transcript_by_id(project, story["transcriptId"])
+            if speech is None:
+                raise ValueError("Расшифровка устарела или удалена")
+            options["sources"] = role_context.sources(story, cast(Transcript, speech))
+            options["edited"] = analysis["edited"]
+            options["edit_fields"] = analysis.get("editFields")
         files = Files(project)
         files.index()
         previous = files.get(choice.key)
         started = monotonic_ns()
         narrative = generate_narrative(
-            analysis["scenes"], choice.models, stop, progress
+            analysis["scenes"], choice.models, stop, progress, **options
         )
         version = uuid4().hex
         record = {
