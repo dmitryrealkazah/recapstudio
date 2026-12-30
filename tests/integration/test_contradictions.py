@@ -235,6 +235,172 @@ def test_visual_disagreement_cannot_be_accepted(missing: bool) -> None:
 
 
 # @verifies REQ-AUDIT-005
+@pytest.mark.parametrize("status", ["covered", "merged"])
+@pytest.mark.parametrize(
+    "basis", ["unknown", "profile", "role_only", "role_profile", None]
+)
+def test_unsupported_speaker_cannot_be_hidden_by_coverage(
+    status: str, basis: str | None
+) -> None:
+    transcript = speech("Когда вернётесь?")
+    original = story()
+    sources: dict[str, SpeechSource] = {}
+    event = StoryEvent(
+        eventId="e47",
+        segmentIds=["s1"],
+        text="Олег спросил Аню о возвращении."
+        if basis
+        else "Прозвучал вопрос о возвращении.",
+    )
+    if basis == "role_only":
+        original["mode"] = "characters"
+        event["roles"] = event_roles.speech_roles(event)
+        assert event["roles"]["speaker"][0]["basis"] == "unknown"
+    elif basis:
+        original["mode"] = "characters"
+        profile = basis in ("profile", "role_profile")
+        source = SpeechSource(
+            **transcript["segments"][0],
+            basis="profile" if profile else "unknown",
+            faceId="p1" if profile else "",
+            name="Олег" if profile else "",
+            reason="Нет прямой опоры",
+            frameIds=[],
+        )
+        event["speakers"] = [source]
+        if basis == "role_profile":
+            event["roles"] = event_roles.speech_roles(event)
+        else:
+            sources["s1"] = source
+    original["events"] = [event]
+    with (
+        patch.object(
+            contradictions, "story_batches", return_value=nullcontext((0, iter([])))
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(rows=[{"end": 1, "fact": event["text"], "clear": True}]),
+            answer(
+                rows=[
+                    {
+                        "n": 1,
+                        "refs": [1],
+                        "status": status,
+                        "text": "",
+                        "reason": "Есть вопрос",
+                    }
+                ]
+            ),
+        ]
+        rows = contradictions.generate(
+            Mock(), original, transcript, sources, {}, Event(), Mock()
+        )
+    assert rows[0]["status"] == ("uncertain" if basis else status)
+    assert rows[0]["eventIds"] == ["e47"] and not rows[0]["text"]
+    if basis:
+        assert "не подтверждён" in rows[0]["reason"]
+
+
+# @verifies REQ-AUDIT-005
+# @verifies REQ-CAST-012
+@pytest.mark.parametrize("name", ["Лев", ""])
+def test_visual_conflict_cannot_erase_frame_actor(name: str) -> None:
+    original = story()
+    original["mode"] = "characters"
+    event = original["events"][0]
+    event["text"] = f"{name or 'Мужчина'} переместил предмет."
+    event["roles"] = event_roles.speech_roles(event)
+    event["roles"]["actor"].append(
+        {
+            "basis": "frame",
+            "sourceId": "f5",
+            "faceId": "p1",
+            "name": name,
+            "quote": "",
+            "confirmed": False,
+        }
+    )
+    with (
+        patch.object(contradictions, "story_batches", return_value=batches()),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        connect.return_value.__enter__.return_value.chat.side_effect = [
+            observation(),
+            answer(rows=[conflict()]),
+        ]
+        rows = contradictions.generate(
+            Mock(), original, speech(), {}, {}, Event(), Mock()
+        )
+    assert rows[0]["status"] == "uncertain" and not rows[0]["text"]
+    assert "Исполнитель" in rows[0]["reason"] and rows[0]["eventIds"] == ["v"]
+    with pytest.raises(ValueError, match="нет предложения"):
+        apply(
+            original,
+            speech(),
+            rows,
+            [{"index": 0, "action": "accept"}],
+            "bad",
+            contradictions=True,
+        )
+
+
+# @verifies REQ-AUDIT-005
+@pytest.mark.parametrize("status", ["covered", "merged"])
+@pytest.mark.parametrize("support", ["adjacent", "overlap", "frame", "outside"])
+def test_nearby_event_is_not_itself_coverage(status: str, support: str) -> None:
+    transcript = speech("Я приехал.", "Я позвонил.")
+    transcript["segments"][1]["startMs"] = 3799 if support == "overlap" else 3800
+    original = story()
+    event = StoryEvent(eventId="e92", segmentIds=["s1"], text="Приехал.")
+    if support in ("frame", "outside"):
+        event["frames"] = [
+            {"frameId": "f95", "timeMs": 3800 if support == "frame" else 3799}
+        ]
+    original["events"] = [event]
+    with (
+        patch.object(
+            contradictions, "story_batches", return_value=nullcontext((0, iter([])))
+        ),
+        patch.object(dialogue, "connect") as connect,
+    ):
+        chat = connect.return_value.__enter__.return_value.chat
+        chat.side_effect = [
+            answer(
+                rows=[
+                    {"end": 1, "fact": "Приезд", "clear": True},
+                    {"end": 2, "fact": "Звонок", "clear": True},
+                ]
+            ),
+            answer(
+                rows=[
+                    {
+                        "n": i,
+                        "refs": [1],
+                        "status": status,
+                        "text": "",
+                        "reason": "Есть событие",
+                    }
+                    for i in (1, 2)
+                ]
+            ),
+        ]
+        first, second = contradictions.generate(
+            Mock(), original, transcript, {}, {}, Event(), Mock()
+        )
+    assert first["status"] == status
+    assert second["checkedIds"] == second["eventIds"] == ["e92"]
+    assert second["status"] == (
+        status if support in ("frame", "overlap") else "uncertain"
+    )
+    if second["status"] == "uncertain":
+        assert "нет опоры во время" in second["reason"]
+    rules = chat.call_args.args[0]["messages"][0]["content"]
+    assert "events.n" in rules and "не eventId" in rules and "refs=[]" in rules
+
+
+# @verifies REQ-AUDIT-005
 def test_foreign_ref_context_and_cancel() -> None:
     with (
         patch.object(contradictions, "story_batches", side_effect=lambda *_: batches()),
