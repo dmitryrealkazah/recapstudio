@@ -348,6 +348,11 @@ _PRONOUN_RETRY = """
 Не начинай ни одну часть text с «он», «она», «они», «оно» даже после союза,
 «затем» или «потом», даже если так в плане или цитате. Если исполнитель неизвестен,
 опиши само событие нейтрально, не подставляй человека. Сохрани опоры."""
+_PARTS_LAST_TRY = """
+Свяжи части запятыми и союзами в одно или два предложения. Сохрани отдельный
+sourceId у каждой части. Не придумывай исполнителя, не пиши «Неизвестный» вместо него.
+Если подлежащее не установлено, опиши само событие полным предложением,
+не оставляй обрывок с глаголом без подлежащего."""
 
 
 def _local_faces(user: str) -> str:
@@ -383,12 +388,15 @@ def _draft_prompt(
     last_try = (
         "\nОставь только главное событие одной простой фразой." if passage else ""
     )
+    with_parts = stage == "recap" and "parts" in schema["properties"]
+    if with_parts:
+        last_try = _PARTS_LAST_TRY
     budget = (
         limits.input_budget(stage, schema)
         - len((task + retry + last_try + instruction).encode())
         - 512
     )
-    if stage == "recap" and "parts" in schema["properties"]:
+    if with_parts:
         budget -= len(_PRONOUN_RETRY.encode())
         if limits.target is None:
             # У внешнего сервера стоимость enum уже включена в input_budget.
@@ -473,13 +481,12 @@ def _draft_request(
             StructuredOutputError,
         ) as exc:
             _check(stop)
-            pronoun_hint = (
-                _PRONOUN_RETRY
-                if isinstance(exc, draft_claims.AmbiguousPronoun)
+            if (
+                isinstance(exc, draft_claims.AmbiguousPronoun)
                 and stage == "recap"
                 and "parts" in schema["properties"]
-                else ""
-            )
+            ):
+                pronoun_hint = _PRONOUN_RETRY
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
             if isinstance(exc, _TooLong):
