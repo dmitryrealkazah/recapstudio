@@ -1,3 +1,4 @@
+import json
 from base64 import b64decode
 from contextlib import nullcontext
 from copy import deepcopy
@@ -10,11 +11,12 @@ import numpy as np
 import pytest
 
 from backend.generation import draft_claims, recheck_frames
-from backend.generation.dialogue import Json
+from backend.generation.dialogue import Json, _Budget
 from backend.generation.fact_draft import generate_draft, validate_draft
 from backend.generation.fact_roles import Sources
+from backend.generation.narrative import draft_passage
 from backend.generation.story_memory import assemble
-from backend.inference.server import Cancelled, ServerError
+from backend.inference.server import Cancelled, ContextOverflow, ServerError
 from backend.project import Draft, create_project
 from tests.fixtures.vertical import ffmpeg
 from tests.integration.test_draft_selection_flow import _series, respond
@@ -119,6 +121,107 @@ def test_pronoun_needs_same_actor_without_catalogue(left: str, right: str) -> No
             draft_claims.assemble(parts, options, None)["claims"][1]["sourceId"]
             == "fact2"
         )
+
+
+# @verifies REQ-GEN-011
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("case", ["unknown", "inside", "reject"])
+def test_rewrite_ambiguous_pronoun_with_same_supports(case: str) -> None:
+    _, _, memory, _ = _series(2)
+    inside = case == "inside"
+    quote = "Он снова пришёл в библиотеку."
+    memory["facts"][0]["text"] = "Олег ушёл."
+    memory["facts"][1]["text"] = quote
+    memory["facts"][0]["roles"].update(actor="Олег", action="ушёл")
+    memory["facts"][1]["roles"].update(actor="Антон" if inside else "", action="пришёл")
+    options = draft_claims.Sources(memory).at(
+        {
+            "selectedQuestionIds": [],
+            "selectedActionIds": [],
+            "selectedFactIds": ["fact1", "fact2"],
+            "throughMs": 180,
+        },
+        {"e1", "e2"},
+    )
+    first = {"sourceId": "fact1", "text": "Олег ушёл."}
+    previous = draft_claims.assemble([first], options, None)["claims"][0]
+    if not inside:
+        del options["fact1"]
+    data: Json = {
+        "memoryId": "memory-test",
+        "selectedFactIds": list(options),
+        "supports": [draft_claims.support(row) for row in options.values()],
+        "plan": quote,
+        "speech": [{"segmentId": "s1", "text": quote}],
+        "facts": memory["facts"] if inside else memory["facts"][1:],
+        "names": [],
+        "previous": None if inside else first["text"],
+    }
+    fixed = (
+        "Антон снова пришёл в библиотеку."
+        if inside
+        else "Снова состоялся визит в библиотеку."
+    )
+    requests: list[Json] = []
+
+    def chat(body: Json) -> Json:
+        _, payload = _request(body)
+        assert payload == {**data, "previous": None if requests else data["previous"]}
+        system = body["messages"][0]["content"]
+        assert ("Не начинай ни одну часть" in system) == bool(requests)
+        requests.append(body)
+        text = "А затем он снова пришёл в библиотеку." if inside else quote
+        if len(requests) > 1 and case != "reject":
+            text = fixed
+        parts = [first] if inside else []
+        return _reply({"parts": [*parts, {"sourceId": "fact2", "text": text}]})
+
+    def run(limits: _Budget) -> Json:
+        return draft_passage(
+            Mock(chat=chat),
+            Event(),
+            "recap",
+            limits,
+            data,
+            options,
+            None if inside else previous,
+        )
+
+    if case == "reject":
+        with pytest.raises(ServerError) as error:
+            run(_Budget())
+        assert isinstance(error.value.__cause__, draft_claims.AmbiguousPronoun)
+        assert len(requests) == 3
+        last = requests[-1]
+        size = sum(len(m["content"].encode()) for m in last["messages"])
+        size += len(json.dumps(last["response_format"]).encode()) + 512
+        limits = Mock(target=None)
+        limits.input_budget.return_value = size - 1
+        with pytest.raises(ContextOverflow):
+            run(limits)
+        assert len(requests) == 3
+        return
+    result = run(_Budget())
+    assert len(requests) == 2
+    assert result["claims"][-1]["text"] == fixed
+    assert [draft_claims.support(c) for c in result["claims"]] == data["supports"]
+    draft_claims.validate(result, options, None if inside else previous)
+
+
+# @verifies REQ-PLT-002
+def test_legacy_recap_retry_keeps_text_contract() -> None:
+    server = Mock()
+    server.chat.side_effect = [
+        _reply({"text": "Без точки"}),
+        _reply({"text": "Стемнело."}),
+    ]
+    result = draft_passage(
+        server, Event(), "recap", _Budget(), {"memoryId": "memory-test"}
+    )
+    assert result == {"text": "Стемнело."}
+    assert server.chat.call_count == 2
+    for call in server.chat.call_args_list:
+        assert "Не начинай ни одну часть" not in call.args[0]["messages"][0]["content"]
 
 
 # @verifies REQ-PLT-006
@@ -333,6 +436,7 @@ def test_model_cannot_override_visual_source(bad: Json) -> None:
         stage, data = _request(body)
         if stage == "recap" and data["actionIds"]:
             attempts += 1
+            assert "Не начинай ни одну часть" not in body["messages"][0]["content"]
             return _reply(
                 {"parts": [{"sourceId": "action:v1", "text": "Подложили ключ.", **bad}]}
             )

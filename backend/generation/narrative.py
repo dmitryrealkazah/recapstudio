@@ -344,6 +344,10 @@ _REWRITE = """
 Напиши заново, кратко и без пояснений. Обозначения с # лишь различают участников,
 это не имена. Не упоминай их даже в скобках. Проверь состав и число строк ответа.
 """
+_PRONOUN_RETRY = """
+Не начинай ни одну часть text с «он», «она», «они», «оно» даже после союза,
+«затем» или «потом», даже если так в плане или цитате. Если исполнитель неизвестен,
+опиши само событие нейтрально, не подставляй человека. Сохрани опоры."""
 
 
 def _local_faces(user: str) -> str:
@@ -384,9 +388,11 @@ def _draft_prompt(
         - len((task + retry + last_try + instruction).encode())
         - 512
     )
-    if stage == "recap" and "parts" in schema["properties"] and limits.target is None:
-        # У внешнего сервера стоимость enum уже включена в input_budget.
-        budget -= len(json.dumps(_response_format(stage, schema)).encode())
+    if stage == "recap" and "parts" in schema["properties"]:
+        budget -= len(_PRONOUN_RETRY.encode())
+        if limits.target is None:
+            # У внешнего сервера стоимость enum уже включена в input_budget.
+            budget -= len(json.dumps(_response_format(stage, schema)).encode())
     return budget, task, retry, last_try
 
 
@@ -410,6 +416,7 @@ def _draft_request(
     passage = stage in ("plan", "recap")
     user = render(budget)
     hide_faces = stage in ("sceneText", "threadText")
+    pronoun_hint = ""
     for attempt in range(3 if passage else 2):
         _check(stop)
         if attempt and passage:
@@ -422,7 +429,10 @@ def _draft_request(
             raise ContextOverflow("Свидетельства не помещаются в контекст пересказа.")
         try:
             system = (
-                task + (retry if attempt else "") + (last_try if attempt == 2 else "")
+                task
+                + (retry if attempt else "")
+                + pronoun_hint
+                + (last_try if attempt == 2 else "")
             )
             reply = server.chat(
                 _request_body(system + instruction, user, stage, schema)
@@ -463,6 +473,13 @@ def _draft_request(
             StructuredOutputError,
         ) as exc:
             _check(stop)
+            pronoun_hint = (
+                _PRONOUN_RETRY
+                if isinstance(exc, draft_claims.AmbiguousPronoun)
+                and stage == "recap"
+                and "parts" in schema["properties"]
+                else ""
+            )
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
             if isinstance(exc, _TooLong):
