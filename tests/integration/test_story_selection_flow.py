@@ -1040,7 +1040,8 @@ def _cycle(a: str, b: str | None = None) -> Json:
 @pytest.mark.parametrize("cycle", [False, True])
 def test_split_pages_and_bridges_cover_each_pair_once(cycle: bool) -> None:
     story, speech, memory = _episode()
-    speech["segments"][1]["text"] = "Пауза."
+    # Самостоятельный разбор T136, без запуска варианта с картой правок.
+    speech["segments"].pop()
     memory = assemble(
         VERSION,
         story,
@@ -1103,7 +1104,6 @@ def test_split_pages_and_bridges_cover_each_pair_once(cycle: bool) -> None:
         Mock(chat=respond),
         Event(),
         _Budget({**_TARGET, "context": 12288}) if cycle else LIMITS,
-        changes={},
     )
     assert result and singles == ids
     assert [r["id"] for r in result["choices"]] == ids

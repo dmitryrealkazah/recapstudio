@@ -7,6 +7,7 @@ from itertools import combinations
 from threading import Event
 
 from backend.contracts.generation import Dialogue, Transcript
+from backend.generation import selection_links
 from backend.generation.dialogue import Json, _Budget, _check
 from backend.generation.narrative import _draft_request, _russian, _SelectionViolation
 from backend.generation.scenes import _input_json, _object
@@ -567,36 +568,10 @@ def _variants(field: Json, variants: list[Json]) -> None:
 
 # @requirement REQ-PLT-001
 # @requirement REQ-PLT-004
-def _page_schema(
-    left: list[Json], right: list[Json], goal: Json, evidence: _Evidence | None = None
-) -> Json:
-    """Ограничение грамматики уменьшает число повторов; ответ всё равно проверяем."""
-    schema = deepcopy(_SCHEMA)
-    fields = schema["properties"]
+def _link_groups(
+    left: list[Json], right: list[Json], starts: list[Json], proofs: _Evidence
+) -> selection_links.Groups:
     ends = right or left
-    proofs = evidence or _Evidence(left + right)
-    # У исхода цитируют конец. Выбор и зависимость требуют цитаты самого начала.
-    starts = [r for r in left if _can_start(r)]
-    quotable = [r for r in starts if proofs.full[r["id"]]]
-    if right or not quotable:
-        fields["choices"]["maxItems"] = 0
-    else:
-        fields["choices"]["maxItems"] = len(quotable)
-        choices = fields["choices"]["items"]["properties"]
-        choices["id"] = _enum([k for r in quotable for k in proofs.full[r["id"]]])
-        # Непересекающиеся ветки: важное (для цели может быть и обязательным)
-        # либо только обязательное. Не дублируем enum ключей для третьего случая.
-        choices["important"]["enum"] = [True]
-        if goal:
-            required_only = {
-                **choices,
-                "important": {"type": "boolean", "enum": [False]},
-                "required": {"type": "boolean", "enum": [True]},
-            }
-            _variants(fields["choices"], [_object(choices), _object(required_only)])
-        else:
-            choices["required"]["enum"] = [False]
-
     # Одинаковые множества допустимых начал (особенно на мостах) задаём
     # один раз. Независимые enum иначе разрешили бы обратные и петлевые связи.
     groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
@@ -638,6 +613,35 @@ def _page_schema(
             if origins:
                 add("cause", origins, [proofs.key(rid, sid, q)])
 
+    return groups
+
+
+def _page_schema(
+    left: list[Json], right: list[Json], goal: Json, evidence: _Evidence | None = None
+) -> Json:
+    """Грамматика отдельного разбора значимости T136."""
+    schema = deepcopy(_SCHEMA)
+    fields = schema["properties"]
+    proofs = evidence or _Evidence(left + right)
+    starts = [r for r in left if _can_start(r)]
+    quotable = [r for r in starts if proofs.full[r["id"]]]
+    if right or not quotable:
+        fields["choices"]["maxItems"] = 0
+    else:
+        fields["choices"]["maxItems"] = len(quotable)
+        choices = fields["choices"]["items"]["properties"]
+        choices["id"] = _enum([k for r in quotable for k in proofs.full[r["id"]]])
+        choices["important"]["enum"] = [True]
+        if goal:
+            required_only = {
+                **choices,
+                "important": {"type": "boolean", "enum": [False]},
+                "required": {"type": "boolean", "enum": [True]},
+            }
+            _variants(fields["choices"], [_object(choices), _object(required_only)])
+        else:
+            choices["required"]["enum"] = [False]
+    groups = _link_groups(left, right, starts, proofs)
     outcomes = []
     dependencies = []
     for (kind, keys), targets in groups.items():
@@ -772,16 +776,17 @@ def _extract(
     items: list[Json],
     goal: Json,
     index: Json,
-    changes: dict[str, Json],
+    changes: dict[str, Json] | None,
     progress: Callable[[int, int], None] | None,
 ) -> Json:
     result: Json = {name: [] for name in _FIELDS}
+    edits_by_id = changes or {}
 
     def page_changes(rows: list[Json]) -> list[Json]:
         # Не повторяем полные правки длинной сцены у каждой её фразы.
         mapped: dict[int, Json] = {}
         for row in rows:
-            for scene in changes.get(row["id"], {}).get("scenes", []):
+            for scene in edits_by_id.get(row["id"], {}).get("scenes", []):
                 mapped.setdefault(scene["scene"], {**scene, "ids": []})["ids"].append(
                     row["id"]
                 )
@@ -796,6 +801,33 @@ def _extract(
         if right or len(left) <= 32 * limits.scale:
             try:
                 evidence = _Evidence(left + right)
+                data: Json = {
+                    "goal": goal,
+                    "left": left,
+                    "right": right,
+                    "names": names_for(index, _people(left + right)),
+                    "changes": page_changes(left + right),
+                }
+                if not right and "wordBudget" in goal:
+                    data["pageShare"] = [len(left), len(items)]
+                # Вариант T137 всегда передаёт карту правок, даже пустую.
+                if changes is not None:
+                    starts = [r for r in left if _can_start(r)]
+                    page = selection_links.select(
+                        server,
+                        stop,
+                        limits,
+                        data,
+                        _link_groups(left, right, starts, evidence),
+                        evidence,
+                        starts,
+                        lambda answer: _validate(
+                            answer, left, right, goal, opened=evidence.opened
+                        ),
+                    )
+                    for name in result:
+                        result[name].extend(page[name])
+                    return
                 schema = _page_schema(left, right, goal, evidence)
                 allowed = _allowed(schema)
                 if right and not allowed:
@@ -825,18 +857,9 @@ def _extract(
                     schema,
                     lambda _: _input_json(
                         {
-                            "goal": goal,
+                            **data,
                             "allowed": allowed,
                             "evidence": evidence.hints,
-                            **(
-                                {"pageShare": [len(left), len(items)]}
-                                if not right and "wordBudget" in goal
-                                else {}
-                            ),
-                            "left": left,
-                            "right": right,
-                            "names": names_for(index, _people(left + right)),
-                            "changes": page_changes(left + right),
                         }
                     ),
                     validate,
@@ -876,7 +899,7 @@ def _extract(
     for row in items:
         # ID повторяется в перечислениях схемы и, возможно, в карте правок.
         size = len(_input_json(row).encode()) + 3 * (len(row["id"].encode()) + 4)
-        edits = changes.get(row["id"], {}).get("scenes", [])
+        edits = edits_by_id.get(row["id"], {}).get("scenes", [])
         extra = sum(
             len(_input_json(s).encode()) for s in edits if s["scene"] not in seen
         )
@@ -1020,9 +1043,7 @@ def prepare_selection(
             if (r["kind"] != "mixed" or any(r["visualNote"].values()))
             and (r["kind"] != "phrase" or "вопрос" in str(r["sources"]).casefold())
         ]
-    data = _extract(
-        server, stop, limits, candidates, goal, index, changes or {}, progress
-    )
+    data = _extract(server, stop, limits, candidates, goal, index, changes, progress)
     data["originalOutcomes"] = deepcopy(data["outcomes"])
     _resolve(data, items, set(include), set(exclude))
     _check(stop)

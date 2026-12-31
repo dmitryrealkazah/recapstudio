@@ -31,14 +31,15 @@ from tests.integration.test_fact_review_flow import _TARGET, _reply
 from tests.integration.test_fact_roles_flow import _claim
 from tests.integration.test_facts_flow import _fact, _sources
 from tests.integration.test_facts_flow import _reply as facts_reply
-from tests.integration.test_story_selection_flow import EMPTY, _episode
+from tests.integration.test_selection_links_flow import selection_response
 from tests.integration.test_story_selection_flow import _answer as selection_reply
+from tests.integration.test_story_selection_flow import _episode
 
 
 def respond(body: Json) -> Json:
     stage, data = _request(body)
-    if stage == "storySelection":
-        return _reply(selection_reply())
+    if stage in ("storySelection", "selectionCheck"):
+        return _reply(selection_response(stage, data, selection_reply()))
     if stage in ("plan", "recap"):
         if data["selectedQuestionIds"]:
             return _reply(passage(data, "Отправитель неизвестен."))
@@ -612,9 +613,12 @@ def test_impossible_before_prose(goal: Json, message: str) -> None:
         pytest.raises(ValueError, match=message),
     ):
         generate_draft(*_episode(), {}, Event(), Mock(), VERSION, goal=goal)
-    assert all(
-        _request(c.args[0])[0] == "storySelection" for c in server.chat.call_args_list
-    )
+    stages = [_request(c.args[0])[0] for c in server.chat.call_args_list]
+    if message == "Чужие":
+        assert not stages
+    else:
+        assert len(stages) >= 2 and stages[-1] == "selectionCheck"
+        assert all(stage == "storySelection" for stage in stages[:-1])
 
 
 # @verifies REQ-FACT-008
@@ -623,7 +627,9 @@ def test_empty_refusal_wrong_reply_and_stop() -> None:
     stop = Event()
     server = Mock()
     with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
-        server.chat.return_value = _reply(EMPTY)
+        server.chat.side_effect = lambda body: _reply(
+            selection_response(*_request(body))
+        )
         with pytest.raises(ValueError, match="Пустой отбор"):
             generate_draft(
                 *episode,
@@ -633,6 +639,7 @@ def test_empty_refusal_wrong_reply_and_stop() -> None:
                 VERSION,
                 goal={"excludeIds": ["fact1", *[f"action:v{n}" for n in range(1, 5)]]},
             )
+        server.chat.side_effect = None
         server.chat.return_value = _reply({})
         with pytest.raises(ServerError, match="неверный ответ"):
             generate_draft(*episode, {}, stop, Mock(), VERSION)
@@ -645,9 +652,9 @@ def test_empty_refusal_wrong_reply_and_stop() -> None:
         with pytest.raises(ServerError, match="отказалась"):
             generate_draft(*episode, {}, stop, Mock(), VERSION)
 
-        def cancel(_: Json) -> Json:
+        def cancel(body: Json) -> Json:
             stop.set()
-            return _reply(EMPTY)
+            return _reply(selection_response(*_request(body)))
 
         server.chat.side_effect = cancel
         with pytest.raises(Cancelled):

@@ -28,7 +28,9 @@ def passage(data: Json, text: str) -> Json:
 
 def _answer(name: str, data: Json) -> Json:
     if name == "storySelection":
-        return {"choices": [], "dependencies": [], "outcomes": []}
+        return dict.fromkeys(data["slots"], "none")
+    if name == "selectionCheck":
+        return dict.fromkeys(data["pairs"], "none")
     if name == "blocks":
         count = len(data["items"])
         return {"ends": [*range(4, count, 4), count]}
