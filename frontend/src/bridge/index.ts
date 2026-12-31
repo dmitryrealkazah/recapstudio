@@ -183,16 +183,33 @@ export type ReviewRow = {
   status: 'confirmed' | 'uncertain' | 'conflict' | 'missing';
   factIds: string[]; segmentIds: string[]; eventIds: string[]; sceneIds: number[];
 };
+export type DraftGoal = {
+  theme?: string; minutes?: number; wordsPerMinute?: number; includeIds?: string[]; excludeIds?: string[];
+};
 export type InsightSummary = InsightInputs & {
+  draftGoal?: DraftGoal; draftAnalysisId?: string; selectionVersion?: number;
   voiceModel?: 'wespeaker' | 'profiles' | DialogueModel;
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft' | 'verification' | 'correction'; elapsedMs: number;
   reportId?: string; claimId?: string; verificationId?: string; visual?: boolean;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
-type DraftSources = { memoryId: string; throughMs: number; factIds: string[] };
+type DraftSources = {
+  memoryId: string; throughMs: number; factIds: string[]; actionIds: string[]; questionIds: string[];
+  selectedFactIds: string[]; selectedActionIds: string[]; selectedQuestionIds: string[];
+};
 type DraftPoint = Fragment & Partial<DraftSources> & { blockIds?: number[] };
 type Draft = {
   kind: 'draft'; facts?: Fact[]; storyDigest?: string;
+  analysisId?: string;
+  selection?: {
+    memoryId: string; storyDigest: string; options: DraftGoal; wordBudget: number | null; sourceWords: number;
+    selectedIds: string[]; mandatoryIds: string[]; importantIds: string[];
+    later: Record<string, number>; questions: Record<string, number>;
+    decisions: {id: string; selected: boolean; reason: string}[];
+    choices: {id: string; reason: string; quote: string}[];
+    dependencies: {fromId: string; toId: string; kind: 'cause' | 'requires'; reason: string}[];
+    outcomes: {startId: string; endId: string; status: 'shown' | 'open' | 'unknown'; reason: string}[];
+  };
   scenes: (Omit<Scene, 'blocks'> & Partial<DraftSources> & {
     blocks: (Scene['blocks'][number] & Partial<DraftSources>)[];
   })[];
@@ -212,7 +229,7 @@ type Verification = {
 export type Insight = InsightSummary & (
   | { kind: 'speakers'; voiceModel?: 'wespeaker' | 'profiles'; speakers: SpeakerRow[] }
   | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
-  | { kind: 'facts'; facts: Fact[] }
+  | { kind: 'facts'; facts: Fact[]; story?: {actions: {id: string; eventId: string; text: string; frameIds: string[]}[]} }
   | { kind: 'review'; rows: ReviewRow[] }
   | (Verification & { kind: 'verification'; visual: boolean })
   | (Verification & { kind: 'correction'; originalId: string; verificationId: string; recap: Fragment[] })
@@ -343,7 +360,7 @@ export type Operations = {
     { target?: Target; detail?: boolean }, Attempt];
   insights: [RecheckKey, { items: InsightSummary[] }];
   insight: [RecheckKey & { insightId: string }, { result: Insight | null }];
-  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'voiceModel' |
+  generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'draftGoal' | 'voiceModel' |
     'reportId' | 'claimId' | 'verificationId' | 'visual'> & { target?: Target; accept?: true }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];

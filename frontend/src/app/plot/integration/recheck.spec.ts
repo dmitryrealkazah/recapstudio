@@ -740,6 +740,100 @@ it('показывает фразы абзаца и не подменяет ве
 });
 
 // @verifies REQ-FACT-008
+// @verifies REQ-GEN-008
+it('передаёт цель и запреты, показывает выбор на трёх уровнях и отклоняет подмену пункта', async () => {
+  const { click, field, calls, reply, settle, change, emit } = await setup(true);
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], { items: [facts] });
+  await settle();
+  change('.memory', 'memory');
+  change('.theme', 'Сомнения');
+  change('.minutes', '11');
+  change('.speed', '90');
+  await click('.draft');
+  expect(field('app-insights [role=alert]').textContent).toContain('1–10 минут');
+  change('.minutes', '1');
+  change('.include', 'f');
+  change('.exclude', 'f');
+  await click('.draft');
+  expect(calls('generateInsight')).toHaveLength(0);
+  change('.exclude', 'action:e1');
+  await click('.draft');
+  const draftGoal = {theme: 'Сомнения', minutes: 1, wordsPerMinute: 90, includeIds: ['f'], excludeIds: ['action:e1']};
+  const options = { kind: 'draft', memoryId: 'memory', modelsForDraft: { blocks: text, recap: text }, draftGoal };
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, ...options, analysisId: 'v', sceneModels: { blocks: text } });
+  emit({ ...insight, event: 'insightReady', insightId: 'selected' });
+  await settle();
+  const common = {memoryId: 'memory', questionIds: [], selectedQuestionIds: [], selectedActionIds: []};
+  const first = {...common, actionIds: ['action:e1'], selectedFactIds: [], factIds: [], throughMs: 1200};
+  const second = {...common, actionIds: [], selectedFactIds: ['f'], factIds: ['f'], throughMs: 2400};
+  const point = {...second, blockIds: [2], sceneIds: [2], text: 'Ира сомневалась.'};
+  const result = {...options, insightId: 'selected', elapsedMs: 42, analysisId: 'v', draftAnalysisId: 'v',
+    selectionVersion: 1, storyDigest: 'digest', facts: memory.facts, target: null,
+    selection: {memoryId: 'memory', storyDigest: 'digest', options: draftGoal, wordBudget: 90, sourceWords: 4,
+      selectedIds: ['f'], mandatoryIds: ['f'], importantIds: ['f'], later: {}, questions: {},
+      choices: [], outcomes: [], dependencies: [], decisions: [{id: 'action:e1', selected: false, reason: 'Исключено автором'},
+        {id: 'f', selected: true, reason: 'Включено автором'}]},
+    scenes: [first, second].map((s, i) => ({...analysis.scenes[i], ...s, blocks: [{...analysis.scenes[i].blocks[0], ...s}]})),
+    threads: [{...point, title: 'Встреча'}], links: [], plan: [point], recap: [point]};
+  reply(calls('insight')[0], {result});
+  await settle();
+  expect(field('.decisions').textContent).toContain('Исключено автором');
+  expect(field('app-insights').textContent?.match(/Выбрано: f/g)).toHaveLength(4);
+  await click('[data-kind=draft]');
+  reply(calls('insight')[1], {result: {...result, plan: [{...point, selectedActionIds: ['action:e1']}]}});
+  await settle();
+  expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+});
+
+// @verifies REQ-SCN-004
+// @verifies REQ-PLT-006
+it('позднее раскрытие после разделения сцены сохраняет исходную сцену пункта', async () => {
+  const { click, field, calls, reply, settle } = await setup(true, [], [
+    { eventId: 'e1', text: 'Речь.', segmentIds: ['s'] },
+    { eventId: 'e2', text: 'Дверь.', segmentIds: [], frames: [{ frameId: 'b', timeMs: 2500 }] },
+  ]);
+  const draft = {kind: 'draft', insightId: 'late', memoryId: 'memory', target: null, elapsedMs: 10,
+    draftAnalysisId: 'v', selectionVersion: 1};
+  const common = {memoryId: 'memory', questionIds: [], selectedQuestionIds: [], selectedActionIds: []};
+  const first = {...common, actionIds: [], factIds: ['f'], selectedFactIds: [], throughMs: 2400};
+  const second = {...common, actionIds: ['action:e2'], factIds: [], selectedFactIds: [], throughMs: 2500};
+  const late = {...first, selectedFactIds: ['f'], throughMs: 2600};
+  const point = {...late, sceneIds: [1], blockIds: [3], text: 'Ира сомневалась.'};
+  const result = {...draft, analysisId: 'v', storyDigest: 'digest',
+    facts: [{...memory.facts[0], eventIds: ['e1']}],
+    selection: {memoryId: 'memory', storyDigest: 'digest', options: {}, wordBudget: null, sourceWords: 4,
+      selectedIds: ['f'], mandatoryIds: ['f'], importantIds: ['f'], later: {f: 2600}, questions: {},
+      choices: [], outcomes: [], dependencies: [], decisions: []},
+    scenes: [
+      {...analysis.scenes[0], ...late, blocks: [{...first, text: 'Речь.', eventIds: ['e1']}]},
+      {...analysis.scenes[1], ...second, throughMs: 2600, blocks: [
+        {...second, text: 'Дверь.', eventIds: ['e2']}, {...late, text: 'Сомнения.', eventIds: []}]},
+    ],
+    threads: [{...late, title: 'Встреча', text: 'Встреча.', sceneIds: [1]},
+      {...second, throughMs: 2600, title: 'Дверь', text: 'Дверь.', sceneIds: [2]}],
+    links: [], plan: [point], recap: [point]};
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], {items: [facts, draft]});
+  await settle();
+  await click('[data-kind=draft]');
+  reply(calls('insight')[0], {result});
+  await settle();
+  expect(field('app-insights').textContent).toContain('Ира сомневалась. Сцены: 1');
+  for (const key of ['scenes', 'threads'] as const) {
+    await click('[data-kind=draft]');
+    const changed = result[key].map((row, i) => ({...row, selectedFactIds: i ? ['f'] : []}));
+    reply(calls('insight').at(-1)!, {result: {...result, [key]: changed}});
+    await settle();
+    expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+  }
+  await click('[data-kind=draft]');
+  reply(calls('insight').at(-1)!, {result: {...result, plan: [{...point, sceneIds: [2]}]}});
+  await settle();
+  expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+});
+
+// @verifies REQ-FACT-008
 it('отдельный вариант не меняет сцены; отмена и запоздалое чтение не подменяют результат', async () => {
   const { click, field, calls, reply, settle, emit, root } = await setup(true);
   await click('app-insights .toggle');
@@ -750,7 +844,7 @@ it('отдельный вариант не меняет сцены; отмена
   await settle();
   await click('.draft');
   const options = { kind: 'draft', memoryId: 'memory', modelsForDraft: { blocks: text, recap: text } };
-  expect(calls('generateInsight')[0].params).toEqual({ ...key, ...options });
+  expect(calls('generateInsight')[0].params).toEqual({ ...key, ...options, analysisId: 'v', sceneModels: { blocks: text } });
   await click('app-insights .stop');
   emit({ ...insight, event: 'stopped' });
   emit({ ...insight, event: 'insightReady', insightId: 'late' });

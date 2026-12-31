@@ -73,7 +73,12 @@ def _check_roles(fact: Json, ids: set[str]) -> None:
 # @requirement REQ-FACT-008
 # @requirement REQ-GEN-011
 def timeline(
-    story: Dialogue, speech: Transcript, memory: Json, memory_id: str, stop: Event
+    story: Dialogue,
+    speech: Transcript,
+    memory: Json,
+    memory_id: str,
+    stop: Event,
+    selection: Json | None = None,
 ) -> list[list[Json]]:
     if (
         not memory_id.strip()
@@ -150,6 +155,8 @@ def timeline(
             after.add(at)
         reveals.setdefault(at, []).append(view(fact, at))
         disclosures = {k["sinceMs"] for k in fact.get("knowledge", [])}
+        if selection and fact["id"] in selection["later"]:
+            disclosures.add(selection["later"][fact["id"]])
         if index and "knowledgeEvidenceMs" in fact:
             # В том числе признание или отрицание без записи knowledge.
             disclosures.add(fact["knowledgeEvidenceMs"])
@@ -201,6 +208,23 @@ def timeline(
             if "actionId" in entry:
                 shown[prefix][-1]["action"] = actions[entry["actionId"]]
 
+    if selection:
+        for sid, at in selection["questions"].items():
+            before.add(at)
+            after.add(at)
+            # Вопрос может вообще не иметь события, либо прозвучать до его конца.
+            shown.setdefault(at, []).append(
+                {
+                    "eventIds": [],
+                    "timeMs": at,
+                    "text": "",
+                    "facts": [],
+                    "memoryId": memory_id,
+                    "segmentIds": [sid],
+                    "questionIds": [sid],
+                    "speech": [segments[sid]["text"]],
+                }
+            )
     windows: list[list[Json]] = []
     current: list[Json] = []
     visible: set[str] = set()
@@ -217,7 +241,9 @@ def timeline(
                 (
                     r
                     for r in items
-                    if not r["facts"] and r["eventIds"][0] in fact["eventIds"]
+                    if not r["facts"]
+                    and r["eventIds"]
+                    and r["eventIds"][0] in fact["eventIds"]
                 ),
                 None,
             )

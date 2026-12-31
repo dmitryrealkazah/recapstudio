@@ -19,8 +19,8 @@ from backend.project import Draft, create_project
 from tests.integration.test_fact_draft_flow import VERSION, _answer, _request
 from tests.integration.test_fact_review_flow import _reply
 from tests.integration.test_fact_roles_flow import _claim
+from tests.integration.test_facts_flow import _fact, _sources
 from tests.integration.test_facts_flow import _reply as facts_reply
-from tests.integration.test_facts_flow import _sources
 
 
 # @verifies REQ-FACT-001
@@ -708,7 +708,9 @@ def test_version_read_and_use_check_the_same_sources(tmp_path: Path) -> None:
     )
     choice.insight = insight_commands.request({"kind": "facts"}, "generateInsight")
     with patch("backend.generation.facts.connect") as conn:
-        conn.return_value.__enter__.return_value.chat.return_value = facts_reply()
+        conn.return_value.__enter__.return_value.chat.return_value = facts_reply(
+            _fact()
+        )
         saved = recheck_commands.run(choice, "one", Event(), Mock(), publish_new)
     assert saved["event"] == "insightReady"
     key = saved["insightId"]

@@ -7,6 +7,40 @@ from backend.ipc.recheck_commands import selection
 from backend.project import Draft, create_project
 
 
+# @verifies REQ-GEN-008
+# @verifies REQ-FACT-008
+def test_draft_goal_only_with_author_rate(tmp_path: Path) -> None:
+    project = create_project(tmp_path / "project", Draft("Серия", 5))
+    fields: dict[str, object] = {
+        "kind": "draft",
+        "memoryId": "memory",
+        "transcriptId": "t",
+        "dialogueId": "d",
+        "analysisId": "edit",
+        "mode": "dialogue",
+    }
+    for minutes in (1, 10):
+        goal = {"minutes": minutes, "wordsPerMinute": 130, "theme": "Письмо"}
+        params = dict(fields, draftGoal=goal)
+        choice = selection(project, params, "generateInsight")
+        assert not params and choice.scenes.analysis_id == "edit"
+        assert choice.insight and choice.insight.options["draftGoal"] == goal
+    for invalid in (
+        {"minutes": 0, "wordsPerMinute": 30},
+        {"minutes": 11, "wordsPerMinute": 30},
+        {"minutes": True, "wordsPerMinute": 30},
+        {"minutes": 1},
+        {"wordsPerMinute": 30},
+        {"minutes": 1, "wordsPerMinute": False},
+        {"theme": 1},
+        {"extra": 1},
+        {"includeIds": ["a", "a"]},
+        {"includeIds": ["a"], "excludeIds": ["a"]},
+    ):
+        with pytest.raises(ValueError):
+            selection(project, dict(fields, draftGoal=invalid), "generateInsight")
+
+
 # @verifies REQ-FACT-008
 def test_version_scopes(tmp_path: Path) -> None:
     film = tmp_path / "film.mkv"

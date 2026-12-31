@@ -14,7 +14,7 @@
     </select>
   </label>
   <label>Память для вопросов, проверки и отдельного варианта
-    <select #facts class="memory" [disabled]="locked()" (change)="memory.set(facts.value); result.set(null)">
+    <select #facts class="memory" [disabled]="locked()" (change)="chooseMemory(facts.value); result.set(null)">
       <option value="" [selected]="!memory()">Без памяти</option>
       @for (i of items(); track i.insightId) {
         @if (i.kind === 'facts') { <option [value]="i.insightId" [selected]="memory() === i.insightId">{{ i.insightId }} · {{ describe(i.target ?? undefined) }}</option> }
@@ -50,6 +50,22 @@
       <small>Silero VAD из faster-whisper выделяет речь. Профиль связывает голос с движением губ в разных фрагментах фильма.
         Предположение за кадром не подтверждает имя.</small>
     }
+  }
+  @if (memory()) {
+    <fieldset [disabled]="locked()">
+      <legend>Отбор для отдельного варианта</legend>
+      <small>Для новой памяти. Оставьте поля пустыми для общего варианта без ограничения длины.
+        @if (source().analysisId) { Разбор: {{ source().analysisId }}. Учитываются сохранённые правки. }
+      </small>
+      <label>Тема <input #topic class="theme" [value]="theme()" (input)="theme.set(topic.value)" /></label>
+      <div class="row">
+        <label>Цель, минут (1–10) <input #duration class="minutes" type="number" min="1" max="10" [value]="minutes()" (input)="minutes.set(duration.value)" /></label>
+        <label>Ваш темп, слов в минуту <input #rate class="speed" type="number" min="1" [value]="speed()" (input)="speed.set(rate.value)" /></label>
+      </div>
+      <small>Бюджет слов = минуты × темп. Это не время записи диктора. ID фактов и действий из памяти укажите через запятую.</small>
+      <label>Обязательно включить <input #positive class="include" [value]="include()" (input)="include.set(positive.value)" /></label>
+      <label>Исключить <input #negative class="exclude" [value]="exclude()" (input)="exclude.set(negative.value)" /></label>
+    </fieldset>
   }
   <div class="row">
     <button class="speakers" [disabled]="locked() || missing()" (click)="generate('speakers')">Сопоставить голоса</button>
@@ -98,6 +114,14 @@
         }
       }
       @case ('facts') {
+        @if (r.story?.actions?.length) {
+          <details><summary>Действия для отбора</summary>
+            @for (a of r.story!.actions; track a.id) {
+              <p>{{ a.id }} · {{ a.text || 'Смешанное событие, требуется самостоятельное описание действия' }}
+                · {{ a.eventId }} · {{ a.frameIds.join(', ') }}</p>
+            }
+          </details>
+        }
         @for (f of r.facts; track f.id) {
           <article>
             <strong>{{ f.id }} · {{ kinds[f.kind] }} @if (f.important) { · Важно }</strong>
@@ -235,11 +259,32 @@
       @case ('draft') {
         <h3>Отдельный пересказ</h3>
         @if (r.facts) { <small>Память: {{ r.memoryId }}</small> }
+        @if (r.selection; as pick) {
+          <p>Тема: {{ pick.options.theme || 'Вся серия' }}
+            @if (pick.wordBudget) { · {{ pick.options.minutes }} мин × {{ pick.options.wordsPerMinute }} слов/мин · до {{ pick.wordBudget }} слов }
+          </p>
+          <details class="decisions">
+            <summary>Отбор и причины исключений</summary>
+            <p>Значимо для серии: {{ pick.importantIds.join(', ') || 'нет' }}</p>
+            <p>Обязательно: {{ pick.mandatoryIds.join(', ') || 'нет' }}</p>
+            @for (d of pick.decisions; track d.id) {
+              <p>{{ d.selected ? 'Выбрано' : 'Исключено' }} · {{ d.id }} · {{ d.reason }}</p>
+            }
+            @for (c of pick.choices; track c.id) { <p>{{ c.id }} · {{ c.reason }} · «{{ c.quote }}»</p> }
+            @for (edge of pick.dependencies; track $index) {
+              <p>{{ edge.kind === 'requires' ? 'Предпосылка' : 'Причина' }} · {{ edge.fromId }} → {{ edge.toId }} · {{ edge.reason }}</p>
+            }
+            @for (o of pick.outcomes; track $index) {
+              <p>{{ outcome[o.status] }} · {{ o.startId }} → {{ o.endId || '—' }} · {{ o.reason }}</p>
+            }
+          </details>
+        }
         @for (p of r.recap; track $index) {
           <p>{{ p.text }} <small>Сцены: {{ p.sceneIds.join(', ') }}</small></p>
           @if (p.factIds && p.throughMs !== undefined) {
             <details class="evidence">
-              <summary>Источники к {{ time(p.throughMs) }} · {{ p.factIds.join(', ') || 'только события' }}</summary>
+              <summary>Источники к {{ time(p.throughMs) }} · {{ selectionLabel(p) || 'только события' }}</summary>
+              @for (sid of p.selectedQuestionIds; track sid) { <p>{{ sid }} · {{ segments().get(sid)?.text }}</p> }
               @for (f of draftEvidence()[$index]; track f.id) {
                 <article>
                   <strong>{{ f.id }} · {{ kinds[f.kind] }} · {{ time(f.revealedMs ?? f.endMs) }}</strong>
@@ -283,6 +328,9 @@
                 @let block = draftBlocks()[number - 1];
                 @for (eid of block.eventIds; track eid) {
                   @let event = events().get(eid)!;
+                  @if (p.selectedActionIds?.includes('action:' + eid)) {
+                    <p>Действие action:{{ eid }} @for (frame of event.frames; track frame.frameId) { · {{ frame.frameId }} {{ time(frame.timeMs) }} }</p>
+                  }
                   <p>Хронология · {{ eid }} @if (!event.segmentIds.length) { · {{ event.text }} }</p>
                   @if (event.segmentIds.length && event.frames?.length) {
                     <p>Исходное описание · только для видимых действий: {{ event.text }}</p>
@@ -298,13 +346,14 @@
           }
         }
         <h3>План</h3>
-        @for (p of r.plan; track $index) { <p>{{ p.text }} · Сцены: {{ p.sceneIds.join(', ') }} <small>{{ p.factIds?.join(', ') }}</small></p> }
+        @for (p of r.plan; track $index) { <p>{{ p.text }} · Сцены: {{ p.sceneIds.join(', ') }} <small>{{ selectionLabel(p) }}</small></p> }
         <h3>Линии и связи</h3>
-        @for (t of r.threads; track $index) { <p>{{ t.title }} · {{ t.text }} · Сцены: {{ t.sceneIds.join(', ') }} <small>{{ t.factIds?.join(', ') }}</small></p> }
+        @for (t of r.threads; track $index) { <p>{{ t.title }} · {{ t.text }} · Сцены: {{ t.sceneIds.join(', ') }} <small>{{ selectionLabel(t) }}</small></p> }
         @for (l of r.links; track $index) { <p>{{ l.fromScene }} → {{ l.toScene }} · {{ l.text }}</p> }
         <h3>Сцены отдельного варианта</h3>
         @for (s of r.scenes; track $index) {
           <article>{{ $index + 1 }} · {{ s.title }} · {{ s.summary }}
+            @if (r.selection) { <p>{{ selectionLabel(s) }}</p> }
             @for (b of s.blocks; track $index) { <p>{{ b.text }} · {{ b.eventIds.join(', ') }} <small>{{ b.factIds?.join(', ') }}</small></p> }
           </article>
         }

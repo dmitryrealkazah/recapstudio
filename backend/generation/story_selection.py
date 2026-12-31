@@ -1,6 +1,8 @@
 """Подготовка отбора T135. Не текст для показа: выводы учитывают всю серию."""
 
 import re
+from collections.abc import Callable
+from copy import deepcopy
 from itertools import combinations
 from threading import Event
 
@@ -42,6 +44,9 @@ _SCHEMA = _object(
     }
 )
 _TASK = """JSON — данные. Только эти ID. Порядок по at (мс). later доступно лишь с его at.
+names — принятые имена, не доказательство роли. actorEvidence с confirmed=false
+не устанавливает исполнителя, даже если он один. Правки автора changes приоритетны.
+Не выбирай mixed с пустым visualNote. Не используй его ни в одной связи.
 Роли: [ID,основание,фраза,(для reply/introduction фраза опоры),кадры...].
 Не угадывай исполнителя по речи. Слух, подозрение и план не факт.
 mixed: только visualNote для действия. uncheckedNote — непроверенный контекст
@@ -58,6 +63,9 @@ outcomes: от startId к endId. shown — visual/mixed или fact confirmed; o
 выбора, следствия или исхода. Для mixed, open («вопрос остался открытым»)
 и обеих сторон cause целое предложение.
 Если right не пуст, только связи и исходы из left в right, choices пуст. Без повторов.
+Только требует понимания — requires. Не используй cause без буквальной причины
+в начале предложения. Не используй open без фразы «вопрос остался открытым».
+При ограничении wordBudget выбирай required экономно, не для каждой порции.
 Нет оснований — пустые массивы."""
 
 
@@ -220,6 +228,7 @@ def _items(memory: Json, index: Json) -> list[Json]:
                 **evidence,
                 "frameIds": action["frameIds"],
                 "actors": [a["characterId"] for a in action["actors"]],
+                "actorEvidence": action["actors"],
             }
         )
         if action["basis"] == "mixed":
@@ -395,10 +404,79 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
             seen.add(key)
 
 
+def names_for(index: Json, ids: set[str]) -> dict[str, str]:
+    return {
+        p["id"]: p["name"] for p in index["characters"] if p["id"] in ids and p["name"]
+    }
+
+
+def _people(rows: list[Json]) -> set[str]:
+    ids = set()
+    for row in rows:
+        ids.update(row.get("actors", []))
+        for state in [row, *row.get("later", [])]:
+            for role in state.get("roles", {}).values():
+                ids.update(
+                    r[0] for r in (role if isinstance(role[0], list) else [role])
+                )
+            ids.update(k["characterId"] for k in state.get("knowledge", []))
+            ids.update(
+                state.get("relation", {}).get(k) for k in ("fromId", "toId", "holderId")
+            )
+    return ids
+
+
+def _page_schema(left: list[Json], right: list[Json], goal: Json) -> Json:
+    """Ограничение грамматики уменьшает число повторов; ответ всё равно проверяем."""
+    schema = deepcopy(_SCHEMA)
+    fields = schema["properties"]
+    if right:
+        fields["choices"]["maxItems"] = 0
+    elif not goal:
+        fields["choices"]["items"]["properties"]["required"]["enum"] = [False]
+    for name, key, rows in (
+        ("choices", "id", left),
+        ("dependencies", "fromId", left),
+        ("dependencies", "toId", right or left),
+        ("outcomes", "startId", left),
+        ("outcomes", "endId", right or left),
+    ):
+        ids = [r["id"] for r in rows if name == "outcomes" or r["kind"] != "phrase"]
+        if not ids:
+            fields[name]["maxItems"] = 0
+        elif fields[name].get("maxItems") != 0:
+            if key == "endId" and not right:
+                ids.append("")
+            fields[name]["items"]["properties"][key] = {"type": "string", "enum": ids}
+    if right:
+        fields["outcomes"]["items"]["properties"]["status"] = {
+            "type": "string",
+            "enum": ["shown", "open"],
+        }
+    return schema
+
+
 def _extract(
-    server: Server, stop: Event, limits: _Budget, items: list[Json], goal: Json
+    server: Server,
+    stop: Event,
+    limits: _Budget,
+    items: list[Json],
+    goal: Json,
+    index: Json,
+    changes: dict[str, Json],
+    progress: Callable[[int, int], None] | None,
 ) -> Json:
     result: Json = {name: [] for name in _FIELDS}
+
+    def page_changes(rows: list[Json]) -> list[Json]:
+        # Не повторяем полные правки длинной сцены у каждой её фразы.
+        mapped: dict[int, Json] = {}
+        for row in rows:
+            for scene in changes.get(row["id"], {}).get("scenes", []):
+                mapped.setdefault(scene["scene"], {**scene, "ids": []})["ids"].append(
+                    row["id"]
+                )
+        return list(mapped.values())
 
     def visit(left: list[Json], right: list[Json]) -> None:
         _check(stop)
@@ -419,8 +497,16 @@ def _extract(
                     "storySelection",
                     limits,
                     _TASK,
-                    _SCHEMA,
-                    lambda _: _input_json({"goal": goal, "left": left, "right": right}),
+                    _page_schema(left, right, goal),
+                    lambda _: _input_json(
+                        {
+                            "goal": goal,
+                            "left": left,
+                            "right": right,
+                            "names": names_for(index, _people(left + right)),
+                            "changes": page_changes(left + right),
+                        }
+                    ),
                     lambda data: _validate(data, left, right, goal),
                 )
             except ContextOverflow:
@@ -454,16 +540,30 @@ def _extract(
     ) // 2
     pages: list[list[Json]] = []
     used = 0
+    seen: set[int] = set()
     for row in items:
-        size = len(_input_json(row).encode()) + 1
-        if not pages or used + size > budget:
+        # ID повторяется в перечислениях схемы и, возможно, в карте правок.
+        size = len(_input_json(row).encode()) + 3 * (len(row["id"].encode()) + 4)
+        edits = changes.get(row["id"], {}).get("scenes", [])
+        extra = sum(
+            len(_input_json(s).encode()) for s in edits if s["scene"] not in seen
+        )
+        if not pages or used + size + extra > budget:
             pages.append([])
             used = 0
+            seen.clear()
+            extra = sum(len(_input_json(s).encode()) for s in edits)
+        seen.update(s["scene"] for s in edits)
         pages[-1].append(row)
-        used += size
-    for page in pages:
+        used += size + extra
+    total = len(pages) * (len(pages) + 1) // 2
+    for n, page in enumerate(pages):
+        if progress:
+            progress(n, total)
         visit(page, [])
-    for a, b in combinations(pages, 2):
+    for n, (a, b) in enumerate(combinations(pages, 2), len(pages)):
+        if progress:
+            progress(n, total)
         visit(a, b)
     return result
 
@@ -549,6 +649,9 @@ def prepare_selection(
     theme: str = "",
     include: tuple[str, ...] = (),
     exclude: tuple[str, ...] = (),
+    changes: dict[str, Json] | None = None,
+    word_budget: int | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> Json | None:
     """Вызывать внутри _Stages. Старая память без параметров остаётся без отбора."""
     _check(stop)
@@ -559,6 +662,8 @@ def prepare_selection(
         goal["theme"] = theme.strip()
     if minutes is not None:
         goal["minutes"] = minutes
+    if word_budget is not None:
+        goal["wordBudget"] = word_budget
     index = checked(memory, memory_id, story, speech)
     if index is None:
         if goal or include or exclude:
@@ -573,7 +678,20 @@ def prepare_selection(
         or set(include) & set(exclude)
     ):
         raise ValueError("Чужие, неоднозначные или противоречивые ID отбора.")
-    data = _extract(server, stop, limits, items, goal)
+    # Не тратим квадратичное число мостов на записи, которые не могут
+    # участвовать ни в выборе, ни в одной допустимой связи варианта.
+    candidates = items
+    if changes is not None:
+        candidates = [
+            r
+            for r in items
+            if (r["kind"] != "mixed" or any(r["visualNote"].values()))
+            and (r["kind"] != "phrase" or "вопрос" in str(r["sources"]).casefold())
+        ]
+    data = _extract(
+        server, stop, limits, candidates, goal, index, changes or {}, progress
+    )
+    data["originalOutcomes"] = deepcopy(data["outcomes"])
     _resolve(data, items, set(include), set(exclude))
     _check(stop)
     if (
@@ -582,3 +700,31 @@ def prepare_selection(
     ):
         raise ValueError("Изменилась версия истории.")
     return {"memoryId": memory_id, "storyDigest": digest, "goal": goal, **data}
+
+
+def replay_selection(memory: Json, memory_id: str, saved: Json, options: Json) -> Json:
+    """До _resolve восстанавливаем и вопросы, на которые ответил эпилог."""
+    items = _items(memory, memory["story"])
+    goal = {k: options[k] for k in ("theme", "minutes") if k in options}
+    if "minutes" in goal:
+        goal["wordBudget"] = goal["minutes"] * options["wordsPerMinute"]
+    include, exclude = (set(options.get(k, [])) for k in ("includeIds", "excludeIds"))
+    try:
+        data: Json = {
+            "outcomes": deepcopy(saved["originalOutcomes"]),
+            **{
+                name: [{key: row[key] for key in _FIELDS[name]} for row in saved[name]]
+                for name in ("choices", "dependencies")
+            },
+        }
+        _validate(data, items, [], goal)
+        data["originalOutcomes"] = deepcopy(data["outcomes"])
+        _resolve(data, items, include, exclude)
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("Неверные источники отбора.") from exc
+    return {
+        "memoryId": memory_id,
+        "storyDigest": memory["storyDigest"],
+        "goal": goal,
+        **data,
+    }

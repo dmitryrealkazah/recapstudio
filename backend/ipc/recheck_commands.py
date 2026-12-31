@@ -90,7 +90,10 @@ class Selection:
         if self.scenes.analysis_id is None:
             story = dialogue_commands.read(source)
         else:
-            story, analysis = self.scenes.check()
+            if self.insight and self.insight.options.get("kind") == "draft":
+                story, analysis = self.scenes.check(with_edits=True)
+            else:
+                story, analysis = self.scenes.check()
         if not story or not story["events"]:
             return None
         speech = read_transcript_by_id(self.project, source.transcript_id)
@@ -306,6 +309,10 @@ def run(
                 choice, options["kind"] in insight_commands.NARRATIVE_KINDS
             )
             summary["insightId"] = identity
+            if options["kind"] == "draft" and "selection" in answer:
+                summary["selectionVersion"] = 1
+                if inputs.analysis:
+                    summary["draftAnalysisId"] = inputs.analysis["analysisId"]
         summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
         record: dict[str, Any] = {"summary": summary, "answer": answer}
         if options.get("kind") in ("facts", "draft") and "storyDigest" in answer:

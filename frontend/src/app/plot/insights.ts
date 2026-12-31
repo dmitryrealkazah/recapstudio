@@ -7,6 +7,7 @@ import { describe, profile, Profiles, same } from '../models/profiles';
 
 type Kind = InsightSummary['kind'];
 type Expected = Omit<InsightSummary, 'elapsedMs'>;
+const goalKey = (goal: InsightSummary['draftGoal']) => JSON.stringify(Object.entries(goal ?? {}).sort());
 export const roleNames = {
   speaker: 'Говорит', addressee: 'Адресат', actor: 'Действует', subject: 'Предмет речи',
   action: 'Действие', state: 'Состояние',
@@ -106,6 +107,40 @@ export class Insights {
   readonly items = signal<InsightSummary[]>([]);
   readonly result = signal<Insight | null>(null);
   readonly memory = signal('');
+  readonly theme = signal('');
+  readonly minutes = signal('');
+  readonly speed = signal('');
+  readonly include = signal('');
+  readonly exclude = signal('');
+  readonly outcome = { shown: 'Показан исход', open: 'Вопрос открыт', unknown: 'Недостаточно данных' };
+
+  chooseMemory(id: string) {
+    if (this.memory() !== id) {
+      this.include.set('');
+      this.exclude.set('');
+    }
+    this.memory.set(id);
+  }
+
+  // @requirement REQ-GEN-008
+  private draftOptions() {
+    const ids = (value: string) => value.split(/[,\s]+/).filter(Boolean);
+    const includeIds = ids(this.include()), excludeIds = ids(this.exclude());
+    const theme = this.theme().trim(), minutes = Number(this.minutes()), wordsPerMinute = Number(this.speed());
+    const timed = !!(this.minutes() || this.speed());
+    if (timed && (!Number.isInteger(minutes) || minutes < 1 || minutes > 10 ||
+      !Number.isSafeInteger(wordsPerMinute) || wordsPerMinute < 1)) {
+      this.error.set('Укажите 1–10 минут и положительный целый темп в словах в минуту.');
+      return null;
+    }
+    if (new Set([...includeIds, ...excludeIds]).size !== includeIds.length + excludeIds.length) {
+      this.error.set('Повторяющиеся или противоречивые ID отбора.');
+      return null;
+    }
+    const draftGoal = { ...(theme ? { theme } : {}), ...(timed ? { minutes, wordsPerMinute } : {}),
+      ...(includeIds.length ? { includeIds } : {}), ...(excludeIds.length ? { excludeIds } : {}) };
+    return Object.keys(draftGoal).length ? { draftGoal } : {};
+  }
   readonly voices = signal('');
   // @requirement REQ-FACT-006
   readonly method = signal<InsightSummary['voiceModel']>('community');
@@ -201,7 +236,7 @@ export class Insights {
     this.finish('');
     this.items.set([]);
     this.result.set(null);
-    this.memory.set('');
+    this.chooseMemory('');
     this.voices.set('');
     if (this.expanded()) this.list();
   }
@@ -242,7 +277,7 @@ export class Insights {
       const { items } = await this.bridge.call('insights', this.source());
       if (request !== this.request) return;
       this.items.set(items);
-      if (!items.some(i => i.insightId === this.memory() && i.kind === 'facts')) this.memory.set('');
+      if (!items.some(i => i.insightId === this.memory() && i.kind === 'facts')) this.chooseMemory('');
       if (!items.some(i => i.insightId === this.voices() && i.kind === 'speakers')) this.voices.set('');
       if (!items.some(i => i.insightId === this.result()?.insightId)) this.result.set(null);
       this.finish('');
@@ -253,8 +288,9 @@ export class Insights {
 
   private key(kind: Kind) {
     if (kind === 'review' || kind === 'verification' || kind === 'correction') return this.source();
-    const { inputRevision, dialogueId, transcriptId, mode, models } = this.source();
-    return { inputRevision, dialogueId, transcriptId, mode, ...(models ? { models } : {}) };
+    const { inputRevision, dialogueId, transcriptId, mode, models, analysisId, sceneModels } = this.source();
+    return { inputRevision, dialogueId, transcriptId, mode, ...(models ? { models } : {}),
+      ...(kind === 'draft' && analysisId ? { analysisId, ...(sceneModels ? { sceneModels } : {}) } : {}) };
   }
 
   // @requirement REQ-FACT-006
@@ -267,8 +303,11 @@ export class Insights {
     if (this.locked() || (kind === 'review' && !this.source().narrativeId) ||
       ((kind === 'review' || kind === 'draft') && !this.memory())) return;
     const target = kind === 'facts' || kind === 'review' ? this.profiles.assignments().audit : undefined;
+    const draft = kind === 'draft' ? this.draftOptions() : {};
+    if (!draft) return;
     const options = {
       kind,
+      ...draft,
       ...(voiceModel ? { voiceModel } : {}),
       ...(kind === 'facts' && this.voices() ? { speakersId: this.voices() } : {}),
       ...(kind === 'draft' || kind === 'review' ? { memoryId: this.memory() } : {}),
@@ -326,6 +365,10 @@ export class Insights {
       if (request !== this.request) return;
       if (!result || result.insightId !== expected.insightId || result.kind !== expected.kind ||
         result.voiceModel !== expected.voiceModel ||
+        goalKey(result.draftGoal) !== goalKey(expected.draftGoal) ||
+        (!published && result.selectionVersion !== expected.selectionVersion) ||
+        (published && result.selectionVersion === 1 && result.draftAnalysisId !== this.source().analysisId) ||
+        (!published && result.draftAnalysisId !== expected.draftAnalysisId) ||
         result.reportId !== expected.reportId || result.claimId !== expected.claimId ||
         result.verificationId !== expected.verificationId || result.visual !== expected.visual ||
         (result.memoryId ?? '') !== (expected.memoryId ?? '') || (result.speakersId ?? '') !== (expected.speakersId ?? '') ||
@@ -334,10 +377,11 @@ export class Insights {
         !this.validSources(result)) throw new Error('Анализ не соответствует источникам. Обновите список.');
       this.result.set(result);
       if (result.kind === 'speakers') this.voices.set(result.insightId);
-      if (result.kind === 'facts') this.memory.set(result.insightId);
-      if (result.memoryId) this.memory.set(result.memoryId);
+      if (result.kind === 'facts') this.chooseMemory(result.insightId);
+      if (result.memoryId) this.chooseMemory(result.memoryId);
       if (published) {
-        this.items.update(items => [{ ...expected, elapsedMs: result.elapsedMs },
+        this.items.update(items => [{ ...expected, elapsedMs: result.elapsedMs, draftAnalysisId: result.draftAnalysisId,
+          selectionVersion: result.selectionVersion },
           ...items.filter(i => i.insightId !== result.insightId)]);
         this.saved.emit();
       }
@@ -379,6 +423,10 @@ export class Insights {
             result.recap[result.proposal.paragraph - 1]?.text === result.proposal.after);
       }
       case 'draft': {
+        if (!!result.selection !== (result.selectionVersion === 1) ||
+          (result.draftGoal && !result.selection) ||
+          (result.draftAnalysisId && result.draftAnalysisId !== this.source().analysisId) ||
+          (result.selection && (!result.facts || result.analysisId !== result.draftAnalysisId))) return false;
         const ids = result.scenes.flatMap(s => s.blocks.flatMap(b => b.eventIds));
         if (JSON.stringify(ids) !== JSON.stringify([...this.events().keys()]) ||
           !result.links.every(l => Number.isInteger(l.fromScene) && Number.isInteger(l.toScene) &&
@@ -393,6 +441,11 @@ export class Insights {
   private validDraft(r: Extract<Insight, { kind: 'draft' }>) {
     const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const facts = r.facts!;
+    const choice = r.selection;
+    if (choice && (!r.storyDigest || choice.storyDigest !== r.storyDigest || choice.memoryId !== r.memoryId ||
+      !choice.selectedIds.length || goalKey(choice.options) !== goalKey(r.draftGoal) ||
+      !choice.mandatoryIds.every(id => choice.selectedIds.includes(id)) ||
+      choice.options.excludeIds?.some(id => choice.selectedIds.includes(id)))) return false;
     const blocks = r.scenes.flatMap((s, i) => s.blocks.map(b => ({ ...b, scene: i + 1 })));
     if (!r.memoryId || !blocks.length || !r.threads.length || r.plan.length !== r.recap.length) return false;
     const embargo = new Map<string, number>();
@@ -401,6 +454,10 @@ export class Insights {
     }
     const before = new Set<number>();
     const after = new Set<number>();
+    for (const t of Object.values(choice?.questions ?? {})) {
+      before.add(t);
+      after.add(t);
+    }
     for (const f of facts) if (f.knowledgeEvidenceMs !== undefined) {
       const refs = f.participants?.speaker.frameIds ?? [];
       const frames = f.frames?.filter(frame => refs.includes(frame.frameId)) ?? [];
@@ -414,6 +471,7 @@ export class Insights {
       if (at > f.endMs || f.kind === 'knowledge' || f.certainty === 'admission' || f.certainty === 'confirmed') before.add(at);
       if (f.kind === 'suspicion') after.add(at);
       const disclosures = (f.knowledge ?? []).map(k => Math.max(at, k.sinceMs));
+      if (choice?.later[f.id]) disclosures.push(choice.later[f.id]);
       if (f.knowledgeEvidenceMs !== undefined) disclosures.push(Math.max(at, f.knowledgeEvidenceMs));
       for (const time of disclosures) if (time > at) {
         before.add(time);
@@ -425,9 +483,31 @@ export class Insights {
     let prefix = 0;
     let last = 0;
     const starts: number[] = [];
+    const positions = new Map(blocks.flatMap(b => b.eventIds.map(id => [id, b.scene] as const)));
+    const owners = new Map(facts.map(f => [f.id, new Set(f.eventIds.map(e => positions.get(e)!))]));
+    const overview = r.scenes.map(() => ({factIds: new Set<string>(), released: new Set<string>(), throughMs: 0}));
     for (const b of blocks) {
-      if (!b.factIds || b.memoryId !== r.memoryId || !(b.factIds.length || b.eventIds.length)) return false;
+      if (!b.factIds || b.memoryId !== r.memoryId || !(b.factIds.length || b.eventIds.length || (choice && b.questionIds?.length))) return false;
       const shown = b.factIds.map(id => times.get(id)?.shift() ?? -1);
+      if (choice && r.analysisId) b.factIds.forEach((id, i) => {
+        const scenes = owners.get(id);
+        for (const n of scenes?.size ? scenes : [b.scene]) {
+          const scope = overview[n - 1];
+          scope.factIds.add(id);
+          if ((choice.later[id] ?? 0) <= shown[i]) scope.released.add(id);
+          scope.throughMs = Math.max(scope.throughMs, shown[i]);
+        }
+      });
+      if (choice) {
+        const selected = (ids: string[]) => ids.filter(id => choice.selectedIds.includes(id) && (choice.later[id] ?? 0) <= b.throughMs!);
+        if (!b.actionIds || !b.questionIds || !b.actionIds.every(id => b.eventIds.some(e => id === `action:${e}`)) ||
+          !equal(selected(b.factIds), b.selectedFactIds) || !equal(selected(b.actionIds), b.selectedActionIds) ||
+          !equal(b.questionIds, b.selectedQuestionIds)) return false;
+        for (const id of b.questionIds) {
+          if (!this.segments().has(id) || !choice.selectedIds.includes(id)) return false;
+          shown.push(choice.questions[id]);
+        }
+      }
       for (const id of b.eventIds) {
         const event = this.events().get(id)!;
         prefix = Math.max(prefix, ...event.segmentIds.map(i =>
@@ -440,20 +520,41 @@ export class Insights {
       last = b.throughMs!;
     }
     if ([...times.values()].some(t => t.length)) return false;
-    const matches = (row: typeof r.scenes[number] | typeof r.plan[number], selected: typeof blocks) =>
-      selected.length && row.memoryId === r.memoryId && row.throughMs === selected.at(-1)?.throughMs &&
-      equal(row.factIds, [...new Set(selected.flatMap(b => b.factIds))]);
-    if (!r.scenes.every((s, i) => matches(s, blocks.filter(b => b.scene === i + 1))) ||
+    const matches = (row: typeof r.scenes[number] | typeof r.plan[number],
+      selected: (typeof blocks[number] | typeof r.scenes[number])[], scope?: typeof overview[number]) =>
+      selected.length && row.memoryId === r.memoryId &&
+      row.throughMs === Math.max(scope?.throughMs ?? 0, ...selected.map(s => s.throughMs!)) &&
+      equal(row.factIds, [...(scope?.factIds ?? new Set(selected.flatMap(b => b.factIds)))]) &&
+      (!choice || (equal(row.selectedFactIds, scope ? [...scope.factIds].filter(id =>
+        choice.selectedIds.includes(id) && scope.released.has(id)) :
+        [...new Set(selected.flatMap(b => b.selectedFactIds))]) &&
+        (['actionIds', 'questionIds', 'selectedActionIds', 'selectedQuestionIds'] as const)
+        .every(k => equal(row[k], [...new Set(selected.flatMap(b => b[k]))]))));
+    if (!r.scenes.every((s, i) => matches(s, blocks.filter(b => b.scene === i + 1),
+      choice && r.analysisId ? overview[i] : undefined)) ||
       !r.threads.every(t => t.sceneIds.every((n, i) => Number.isInteger(n) && n > (t.sceneIds[i - 1] ?? 0) &&
-        n <= r.scenes.length) && matches(t, blocks.filter(b => t.sceneIds.includes(b.scene))))) return false;
-    if (!equal(r.plan.flatMap(p => p.blockIds), blocks.map((_, i) => i + 1))) return false;
+        n <= r.scenes.length) && matches(t, t.sceneIds.map(n => r.scenes[n - 1])))) return false;
+    const planned = blocks.flatMap((b, i) => !choice || b.selectedFactIds!.length || b.selectedActionIds!.length ||
+      b.selectedQuestionIds!.length ? [i + 1] : []);
+    if (choice && !equal([...new Set(blocks.flatMap(b => [...b.selectedFactIds!, ...b.selectedActionIds!,
+      ...b.selectedQuestionIds!]))].sort(), [...choice.selectedIds].sort())) return false;
+    if (!equal(r.plan.flatMap(p => p.blockIds), planned)) return false;
     return r.plan.every((p, i) => {
       const selected = p.blockIds!.map(id => blocks[id - 1]);
+      const scenes = new Set<number>();
+      for (const b of selected) {
+        if (!choice || !r.analysisId || b.selectedActionIds!.length || b.selectedQuestionIds!.length) scenes.add(b.scene);
+        if (choice && r.analysisId) for (const id of b.selectedFactIds!) {
+          const sources = owners.get(id)!;
+          if (!sources.size) scenes.add(b.scene);
+          for (const n of sources) scenes.add(n);
+        }
+      }
       const start = starts[p.blockIds![0] - 1];
       if ([...before].some(at => start < at && at <= p.throughMs!) ||
         [...after].some(at => start <= at && at < p.throughMs!)) return false;
       return [p, r.recap[i]].every(row => equal(row.blockIds, p.blockIds) &&
-        equal(row.sceneIds, [...new Set(selected.map(b => b.scene))]) && matches(row, selected));
+        equal(row.sceneIds, [...scenes].sort((a, b) => a - b)) && matches(row, selected));
     });
   }
 
@@ -498,8 +599,15 @@ export class Insights {
     const indexed = !!r.storyDigest || r.facts.some(f => f.knowledgeEvidenceMs !== undefined);
     const times = new Map<string, number>();
     for (const block of this.draftBlocks()) for (const id of block.eventIds) times.set(id, block.throughMs!);
-    return r.recap.map(p => p.factIds!.map(id => this.factAt(facts.get(id)!, p.throughMs!, times, indexed)));
+    return r.recap.map(p => (p.selectedFactIds ?? p.factIds)!.map(id => this.factAt(facts.get(id)!, p.throughMs!, times, indexed)));
   });
+
+  selectionLabel(row: Extract<Insight, { kind: 'draft' }>['plan'][number] | Extract<Insight, { kind: 'draft' }>['scenes'][number]) {
+    if (!row.selectedFactIds) return row.factIds?.join(', ');
+    const ids = [...row.selectedFactIds, ...row.selectedActionIds!, ...row.selectedQuestionIds!];
+    const all = [...row.factIds!, ...row.actionIds!, ...row.questionIds!];
+    return `Выбрано: ${ids.join(', ') || 'ничего'} · Доступно: ${all.join(', ') || 'нет'}`;
+  }
 
   readonly draftBlocks = computed(() => {
     const r = this.result();

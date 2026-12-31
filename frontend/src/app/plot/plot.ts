@@ -185,7 +185,8 @@ export class Plot {
     }
     return sources;
   });
-  readonly insightSource = computed(() => this.story() ? this.continuityKey() : this.sourceKey());
+  readonly insightSource = computed(() => this.story() ? this.continuityKey() : this.analysis()
+    ? { ...this.key(), analysisId: this.analysis()!.analysisId } : this.sourceKey());
   readonly recheckBlocked = computed(() => this.sceneActive() || !!this.audit()?.active() || !!this.insights()?.active() ||
     !!this.insights()?.reading() || this.readingStory() || !!this.continuity()?.reading());
 

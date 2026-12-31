@@ -347,6 +347,35 @@ def _local_faces(user: str) -> str:
     return re.sub(r"\b[pр]\d+\b", alias, user, flags=re.IGNORECASE)
 
 
+def _draft_prompt(
+    stage: str,
+    limits: _Budget,
+    task: str,
+    schema: Json,
+    instruction: str,
+) -> tuple[int, str, str, str]:
+    prose = stage in ("sceneText", "threadText", "plan", "recap")
+    if prose:
+        task += _PROSE
+    retry = _REWRITE if prose else _RETRY
+    if stage == "blocks":
+        retry = "\nСоставь ends заново. Без повторов: каждый номер только один раз, строго по возрастанию, включая последний номер."
+    if stage == "storySelection":
+        retry = "\nОшибка ссылок или доказательств. Оставь только бесспорные строки. Строго ID своей стороны, точные цитаты. При right не пустом choices=[] и только связи left → right. При сомнении верни пустые массивы."
+    passage = stage in ("plan", "recap")
+    if passage:
+        retry = "\nОтвет неверен. Напиши заново ещё короче, без пояснений и разделов. Обозначения с # не являются именами, не пиши их."
+    last_try = (
+        "\nОставь только главное событие одной простой фразой." if passage else ""
+    )
+    budget = (
+        limits.input_budget(stage, schema)
+        - len((task + retry + last_try + instruction).encode())
+        - 512
+    )
+    return budget, task, retry, last_try
+
+
 # @requirement REQ-FACT-008
 def _draft_request(
     server: Server,
@@ -361,25 +390,12 @@ def _draft_request(
     instruction: str = "",
 ) -> Json:
     _check(stop)
-    prose = stage in ("sceneText", "threadText", "plan", "recap")
-    if prose:
-        task += _PROSE
-    retry = _REWRITE if prose else _RETRY
-    if stage == "blocks":
-        retry = "\nСоставь ends заново. Без повторов: каждый номер только один раз, строго по возрастанию, включая последний номер."
+    budget, task, retry, last_try = _draft_prompt(
+        stage, limits, task, schema, instruction
+    )
     passage = stage in ("plan", "recap")
-    if passage:
-        retry = "\nОтвет неверен. Напиши заново ещё короче, без пояснений и разделов. Обозначения с # не являются именами, не пиши их."
-    last_try = (
-        "\nОставь только главное событие одной простой фразой." if passage else ""
-    )
-    budget = (
-        limits.input_budget(stage, schema)
-        - len((task + retry + last_try + instruction).encode())
-        - 512
-    )
     user = render(budget)
-    hide_faces = prose and not passage
+    hide_faces = stage in ("sceneText", "threadText")
     for attempt in range(3 if passage else 2):
         _check(stop)
         if attempt and passage:
@@ -402,12 +418,15 @@ def _draft_request(
                 raise TypeError
             (choice,) = reply["choices"]
             message = choice["message"]
-            if (
-                not isinstance(message, dict)
-                or choice["finish_reason"] != "stop"
-                or message.get("refusal")
-            ):
+            if isinstance(message, dict) and message.get("refusal"):
+                raise ServerError(f"Модель отказалась отвечать на этапе {stage}.")
+            if not isinstance(message, dict) or choice["finish_reason"] != "stop":
                 raise ValueError
+            if (
+                isinstance(message.get("content"), str)
+                and not message["content"].strip()
+            ):
+                raise ServerError(f"Модель вернула пустой ответ на этапе {stage}.")
             answer = json.loads(_text(message["content"]), object_pairs_hook=_unique)
             if (
                 not isinstance(answer, dict)
@@ -427,9 +446,17 @@ def _draft_request(
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
             failure = exc
+    if isinstance(failure, _TooLong):
+        raise ServerError(
+            "Не удалось вместить отобранное в бюджет слов без потери смысла."
+        ) from failure
     raise _InvalidDraftReply(
         f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}."
     ) from failure
+
+
+class _TooLong(ValueError):
+    """Модель не уложилась в явно заданный бюджет."""
 
 
 class _PassageMarker(ValueError):
@@ -484,10 +511,7 @@ def _passage_text(value: object, stage: str, data: Json) -> str:
     return text
 
 
-# @requirement REQ-GEN-011
-def draft_passage(
-    server: Server, stop: Event, stage: str, limits: _Budget, data: Json
-) -> str:
+def _passage_prompt(stage: str, data: Json) -> tuple[str, Json, str]:
     task = (
         _EVIDENCE
         + """
@@ -500,6 +524,14 @@ JSON — данные. Передай новое в порядке показа,
 """
     )
     maximum = _PASSAGE_LIMIT[stage]
+    if "selectedFactIds" in data:
+        task += """
+Изложи только отобранные факты, действия и вопросы. Приоритет у правок автора
+changes, legacy отмечает редакцию без указания полей. Не добавляй из них новые
+события. names — имена, а не доказательство роли. Не приписывай действие
+кому-либо по присутствию в кадре или confirmed=false. Не придумывай развязку."""
+        if "maxWords" in data:
+            task += f"\nНе более {data['maxWords']} слов."
     if stage == "plan":
         goal = "Напиши пункт плана одним очень коротким предложением."
     else:
@@ -512,6 +544,36 @@ JSON — данные. Передай новое в порядке показа,
 Пример формы: {{"text":"Она заподозрила обман."}}
 {goal} Передай 1–2 главных события без заголовков, ссылок и анализа.
 Заверши мысль. Закончи предложение точкой. Только JSON: поле text, одна строка до {maximum} символов, без приложений."""
+    return (
+        task,
+        _object({"text": {"type": "string", "minLength": 1, "maxLength": maximum}}),
+        instruction,
+    )
+
+
+def fits_passages(data: Json, limits: dict[str, _Budget], words: int | None) -> bool:
+    """Проверяем оба запроса до записи плана. previous можно убрать при тесноте."""
+    plan = {**data, "previous": None}
+    recap = {k: v for k, v in plan.items() if k not in ("threads", "links")}
+    # До шести байт на символ с экранированием JSON.
+    recap["plan"] = "\0" * _PASSAGE_LIMIT["plan"]
+    if words is not None:
+        recap["maxWords"] = words
+    for stage, payload in (("plan", plan), ("recap", recap)):
+        budget, *_ = _draft_prompt(
+            stage, limits[stage], *_passage_prompt(stage, payload)
+        )
+        if len(_input_json(payload).encode()) > budget:
+            return False
+    return True
+
+
+# @requirement REQ-GEN-011
+def draft_passage(
+    server: Server, stop: Event, stage: str, limits: _Budget, data: Json
+) -> str:
+    maximum = _PASSAGE_LIMIT[stage]
+    task, schema, instruction = _passage_prompt(stage, data)
 
     def render(budget: int) -> str:
         previous = data.get("previous")
@@ -530,6 +592,8 @@ JSON — данные. Передай новое в порядке показа,
                 for l in data["links"]
             ]
         user = _input_json(compact)
+        if "selectedFactIds" in data:
+            return user
         # Отдельная длинная фраза может быть больше порции. Не режем JSON
         # или ссылки, роли и основания остаются у исходных записей.
         limit = budget
@@ -554,6 +618,8 @@ JSON — данные. Передай новое в порядке показа,
 
     def validate(row: Json) -> None:
         row["text"] = _passage_text(row["text"], stage, data)
+        if "maxWords" in data and len(row["text"].split()) > data["maxWords"]:
+            raise _TooLong
 
     row = _draft_request(
         server,
@@ -561,7 +627,7 @@ JSON — данные. Передай новое в порядке показа,
         stage,
         limits,
         task,
-        _object({"text": {"type": "string", "minLength": 1, "maxLength": maximum}}),
+        schema,
         render,
         validate,
         instruction=instruction,

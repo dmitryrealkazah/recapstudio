@@ -74,6 +74,10 @@ def request(fields: dict[str, object], method: str) -> Request | None:
         if kind == "facts" and "speakersId" in fields:
             options["speakersId"] = text(fields, "speakersId")
     elif kind == "draft":
+        if "draftGoal" in fields:
+            from backend.generation.draft_selection import options as draft_options
+
+            options["draftGoal"] = draft_options(fields.pop("draftGoal"))
         options["modelsForDraft"] = targets(
             fields.pop("modelsForDraft", {}),
             scene_commands.STAGES | narrative_commands.STAGES,
@@ -187,6 +191,11 @@ def records(
             continue
         record = json.loads(data)
         summary = record["summary"]
+        if (
+            "draftAnalysisId" in summary
+            and summary["draftAnalysisId"] != choice.scenes.analysis_id
+        ):
+            continue
         if required_kind and summary["kind"] != required_kind:
             continue
         if (
@@ -263,6 +272,25 @@ def records(
                 if inputs is None:
                     raise ValueError("Нет источников варианта.")
                 answer = record["answer"]
+                analysis = None
+                if "draftAnalysisId" in summary:
+                    _, current = choice.scenes.check(with_edits=True)
+                    if not current:
+                        raise ValueError("Нет выбранного разбора.")
+                    analysis = dict(current)
+                if "selection" in answer:
+                    if (
+                        type(summary.get("selectionVersion")) is not int
+                        or summary["selectionVersion"] != 1
+                        or not {"memoryId", "facts", "storyDigest"} <= answer.keys()
+                    ):
+                        raise ValueError("Неверная версия отбора.")
+                elif {
+                    "draftGoal",
+                    "selectionVersion",
+                    "draftAnalysisId",
+                } & summary.keys():
+                    raise ValueError("Нет версии отбора.")
                 if "facts" not in answer and "memoryId" not in answer:
                     # Прежний формат не содержит ссылок на отдельные факты.
                     scenes = validate_scenes(answer["scenes"], inputs.story)
@@ -275,6 +303,8 @@ def records(
                         inputs.story,
                         inputs.speech,
                         Event(),
+                        analysis,
+                        summary.get("draftGoal", {}) if "selection" in answer else None,
                     )
             yield record
 
@@ -486,6 +516,11 @@ def generate(
 
     if not saved.get("memoryId") or saved["memoryId"] != options["memoryId"]:
         raise ValueError("Не совпадает версия памяти.")
+    draft_args: dict[str, Any] = {}
+    if "draftGoal" in options:
+        draft_args["goal"] = options["draftGoal"]
+    if "story" in saved["memory"] and inputs.analysis:
+        draft_args["analysis"] = dict(inputs.analysis)
     return generate_draft(
         story,
         speech,
@@ -494,4 +529,5 @@ def generate(
         stop,
         progress,
         saved["memoryId"],
+        **draft_args,
     )

@@ -21,6 +21,8 @@ STAGES = ("blocks", "scenes", "threads", "plan", "recap")
 
 
 def _answer(name: str, data: Json) -> Json:
+    if name == "storySelection":
+        return {"choices": [], "dependencies": [], "outcomes": []}
     if name == "blocks":
         count = len(data["items"])
         return {"ends": [*range(4, count, 4), count]}
