@@ -127,20 +127,30 @@ def _actors(status: Json) -> set[tuple[str, str]]:
     return set()
 
 
-class AmbiguousPronoun(ValueError):
+class ClaimFormError(ValueError):
+    """Нарушена форма одного утверждения, а не его привязка или статус."""
+
+
+class AmbiguousPronoun(ClaimFormError):
     """Местоимение не подтверждено общим исполнителем двух утверждений."""
 
 
 # @requirement REQ-GEN-011
 def _check_text(text: str, status: Json, previous: Json | None) -> None:
     if not re.search("[А-Яа-яЁё]", text) or re.search(r'[.!?][»”"]?\s+\S', text):
-        raise ValueError("Ожидается одно утверждение.")
+        raise ClaimFormError("Ожидается одно утверждение.")
     if (
         previous
         and re.match(r"(?i)^(?:(?:а|и|но|затем|потом)\s+)*(?:он|она|они|оно)\b", text)
         and (not (actors := _actors(status)) or actors != _actors(previous["status"]))
     ):
         raise AmbiguousPronoun("При смене исполнителя нельзя продолжать местоимением.")
+    check_status(text, status)
+
+
+# @requirement REQ-FACT-008
+def check_status(text: str, status: Json) -> None:
+    """Проверка статуса и отрицания не зависит от формы и перехода между частями."""
     markers = {
         "rumor": r"(?i)\b(?:слух\w*|якобы|поговар\w*|говорят|будто)\b",
         "accusation": r"(?i)\bобвин\w*\b",

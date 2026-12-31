@@ -14,7 +14,12 @@ from backend.generation.draft_structure import (
     draft_scenes,
     draft_structure,
 )
-from backend.generation.narrative import _links, draft_passage, fits_passages
+from backend.generation.narrative import (
+    PassageOverload,
+    _links,
+    draft_passage,
+    fits_passages,
+)
 from backend.generation.scenes import _input_json
 from backend.generation.story_memory import event_at, visible_fact
 from backend.generation.story_selection import prepare_selection, replay_selection
@@ -705,15 +710,28 @@ def _generate(
             if ids:
                 ranges.append(ids)
             start = end + 1
+
+        def split(index: int) -> None:
+            group = ranges[index]
+            mid = len(group) // 2
+            ranges[index : index + 1] = [group[:mid], group[mid:]]
+
+        # @requirement REQ-FACT-008
+        # @requirement REQ-PLT-002
+        # После дробления обе стадии продолжаются с конца принятого пересказа.
+        # Каждый возврат к плану добавляет границу между целыми блоками.
         weights: list[int] = []
-        for stage, name in enumerate(("plan", "recap"), 1):
+        seen_events: set[str] = set()
+        seen_sources: set[str] = set()
+        remaining: int | None = selection["wordBudget"] if selection else None
+        completed = size + 3
+        while len(answer["recap"]) < len(ranges):
+            name = "plan" if len(answer["plan"]) < len(ranges) else "recap"
             server = stages.use(limits[name])
-            visible: set[str] = set()
-            prior: set[str] = set()
-            start = 1
-            remaining: int | None = selection["wordBudget"] if selection else None
-            pending_weight = sum(weights)
-            i = 0
+            visible, prior = seen_events, seen_sources
+            i = len(answer["recap"])
+            start = ranges[i - 1][-1] + 1 if i else 1
+            pending_weight = sum(weights[i:])
             while i < len(ranges):
                 ids = ranges[i]
                 _check(stop)
@@ -763,6 +781,7 @@ def _generate(
                 options = None
                 previous_claim = None
                 word_limit = None
+                accepted = prior
                 if selection and catalogue:
                     accepted = prior.copy()
                     data = draft_plan.restrict(
@@ -783,8 +802,7 @@ def _generate(
                         data, limits, remaining, supports
                     ):
                         if len(ids) > 1:
-                            mid = len(ids) // 2
-                            ranges[i : i + 1] = [ids[:mid], ids[mid:]]
+                            split(i)
                             continue
                         if analysis and len(rows) > 1:
                             _split_author_block(
@@ -798,7 +816,6 @@ def _generate(
                                 selection,
                             )
                             continue
-                    prior = accepted
                     if remaining is not None and name == "recap":
                         # Каждому следующему абзацу нужно хотя бы одно слово.
                         # Остальное распределяем по плотности, не превращая
@@ -813,25 +830,40 @@ def _generate(
                             1 + (word_limit - 1) * weights[i] // pending_weight,
                         )
                         pending_weight -= weights[i]
-                passage = draft_passage(
-                    server,
-                    stop,
-                    name,
-                    limits[name],
-                    data,
-                    options,
-                    previous_claim,
-                    word_limit=word_limit,
-                )
-                visible = shown
+                try:
+                    passage = draft_passage(
+                        server,
+                        stop,
+                        name,
+                        limits[name],
+                        data,
+                        options,
+                        previous_claim,
+                        word_limit=word_limit,
+                    )
+                except PassageOverload:
+                    _check(stop)
+                    if not selection or len(ids) == 1:
+                        raise
+                    split(i)
+                    if name == "plan":
+                        continue
+                    del answer["plan"][i:]
+                    del weights[i:]
+                    break
+                visible, prior = shown, accepted
                 start = end + 1
+                if name == "recap":
+                    seen_events, seen_sources = visible, prior
                 if remaining is not None:
                     if name == "plan":
                         weights.append(_recap_weight(data, passage["text"]))
                     else:
                         remaining -= len(passage["text"].split())
                 answer[name].append({**scope, **passage})
-                progress(stage * size + 3 + (i + 1) * size // len(ranges), total)
+                base = size if name == "plan" else 2 * size
+                completed = max(completed, base + 3 + (i + 1) * size // len(ranges))
+                progress(completed, total)
                 i += 1
                 _check(stop)
 

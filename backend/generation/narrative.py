@@ -332,6 +332,10 @@ class _InvalidDraftReply(ServerError):
     """Повтор исчерпан именно для ответа модели, а не для ошибки сервера."""
 
 
+class PassageOverload(_InvalidDraftReply):
+    """Все три полных ответа отклонены только при проверке прозы."""
+
+
 class _SelectionViolation(ValueError):
     """Только фиксированная подсказка валидатора, без значений из ответа."""
 
@@ -416,6 +420,7 @@ def _draft_request(
     validate: Callable[[Json], None],
     *,
     instruction: str = "",
+    splittable: bool = False,
 ) -> Json:
     _check(stop)
     budget, task, retry, last_try = _draft_prompt(
@@ -425,6 +430,7 @@ def _draft_request(
     user = render(budget)
     hide_faces = stage in ("sceneText", "threadText")
     pronoun_hint = ""
+    prose_only = passage and splittable
     for attempt in range(3 if passage else 2):
         _check(stop)
         if attempt and passage:
@@ -481,6 +487,8 @@ def _draft_request(
             StructuredOutputError,
         ) as exc:
             _check(stop)
+            if not isinstance(exc, (_ProseError, draft_claims.ClaimFormError)):
+                prose_only = False
             if (
                 isinstance(exc, draft_claims.AmbiguousPronoun)
                 and stage == "recap"
@@ -499,15 +507,19 @@ def _draft_request(
                     retry = hint
             failure = exc
     if isinstance(failure, _TooLong):
-        raise ServerError(
+        raise (PassageOverload if prose_only else ServerError)(
             f"Модель превысила бюджет слов: на этот абзац с учётом резерва доступно {failure}."
         ) from failure
-    raise _InvalidDraftReply(
+    raise (PassageOverload if prose_only else _InvalidDraftReply)(
         f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}."
     ) from failure
 
 
-class _TooLong(ValueError):
+class _ProseError(ValueError):
+    """Неверная формулировка после проверки формы ответа и ссылок."""
+
+
+class _TooLong(_ProseError):
     """Модель не уложилась в явно заданный бюджет."""
 
 
@@ -520,8 +532,7 @@ _HEADING = r"(?:план|plan|threads|links|previous|анализ|коммент
 _SENTENCE_BREAK = re.compile(r'(?<=[.!?…])\s*(?=[А-ЯЁ])|(?<=[.!?…][»”"])\s+(?=[А-ЯЁ])')
 
 
-def _passage_text(value: object, stage: str, data: Json) -> str:
-    text = _russian(value)
+def _check_prose_refs(text: str, data: Json) -> None:
     # До отделения приложения проверяем ВСЁ содержимое, в том числе ссылки
     # на другую версию памяти. JSON, схема и finish_reason уже проверены.
     if re.search(r"\b[pр]\s*[-№]?\s*\d+\b|#\s*\d+", text, re.IGNORECASE):
@@ -533,6 +544,11 @@ def _passage_text(value: object, stage: str, data: Json) -> str:
         re.IGNORECASE,
     ):
         raise ValueError
+
+
+def _passage_text(value: object, stage: str, data: Json) -> str:
+    text = _russian(value)
+    _check_prose_refs(text, data)
     text = text.replace("\r\n", "\n")
     first, separator, tail = text.partition("\n\n")
     if separator:
@@ -548,18 +564,18 @@ def _passage_text(value: object, stage: str, data: Json) -> str:
         or re.match(r"(?:[-*•] |\d+[.)] )", text)
         or not re.search("[А-Яа-яЁё]", text)
     ):
-        raise ValueError
+        raise _ProseError
     # Не обрезаем лишние предложения: просим новый законченный вариант.
     sentences = _SENTENCE_BREAK.split(text)
     if len(sentences) > (1 if stage == "plan" else 2):
-        raise ValueError
+        raise _ProseError
     previous = data.get("previous")
     if previous:
         last = _SENTENCE_BREAK.split(previous)[-1]
         if last.casefold() == sentences[0].casefold() or previous.casefold() in {
             s.casefold() for s in [text, *sentences]
         }:
-            raise ValueError
+            raise _ProseError
     return text
 
 
@@ -642,6 +658,29 @@ def fits_passages(
     return True
 
 
+def _check_failed_parts(
+    parts: list[Json], options: dict[str, Json], data: Json
+) -> None:
+    # assemble мог остановиться на формулировке до чужой ссылки в следующей
+    # части. Проверяем весь ответ, прежде чем разрешить дробление.
+    if not isinstance(parts, list) or not parts:
+        raise ValueError
+    last = -1
+    texts = []
+    for part in parts:
+        if not isinstance(part, dict) or set(part) != {"sourceId", "text"}:
+            raise ValueError
+        source = options[part["sourceId"]]
+        at = source["_at"]
+        if at < last:
+            raise ValueError
+        last = at
+        text = _russian(part["text"])
+        draft_claims.check_status(text, source["status"])
+        texts.append(text)
+    _check_prose_refs(" ".join(texts), data)
+
+
 # @requirement REQ-GEN-011
 def draft_passage(
     server: Server,
@@ -656,6 +695,7 @@ def draft_passage(
 ) -> Json:
     maximum = _PASSAGE_LIMIT[stage]
     task, schema, instruction = _passage_prompt(stage, data)
+    splittable = "selectedFactIds" in data and len(data.get("blockIds", [])) > 1
 
     def render(budget: int) -> str:
         previous = data.get("previous")
@@ -700,7 +740,13 @@ def draft_passage(
 
     def validate(row: Json) -> None:
         if options is not None:
-            row.update(draft_claims.assemble(row.pop("parts"), options, previous_claim))
+            parts = row.pop("parts")
+            try:
+                row.update(draft_claims.assemble(parts, options, previous_claim))
+            except draft_claims.ClaimFormError:
+                if splittable:
+                    _check_failed_parts(parts, options, data)
+                raise
         checked = _passage_text(row["text"], stage, data)
         if options is not None and checked != row["text"]:
             raise ValueError("Нельзя обрезать утверждение.")
@@ -718,6 +764,7 @@ def draft_passage(
         render,
         validate,
         instruction=instruction,
+        splittable=splittable,
     )
     return row
 
