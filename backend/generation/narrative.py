@@ -352,6 +352,9 @@ _PRONOUN_RETRY = """
 Не начинай ни одну часть text с «он», «она», «они», «оно» даже после союза,
 «затем» или «потом», даже если так в плане или цитате. Если исполнитель неизвестен,
 опиши само событие нейтрально, не подставляй человека. Сохрани опоры."""
+_ORDER_RETRY = """
+Расположи parts по порядку строк supports, не возвращайся к более ранним строкам.
+Сохрани каждый sourceId вместе с его текстом."""
 _PARTS_LAST_TRY = """
 Свяжи части запятыми и союзами в одно или два предложения. Сохрани отдельный
 sourceId у каждой части. Не придумывай исполнителя, не пиши «Неизвестный» вместо него.
@@ -371,6 +374,7 @@ def _local_faces(user: str) -> str:
     return re.sub(r"\b[pр]\d+\b", alias, user, flags=re.IGNORECASE)
 
 
+# @requirement REQ-PLT-006
 def _draft_prompt(
     stage: str,
     limits: _Budget,
@@ -401,7 +405,7 @@ def _draft_prompt(
         - 512
     )
     if with_parts:
-        budget -= len(_PRONOUN_RETRY.encode())
+        budget -= len((_PRONOUN_RETRY + _ORDER_RETRY).encode())
         if limits.target is None:
             # У внешнего сервера стоимость enum уже включена в input_budget.
             budget -= len(json.dumps(_response_format(stage, schema)).encode())
@@ -430,6 +434,7 @@ def _draft_request(
     user = render(budget)
     hide_faces = stage in ("sceneText", "threadText")
     pronoun_hint = ""
+    order_hint = ""
     prose_only = passage and splittable
     for attempt in range(3 if passage else 2):
         _check(stop)
@@ -446,6 +451,7 @@ def _draft_request(
                 task
                 + (retry if attempt else "")
                 + pronoun_hint
+                + order_hint
                 + (last_try if attempt == 2 else "")
             )
             reply = server.chat(
@@ -489,12 +495,11 @@ def _draft_request(
             _check(stop)
             if not isinstance(exc, (_ProseError, draft_claims.ClaimFormError)):
                 prose_only = False
-            if (
-                isinstance(exc, draft_claims.AmbiguousPronoun)
-                and stage == "recap"
-                and "parts" in schema["properties"]
-            ):
-                pronoun_hint = _PRONOUN_RETRY
+            if stage == "recap" and "parts" in schema["properties"]:
+                if isinstance(exc, draft_claims.AmbiguousPronoun):
+                    pronoun_hint = _PRONOUN_RETRY
+                if isinstance(exc, draft_claims.ClaimOrderError):
+                    order_hint = _ORDER_RETRY
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
             if isinstance(exc, _MissingChoice):
@@ -687,7 +692,7 @@ def _check_failed_parts(
         source = options[part["sourceId"]]
         at = source["_at"]
         if at < last:
-            raise ValueError
+            raise draft_claims.ClaimOrderError
         last = at
         text = _russian(part["text"])
         draft_claims.check_status(text, source["status"])

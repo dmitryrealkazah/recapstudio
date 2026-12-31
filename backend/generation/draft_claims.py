@@ -127,6 +127,10 @@ def _actors(status: Json) -> set[tuple[str, str]]:
     return set()
 
 
+class ClaimOrderError(ValueError):
+    """Опора следующей части раскрыта раньше предыдущей."""
+
+
 class ClaimFormError(ValueError):
     """Нарушена форма одного утверждения, а не его привязка или статус."""
 
@@ -184,7 +188,7 @@ def assemble(
         details = source.copy()
         at = details.pop("_at")
         if at < last:
-            raise ValueError("Нарушена последовательность раскрытия утверждений.")
+            raise ClaimOrderError("Нарушена последовательность раскрытия утверждений.")
         last = at
         text = raw.strip()
         _check_text(text, source["status"], previous)
