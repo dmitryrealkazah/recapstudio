@@ -10,7 +10,11 @@ from backend.generation.dialogue import Json, _Budget
 from backend.generation.fact_roles import Sources
 from backend.generation.facts import generate_facts
 from backend.generation.story_memory import assemble
-from backend.generation.story_selection import _page_schema, prepare_selection
+from backend.generation.story_selection import (
+    _page_schema,
+    prepare_selection,
+    replay_selection,
+)
 from backend.inference.server import Cancelled, ContextOverflow, ServerError
 from tests.integration.test_fact_draft_flow import VERSION, _request
 from tests.integration.test_fact_review_flow import _TARGET, _reply
@@ -102,7 +106,8 @@ def test_schema_limits_outcomes_to_evidence_and_time_on_each_side() -> None:
     (unknown,) = [
         v for v in _branches(local, "outcomes") if v["status"]["enum"] == ["unknown"]
     ]
-    assert all(unknown[k]["enum"] == [""] for k in ("sourceId", "quote", "endId"))
+    assert unknown["endId"]["enum"] == [""]
+    assert set(unknown) == {"startId", "endId", "status", "reason"}
     # Ни чужая речь mixed, ни отрицание, ни свободный вопрос не открывают статус.
     absent = _page_schema(
         left[:1],
@@ -119,7 +124,10 @@ def test_schema_limits_outcomes_to_evidence_and_time_on_each_side() -> None:
 # @verifies REQ-PLT-004
 @pytest.mark.parametrize("bridge", [False, True])
 @pytest.mark.parametrize("suffix", ["...", "!!"])
-def test_exact_open_quote_and_answer_across_pages(bridge: bool, suffix: str) -> None:
+@pytest.mark.parametrize("compact", [False, True])
+def test_exact_open_quote_and_answer_across_pages(
+    bridge: bool, suffix: str, compact: bool
+) -> None:
     story, speech = _sources(2)
     quote = "Вопрос остался открытым"
     # При малом контексте вопрос занимает отдельную порцию между началом и ответом.
@@ -170,12 +178,19 @@ def test_exact_open_quote_and_answer_across_pages(bridge: bool, suffix: str) -> 
         ]
         if rows:
             assert bool(page["right"]) == bridge
+        if compact:
+            rows = [
+                {k: v for k, v in r.items() if k not in ("sourceId", "quote")}
+                for r in rows
+            ]
         return _reply({**EMPTY, "outcomes": rows})
 
     limits = _Budget({**_TARGET, "context": 12288}) if bridge else LIMITS
     result = prepare_selection(
         story, speech, memory, VERSION, Mock(chat=respond), Event(), limits
     )
+    if compact:
+        outcomes[1]["quote"] += "."
     assert result and result["originalOutcomes"] == outcomes
     assert result["outcomes"][0]["answersId"] == "s1"
 
@@ -266,6 +281,22 @@ def test_mixed_action_uses_event_note_not_speech_or_named_addressee() -> None:
     assert mixed["visualNote"] == {"e1": "Прячет конверт."}
     assert mixed["speech"] == {"s0": speech["segments"][0]["text"]}
     assert mixed["actors"] == ["p7"] and mixed["frameIds"] == ["f3"]
+    server.chat.return_value = _reply(
+        {
+            **EMPTY,
+            "outcomes": [
+                {
+                    "startId": "fact1",
+                    "endId": "action:e1",
+                    "status": "shown",
+                    "reason": "Письмо спрятано",
+                }
+            ],
+        }
+    )
+    compact = prepare_selection(story, speech, memory, VERSION, server, Event(), LIMITS)
+    assert compact and compact["outcomes"][0]["sourceId"] == "e1"
+    assert compact["outcomes"][0]["quote"] == "Прячет конверт."
     for source in ("s0", "e1"):
         outcome.update(sourceId=source, quote="кажется, письмо у меня")
         server.chat.return_value = _reply(answer)
@@ -558,11 +589,18 @@ def _answer() -> Json:
 
 # @verifies REQ-PLT-001
 # @verifies REQ-PLT-004
-def test_shared_outcome_with_hidden_key_and_unlinked_epilogue() -> None:
+@pytest.mark.parametrize("compact", [False, True])
+def test_shared_outcome_with_hidden_key_and_unlinked_epilogue(compact: bool) -> None:
     episode = _episode()
     before = deepcopy(episode)
     server = Mock()
-    server.chat.return_value = _reply(_answer())
+    answer = _answer()
+    if compact:
+        for rows in answer.values():
+            for row in rows:
+                for field in ("sourceId", "quote", "fromSourceId", "fromQuote"):
+                    row.pop(field, None)
+    server.chat.return_value = _reply(answer)
     result = prepare_selection(
         *episode, VERSION, server, Event(), LIMITS, minutes=1, theme="Поиск письма"
     )
@@ -580,6 +618,10 @@ def test_shared_outcome_with_hidden_key_and_unlinked_epilogue() -> None:
     assert a["prerequisiteIds"] == b["prerequisiteIds"] == ["action:v1", "action:v3"]
     assert c["status"] == "open" and c["sourceId"] == "s1"
     assert d["status"] == "unknown" and not d["endId"]
+    if compact:
+        assert c["quote"] == "Вопрос остаётся открытым."
+        assert result["dependencies"][0]["fromQuote"] == "Подкладывает ключ."
+        assert result["dependencies"][0]["quote"] == "Открывает ящик ключом."
 
 
 # @verifies REQ-FACT-007
@@ -697,9 +739,197 @@ def test_retry_replaces_whole_selection_without_echo(change: Json, hint: str) ->
     }
 
 
+def _several_sources(bridge: bool = False) -> tuple[Dialogue, Transcript, Json]:
+    story, speech = _sources(2)
+    speech["segments"][0]["text"] = (
+        "Он ждал. " * 200 if bridge else ""
+    ) + "Он открыл ящик."
+    speech["segments"][1]["text"] = "Взял письмо. Пошёл домой."
+    story["events"][0]["segmentIds"] = ["s0", "s1"]
+    story["events"].append(
+        {
+            "eventId": "last",
+            "text": "Темнело. Благодаря письму нашли отправителя.",
+            "segmentIds": [],
+            "frames": [{"frameId": "f9", "timeMs": 300}],
+        }
+    )
+    fact = _episode()[2]["facts"][0]
+    fact.update(segmentIds=["s0", "s1"], endMs=180, revealedMs=180)
+    return (
+        story,
+        speech,
+        assemble(
+            VERSION, story, speech, [fact], Sources(story, speech, None, {}, None), {}
+        ),
+    )
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-PLT-001
+@pytest.mark.parametrize("bridge", [False, True])
+def test_compact_evidence_is_exact_on_both_sides_and_reopens(bridge: bool) -> None:
+    story, speech, memory = _several_sources(bridge)
+    visited = []
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        schema = body["response_format"]["json_schema"]["schema"]
+        keys = page["evidence"]
+
+        def find(*proof: str) -> str:
+            (key,) = [k for k, v in keys.items() if v == list(proof)]
+            assert isinstance(key, str)
+            return key
+
+        answer = deepcopy(EMPTY)
+        if _branches(schema, "choices") and page["left"][0]["id"] == "fact1":
+            choices = _branches(schema, "choices")[0]["id"]["enum"]
+            assert "fact1" not in choices
+            assert find("fact1", "s0") in choices and find("fact1", "s1") in choices
+            answer["choices"] = [
+                {
+                    "id": find("fact1", "s1"),
+                    "important": True,
+                    "required": False,
+                    "reason": "Письмо найдено",
+                }
+            ]
+            answer["outcomes"] = [
+                {
+                    "startId": "fact1",
+                    "endId": "",
+                    "status": "unknown",
+                    "reason": "Неясно",
+                }
+            ]
+        if _pairs(schema, "cause"):
+            visited.append(bool(page["right"]))
+            origin = find("fact1", "s1", "Взял письмо.")
+            target = find("action:last", "last", "Благодаря письму нашли отправителя.")
+            assert _pairs(schema, "cause") == {(origin, target)}
+            assert _pairs(schema, "requires") == {
+                (find("fact1", sid), "action:last") for sid in ("s0", "s1")
+            }
+            assert schema["properties"]["dependencies"]["maxItems"] == 2
+            answer["dependencies"] = [
+                {
+                    "kind": "cause",
+                    "fromId": origin,
+                    "toId": target,
+                    "reason": "Письмо помогло поиску",
+                }
+            ]
+        return _reply(answer)
+
+    limits = _Budget({**_TARGET, "context": 12288}) if bridge else LIMITS
+    result = prepare_selection(
+        story, speech, memory, VERSION, Mock(chat=respond), Event(), limits
+    )
+    assert result and visited == [bridge]
+    (choice,) = result["choices"]
+    assert (choice["id"], choice["sourceId"], choice["quote"]) == (
+        "fact1",
+        "s1",
+        speech["segments"][1]["text"],
+    )
+    (edge,) = result["dependencies"]
+    assert (edge["fromId"], edge["fromSourceId"], edge["fromQuote"]) == (
+        "fact1",
+        "s1",
+        "Взял письмо.",
+    )
+    assert (edge["toId"], edge["sourceId"], edge["quote"]) == (
+        "action:last",
+        "last",
+        "Благодаря письму нашли отправителя.",
+    )
+    assert result["outcomes"][0]["quote"] == result["outcomes"][0]["sourceId"] == ""
+    assert result == replay_selection(memory, VERSION, result, {})
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize(
+    "error",
+    [
+        "ambiguous",
+        "foreign",
+        "partial",
+        "glued",
+        "wrong",
+        "reversed",
+        "cause",
+        "duplicate",
+        "repeat",
+    ],
+)
+def test_bad_keys_and_legacy_mismatches_reject_whole_page(error: str) -> None:
+    story, speech, memory = _several_sources()
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        first, second = [
+            k
+            for k, v in page["evidence"].items()
+            if v in (["fact1", "s0"], ["fact1", "s1"])
+        ]
+        choice: Json = {
+            "id": second,
+            "important": True,
+            "required": False,
+            "reason": "Нашёл письмо",
+        }
+        answer: Json = {**EMPTY, "choices": [choice]}
+        if error == "ambiguous":
+            choice["id"] = "fact1"
+        elif error == "foreign":
+            choice["id"] = "@999"
+        elif error == "partial":
+            choice["sourceId"] = "s1"
+        elif error in ("glued", "wrong"):
+            quote = speech["segments"][1]["text"]
+            if error == "glued":
+                quote = speech["segments"][0]["text"] + " " + quote
+            choice.update(id="fact1", sourceId="s0", quote=quote)
+        elif error == "duplicate":
+            answer["choices"].append({**choice, "id": first})
+        elif error == "repeat":
+            answer["outcomes"] = [
+                {
+                    "status": "shown",
+                    "startId": "fact1",
+                    "endId": "action:last",
+                    "reason": f"Нашли {i}",
+                }
+                for i in range(36)
+            ]
+        else:
+            a, b = (
+                ("action:last", first)
+                if error == "reversed"
+                else (second, "action:last")
+            )
+            answer["dependencies"] = [
+                {
+                    "kind": "requires" if error == "reversed" else "cause",
+                    "fromId": a,
+                    "toId": b,
+                    "reason": "Помогло письмо",
+                }
+            ]
+        return _reply(answer)
+
+    server = Mock()
+    server.chat.side_effect = respond
+    with pytest.raises(ServerError):
+        prepare_selection(story, speech, memory, VERSION, server, Event(), LIMITS)
+    assert server.chat.call_count == 2
+
+
 # @verifies REQ-GEN-008
 # @verifies REQ-PLT-001
-def test_selection_schema_and_retry_fit_context_on_58_records() -> None:
+@pytest.mark.parametrize("length", [False, True])
+def test_selection_schema_and_retry_fit_context_on_58_records(length: bool) -> None:
     story, speech, memory = _episode()
     for i in range(5, 57):
         story["events"].append(
@@ -741,6 +971,23 @@ def test_selection_schema_and_retry_fit_context_on_58_records() -> None:
             assert "cause" not in page["allowed"]
             if not retried:
                 retried = True
+                if length:
+                    reply = _reply(
+                        {
+                            **EMPTY,
+                            "outcomes": [
+                                {
+                                    "status": "shown",
+                                    "startId": "fact1",
+                                    "endId": "action:v1",
+                                    "reason": "Итог",
+                                }
+                            ]
+                            * 36,
+                        }
+                    )
+                    reply["choices"][0]["finish_reason"] = "length"
+                    return reply
                 return _reply(
                     {
                         **EMPTY,
