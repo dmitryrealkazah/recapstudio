@@ -1,10 +1,11 @@
 """Разметка диапазонов без прозы. Для публикации — отдельные срезы по правой границе."""
 
-from collections.abc import Callable, Iterator
+import json
+from collections.abc import Callable, Iterator, Sequence
 from itertools import batched, combinations, groupby, pairwise
 from threading import Event
 
-from backend.generation.dialogue import Json, _Budget, _check
+from backend.generation.dialogue import Json, _Budget, _check, _response_format
 from backend.generation.narrative import _draft_request, _InvalidDraftReply, _russian
 from backend.generation.scenes import _EVIDENCE, _draft_text, _input_json, _object
 from backend.inference.server import ContextOverflow, Server
@@ -306,27 +307,48 @@ def draft_scenes(
     blocks: list[Json],
     sources: list[list[Json]],
 ) -> list[Json]:
+    selected = bool(blocks) and "selectedFactIds" in blocks[0]
     task = (
         _RULES
         + """
 Разбей блоки items на сцены по месту, времени и развитию действия. Один непрерывный
-разговор обычно составляет одну сцену. Не дроби его по репликам. ends — возрастающие
-глобальные номера n последних блоков сцен. join=true, только если первая сцена
+разговор обычно составляет одну сцену. Не дроби его по репликам. """
+        + (
+            "В ends заполни поле endField каждого блока: 1 — последний блок сцены, иначе 0."
+            if selected
+            else "ends — возрастающие\nглобальные номера n последних блоков сцен."
+        )
+        + """ join=true, только если первая сцена
 продолжает предыдущий блок previous. При previous=null обязательно join=false."""
     )
 
     def request(start: int, end: int) -> Json:
+        ids = range(start + 1, end + 1)
+        schema = _object(
+            {
+                "join": {"type": "boolean"},
+                "ends": _mask(ids, last=True) if selected else _ENDS,
+            }
+        )
+
         def render(budget: int) -> str:
             def view(limit: int) -> Json:
                 data = _block_view(blocks, sources, start, end, limit)
+                if selected:
+                    for item in data["items"]:
+                        item["endField"] = f"s{item['n']}"
                 data["previous"] = (
                     _clip(blocks[start - 1]["text"], limit) if start else None
                 )
                 return data
 
+            if selected:
+                budget -= _schema_cost(limits, "scenes", schema)
             return _pack(budget, view, [r for part in sources[start:end] for r in part])
 
         def validate(row: Json) -> None:
+            if selected:
+                row["ends"] = _members(row["ends"], ids)
             _ends(row, start, end)
             if type(row["join"]) is not bool or (not start and row["join"]):
                 raise ValueError
@@ -337,7 +359,7 @@ def draft_scenes(
             "scenes",
             limits,
             task + f" Последний end={end}.",
-            _object({"join": {"type": "boolean"}, "ends": _ENDS}),
+            schema,
             render,
             validate,
         )
@@ -442,6 +464,7 @@ def _scene_view(
     extra: Json,
     *,
     compact: bool = False,
+    pages: dict[int, int] | None = None,
 ) -> str:
     scenes = answer["scenes"]
     ranges = []
@@ -470,7 +493,7 @@ def _scene_view(
             "scenes": [
                 [
                     i,
-                    s["importance"],
+                    pages[i] if pages is not None else s["importance"],
                     _clip(s["title"], limit),
                     _clip(s["summary"], limit * 2),
                 ]
@@ -500,7 +523,7 @@ def _scene_view(
             ]
         return data
 
-    if compact:
+    if compact or pages is not None:
         return _pack(budget, view, rows, minimum=8)
     return _pack(budget, view, rows, minimum=24 if "threads" in extra else 48)
 
@@ -540,6 +563,259 @@ def _line_schema(*, optional: bool = False) -> Json:
     )
 
 
+def _mask(ids: Sequence[int], *, last: bool = False) -> Json:
+    return _object(
+        {
+            f"s{i}": {**_INT, "enum": [1] if last and i == ids[-1] else [0, 1]}
+            for i in ids
+        }
+    )
+
+
+def _members(value: Json, ids: Sequence[int]) -> list[int]:
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {f"s{i}" for i in ids}
+        or any(type(bit) is not int or bit not in (0, 1) for bit in value.values())
+    ):
+        raise ValueError
+    return [i for i in ids if value[f"s{i}"]]
+
+
+def _schema_cost(limits: _Budget, stage: str, schema: Json) -> int:
+    # При явном назначении _Budget уже вычел схему.
+    return (
+        0
+        if limits.target is not None
+        else len(json.dumps(_response_format(stage, schema)).encode())
+    )
+
+
+# @requirement REQ-PLT-001
+# @requirement REQ-FACT-008
+def _selected_lines(
+    server: Server,
+    stop: Event,
+    limits: _Budget,
+    task: str,
+    ids: Sequence[int],
+    render: Callable[[int], str],
+    validate: Callable[[Json], None],
+    *,
+    pages: dict[int, int] | None = None,
+) -> Json:
+    """Ограничение на размер ответа, а не на число линий и связей каталога."""
+    bridge = pages is not None
+    stage = "bridges" if bridge else "threads"
+    task += """
+В каждой линии sceneIds — объект: для каждой видимой сцены N поле sN равно 1,
+если она входит в линию, иначе 0. Не перечисляй номера. Линии могут пересекаться.
+Каждая линия непустая. Не повторяй линии и пары. Упорядочь линии по спискам
+включённых номеров, связи по (fromScene,toScene). После after продолжай строго
+после указанных списков, только для указанных массивов. Нет продолжения — [].
+Не заполняй массивы до лимита без оснований."""
+    line = _object({"sceneIds": _mask(ids)})
+    edge = _object(
+        {
+            "fromScene": {**_INT, "enum": list(ids[:-1] or ids)},
+            "toScene": {**_INT, "enum": list(ids[1:] or ids)},
+        }
+    )
+    # Оценка по байтам JSON; половина места на каждую коллекцию.
+    # При полном массиве продолжаем с последней позиции без повторения истории.
+    capacity = (limits.reply - _size({"threads": [], "links": []})) // 2
+    sizes = {
+        "threads": _size({"sceneIds": dict.fromkeys((f"s{i}" for i in ids), 1)}) + 1,
+        "links": _size({"fromScene": ids[-1], "toScene": ids[-1]}) + 1,
+    }
+    if max(sizes.values()) > capacity:
+        raise ContextOverflow("Маска сцен не помещается в ответ модели.")
+    counts = {
+        "threads": (1 << len(ids)) - 1,
+        "links": sum(
+            pages is None or pages[a] != pages[b] for a, b in combinations(ids, 2)
+        ),
+    }
+    result: Json = {"threads": [], "links": []}
+    reserve = _size({"after": {"threads": list(ids), "links": [ids[-1], ids[-1]]}})
+
+    def request(after: Json, caps: dict[str, int]) -> Json:
+        schema = _object(
+            {
+                k: {
+                    "type": "array",
+                    "minItems": int(k == "threads" and not bridge and not after),
+                    "maxItems": caps[k],
+                    "items": item,
+                }
+                for k, item in (("threads", line), ("links", edge))
+            }
+        )
+
+        def payload(budget: int) -> str:
+            budget -= _schema_cost(limits, stage, schema) + reserve
+            if not after:
+                return render(budget)
+            return _input_json({**json.loads(render(budget)), "after": after})
+
+        def check(data: Json) -> None:
+            if not all(isinstance(data[k], list) for k in result):
+                raise ValueError
+            lines = data["threads"]
+            if any(not isinstance(t, dict) or set(t) != {"sceneIds"} for t in lines):
+                raise ValueError
+            for t in lines:
+                t["sceneIds"] = _members(t["sceneIds"], ids)
+            if after and not lines and not bridge:
+                _checked_structure(data, ids[0] - 1, ids[-1], optional=True)
+            else:
+                validate(data)
+            for k, values in (
+                ("threads", [t["sceneIds"] for t in lines]),
+                ("links", [[l["fromScene"], l["toScene"]] for l in data["links"]]),
+            ):
+                if len({tuple(v) for v in values}) != len(values):
+                    raise ValueError
+                if len(values) > caps[k]:
+                    raise ValueError
+                if k in after and any(v <= after[k] for v in values):
+                    raise ValueError
+                if (
+                    values
+                    and len(values) == caps[k]
+                    and len(result[k]) + len(values) < counts[k]
+                    and values != sorted(values)
+                ):
+                    raise ValueError
+
+        return _draft_request(server, stop, stage, limits, task, schema, payload, check)
+
+    after: Json = {}
+    while True:
+        _check(stop)
+        caps = {
+            k: min(counts[k] - len(result[k]), capacity // sizes[k])
+            if not after or k in after
+            else 0
+            for k in result
+        }
+        part = request(after, caps)
+        after = {}
+        for k, rows in part.items():
+            result[k].extend(rows)
+            if rows and len(rows) == caps[k] and len(result[k]) < counts[k]:
+                row = rows[-1]
+                after[k] = (
+                    row["sceneIds"]
+                    if k == "threads"
+                    else [row["fromScene"], row["toScene"]]
+                )
+        if not after:
+            return result
+
+
+type _Line = tuple[int, ...]
+
+
+# @requirement REQ-PLT-001
+# @requirement REQ-GEN-011
+def _continue_bridges(
+    server: Server,
+    stop: Event,
+    limits: _Budget,
+    fragments: list[_Line],
+    catalogues: list[set[int]],
+    scenes: list[Json],
+    render: Callable[[Sequence[int], int, Json], str],
+) -> list[_Line]:
+    """Подтверждаем только объединения, недоступные в одном каталоге."""
+    task = (
+        _RULES
+        + """
+line и candidates содержат глобальные номера сцен. scenes: [номер, порция, название, описание].
+Какой один фрагмент вместе со ВСЕЙ line образует одну подтверждённую сюжетную линию?
+Сверяй с исходными свидетельствами. При расхождении с описанием приоритет у changes.
+Верни в join локальный ключ этого фрагмента. Общая сцена или герои сами по себе
+не основание для объединения. Независимые линии сохрани отдельно: none.
+При нехватке данных или сомнении — uncertain."""
+    )
+
+    def choose(line: _Line, options: list[_Line]) -> _Line | None:
+        _check(stop)
+        candidates = {f"t{i}": row for i, row in enumerate(options)}
+        choices = ["none", "uncertain", *candidates]
+        schema = _object({"join": {"type": "string", "enum": choices}})
+
+        def payload(budget: int) -> str:
+            ids = sorted(set(line).union(*options))
+            return render(
+                ids,
+                budget - _schema_cost(limits, "bridgeJoin", schema),
+                {"line": line, "candidates": candidates},
+            )
+
+        def validate(data: Json) -> None:
+            if data["join"] not in choices:
+                raise ValueError
+
+        try:
+            result = _draft_request(
+                server, stop, "bridgeJoin", limits, task, schema, payload, validate
+            )
+        except ContextOverflow:
+            if len(options) == 1:
+                raise
+            mid = len(options) // 2
+            return choose(line, options[:mid]) or choose(line, options[mid:])
+        return candidates.get(result["join"])
+
+    def boundary(row: _Line) -> tuple[int, int, _Line]:
+        return max(scenes[i - 1]["throughMs"] for i in row), row[-1], row
+
+    originals = sorted(set(fragments), key=boundary)
+    consumed: set[_Line] = set()
+    confirmed: dict[_Line, int] = {}
+
+    def candidates(line: _Line, end: int) -> list[_Line]:
+        current = set(line)
+        views = [view for view in catalogues if view.issuperset(current)]
+        return [
+            row
+            for row in originals[:end]
+            if not current.issuperset(row)
+            and not current.issubset(row)
+            and not any(view.issuperset(row) for view in views)
+        ]
+
+    # Каждая пара исходных фрагментов доступна независимо от других решений.
+    # Убираем выбранное только из текущего запроса, не из общего каталога.
+    for end, line in enumerate(originals):
+        _check(stop)
+        options = candidates(line, end)
+        while options and (other := choose(line, options)):
+            options.remove(other)
+            consumed.update((line, other))
+            confirmed[tuple(sorted(set(line).union(other)))] = end
+
+    # Для каждой подтверждённой пары — один путь дальнейшего продолжения.
+    # Не перебираем подмножества: на каждом шаге добавляется хотя бы одна
+    # сцена и проверяется вся новая линия, а не только общий фрагмент.
+    extended: set[_Line] = set()
+    for line, end in list(confirmed.items()):
+        while line not in extended:
+            _check(stop)
+            extended.add(line)
+            options = candidates(line, end)
+            if not options or not (other := choose(line, options)):
+                break
+            consumed.update((line, other))
+            line = tuple(sorted(set(line).union(other)))
+            confirmed.setdefault(line, end)
+    return list(
+        dict.fromkeys(row for row in [*originals, *confirmed] if row not in consumed)
+    )
+
+
 # @requirement REQ-FACT-008
 def _bridges(
     server: Server,
@@ -548,14 +824,22 @@ def _bridges(
     answer: Json,
     page_ends: list[int],
     structure: Json,
+    sources: list[list[Json]],
 ) -> Json:
     """Общий проход не пишет текста. Сопоставляем и несоседние части каталога."""
+    selection = "selection" in answer
     task = (
         _RULES
         + """
 Найди только подтверждённые сюжетные линии и связи МЕЖДУ разными порциями.
 scenes: [глобальный номер сцены, номер порции, название, описание]. В каждой линии
-threads перечисли в sceneIds подтверждающие сцены по возрастанию без повторов.
+threads """
+        + (
+            "отметь в sceneIds подтверждающие сцены."
+            if selection
+            else "перечисли в sceneIds подтверждающие сцены по возрастанию без повторов."
+        )
+        + """
 В links укажи связь от ранней сцены fromScene к поздней toScene. Начало и конец
 каждой линии и связи должны быть в разных порциях. Используй только номера сцен
 из этого каталога, не заполняй пробелы. Совпадения героев недостаточно.
@@ -571,28 +855,35 @@ threads перечисли в sceneIds подтверждающие сцены �
     linked = {(l["fromScene"], l["toScene"]) for l in structure["links"]}
     additions: Json = {"threads": [], "links": []}
 
+    def overview(ids: Sequence[int], budget: int, extra: Json) -> str:
+        # @requirement REQ-PLT-006
+        if selection:
+            return _scene_view(answer, list(ids), sources, budget, extra, pages=pages)
+        return _pack(
+            budget,
+            lambda limit: {
+                **extra,
+                "memoryId": answer["memoryId"],
+                "throughMs": max(scenes[i - 1]["throughMs"] for i in ids),
+                "scenes": [
+                    [
+                        i,
+                        pages[i],
+                        _clip(scenes[i - 1]["title"], limit),
+                        _clip(scenes[i - 1]["summary"], limit * 2),
+                    ]
+                    for i in ids
+                ],
+            },
+            [],
+            minimum=8,
+        )
+
     def request(ids: tuple[int, ...]) -> Json:
         visible = set(ids)
 
         def render(budget: int) -> str:
-            return _pack(
-                budget,
-                lambda limit: {
-                    "memoryId": answer["memoryId"],
-                    "throughMs": max(scenes[i - 1]["throughMs"] for i in ids),
-                    "scenes": [
-                        [
-                            i,
-                            pages[i],
-                            _clip(scenes[i - 1]["title"], limit),
-                            _clip(scenes[i - 1]["summary"], limit * 2),
-                        ]
-                        for i in ids
-                    ],
-                },
-                [],
-                minimum=8,
-            )
+            return overview(ids, budget, {})
 
         def validate(data: Json) -> None:
             _checked_structure(data, 0, len(scenes), optional=True)
@@ -603,6 +894,10 @@ threads перечисли в sceneIds подтверждающие сцены �
                 if not visible.issuperset(refs) or pages[refs[0]] == pages[refs[-1]]:
                     raise ValueError
 
+        if "selection" in answer:
+            return _selected_lines(
+                server, stop, limits, task, ids, render, validate, pages=pages
+            )
         return _draft_request(
             server,
             stop,
@@ -614,25 +909,46 @@ threads перечисли в sceneIds подтверждающие сцены �
             validate,
         )
 
-    # При длинном каталоге каждую пару частей видим вместе хотя бы один раз.
-    # Одна и та же связь внутри части может встретиться в нескольких ответах.
-    chunks = list(batched(pages, 32 * limits.scale))
-    for ids in (
-        [chunks[0]] if len(chunks) == 1 else (a + b for a, b in combinations(chunks, 2))
-    ):
+    def visit(ids: tuple[int, ...], catalogues: list[set[int]]) -> list[_Line]:
+        _check(stop)
         if pages[ids[0]] == pages[ids[-1]]:
-            continue
-        result = request(ids)
-        for t in result["threads"]:
-            key = tuple(t["sceneIds"])
-            if key not in seen:
-                seen.add(key)
-                additions["threads"].append(t)
+            return []
+        try:
+            result = request(ids)
+        except ContextOverflow:
+            if "selection" not in answer or len(ids) <= 2:
+                raise
+            # Маска тоже занимает контекст. Не теряем пары между половинами.
+            return [
+                line
+                for a, b in combinations(batched(ids, (len(ids) + 3) // 4), 2)
+                for line in visit(a + b, catalogues)
+            ]
+        catalogues.append(set(ids))
         for link in result["links"]:
             pair = (link["fromScene"], link["toScene"])
             if pair not in linked:
                 linked.add(pair)
                 additions["links"].append(link)
+        return [tuple(t["sceneIds"]) for t in result["threads"]]
+
+    # При длинном каталоге каждую пару частей видим вместе хотя бы один раз.
+    # Одна и та же связь внутри части может встретиться в нескольких ответах.
+    chunks = list(batched(pages, 32 * limits.scale))
+    catalogues: list[set[int]] = []
+    lines: list[_Line] = []
+    for ids in (
+        [chunks[0]] if len(chunks) == 1 else (a + b for a, b in combinations(chunks, 2))
+    ):
+        lines.extend(visit(ids, catalogues))
+    if selection and len(catalogues) > 1 and len(lines) > 1:
+        lines = _continue_bridges(
+            server, stop, limits, lines, catalogues, scenes, overview
+        )
+    for key in lines:
+        if key not in seen:
+            seen.add(key)
+            additions["threads"].append({"sceneIds": list(key)})
     return additions
 
 
@@ -658,12 +974,20 @@ blockRanges — диапазоны исходных блоков. Подробн
 """
     )
     if boundaries:
-        task += """Разметь план в порядке показа. Объединяй соседние сцены одного этапа.
-Верни только ends: возрастающие номера последних сцен пунктов."""
+        task += (
+            "Разметь план в порядке показа. Объединяй соседние сцены одного этапа.\n"
+        )
+        task += (
+            "В ends для каждой сцены N верни поле sN: 1 — последний номер пункта, иначе 0."
+            if "selection" in answer
+            else "Верни только ends: возрастающие номера последних сцен пунктов."
+        )
         schema = _object({"ends": _ENDS})
     else:
-        task += """Выдели сюжетные линии threads. Каждая содержит непустой список sceneIds
-по возрастанию без повторов. Сцена может входить в разные линии. В links укажи
+        task += "Выдели сюжетные линии threads. "
+        if "selection" not in answer:
+            task += "Каждая содержит непустой список sceneIds\nпо возрастанию без повторов. "
+        task += """Сцена может входить в разные линии. В links укажи
 только подтверждённые связи ранней сцены fromScene с более поздней toScene.
 Соседство или общие герои не доказывают связь. Если связей нет, верни links: []."""
         schema = _line_schema()
@@ -672,10 +996,17 @@ blockRanges — диапазоны исходных блоков. Подробн
         # Один общий сосед позволяет установить связь через границу порций.
         left = start if boundaries else max(0, start - 1)
         ids = list(range(left + 1, end + 1))
+        current = (
+            _object({"ends": _mask(ids, last=True)})
+            if boundaries and "selection" in answer
+            else schema
+        )
 
         def render(budget: int) -> str:
             extra: Json = {}
             if boundaries:
+                if "selection" in answer:
+                    budget -= _schema_cost(limits, "boundaries", current)
                 extra["threads"] = [
                     part
                     for t in answer["threads"]
@@ -690,17 +1021,21 @@ blockRanges — диапазоны исходных блоков. Подробн
 
         def validate(data: Json) -> None:
             if boundaries:
+                if "selection" in answer:
+                    data["ends"] = _members(data["ends"], ids)
                 _ends(data, start, end)
             else:
                 _checked_structure(data, left, end)
 
+        if not boundaries and "selection" in answer:
+            return _selected_lines(server, stop, limits, task, ids, render, validate)
         return _draft_request(
             server,
             stop,
             "boundaries" if boundaries else "threads",
             limits,
             task + (f" Последний end={end}." if boundaries else ""),
-            schema,
+            current,
             render,
             validate,
         )
@@ -716,7 +1051,7 @@ blockRanges — диапазоны исходных блоков. Подробн
                 result[key].extend(page[key])
     if not boundaries:
         if len(page_ends) > 1:
-            extra = _bridges(server, stop, limits, answer, page_ends, result)
+            extra = _bridges(server, stop, limits, answer, page_ends, result, sources)
             result["threads"].extend(extra["threads"])
             result["links"].extend(extra["links"])
         _write_lines(server, stop, limits, answer, sources, result)

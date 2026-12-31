@@ -36,6 +36,14 @@ from tests.integration.test_story_selection_flow import _answer as selection_rep
 from tests.integration.test_story_selection_flow import _episode
 
 
+def _separate_threads(data: Json) -> Json:
+    ids = [row[0] for row in data["scenes"]]
+    return {
+        "threads": [{"sceneIds": {f"s{n}": int(n == i) for n in ids}} for i in ids],
+        "links": [],
+    }
+
+
 def respond(body: Json) -> Json:
     stage, data = _request(body)
     if stage in ("storySelection", "selectionCheck"):
@@ -169,14 +177,7 @@ def test_split_scene_uses_actual_source_not_previous_cursor(owner: int) -> None:
                     >= fact["endMs"]
                 )
             if name == "threads":
-                return _reply(
-                    {
-                        "threads": [
-                            {"sceneIds": [i]} for i in range(1, len(expected) + 1)
-                        ],
-                        "links": [],
-                    }
-                )
+                return _reply(_separate_threads(data))
         if name in ("plan", "recap"):
             assert data["sceneIds"] == [owner]
             if owner != 1:
@@ -250,9 +251,7 @@ def test_simultaneous_shared_fact_preserves_snapshot_order(shared_first: bool) -
         name, data = _request(body)
         if name == "threads":
             assert [r[1] for r in data["sources"]] == expected
-            return _reply(
-                {"threads": [{"sceneIds": [1]}, {"sceneIds": [2]}], "links": []}
-            )
+            return _reply(_separate_threads(data))
         return _reply(_answer(name, data))
 
     with patch(
@@ -383,7 +382,9 @@ def test_plan_boundaries_and_small_context(long_block: bool) -> None:
                 <= 12288 - 2048
             )
         if name == "boundaries":
-            return _reply({"ends": [2, 3]})
+            return _reply(
+                {"ends": {f"s{s[0]}": int(s[0] in (2, 3)) for s in data["scenes"]}}
+            )
         if name in ("plan", "recap") and "Авторский текст целиком" in str(data):
             seen.append((name, data["throughMs"]))
         return _reply(_answer(name, data))
@@ -510,7 +511,7 @@ def test_recap_density_and_two_complete_claims_in_a_long_plan(
     def chat(body: Json) -> Json:
         stage, data = _request(body)
         if stage == "boundaries":
-            return _reply({"ends": [s[0] for s in data["scenes"]]})
+            return _reply({"ends": {f"s{s[0]}": 1 for s in data["scenes"]}})
         if stage not in ("plan", "recap"):
             return _reply(_answer(stage, data))
         n = data["sceneIds"][0]

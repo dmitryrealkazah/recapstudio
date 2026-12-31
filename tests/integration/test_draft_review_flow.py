@@ -17,7 +17,11 @@ from backend.generation.story_memory import assemble
 from backend.inference.server import ServerError
 from backend.ipc import insight_commands, recheck_commands
 from backend.project import Draft, create_project
-from tests.integration.test_draft_selection_flow import _series, respond
+from tests.integration.test_draft_selection_flow import (
+    _separate_threads,
+    _series,
+    respond,
+)
 from tests.integration.test_fact_draft_flow import VERSION, _answer, _request, passage
 from tests.integration.test_fact_review_flow import _ROLES, _TARGET, _reply
 from tests.integration.test_fact_roles_flow import _claim
@@ -403,14 +407,7 @@ def test_draft_owner_and_release_blocks_are_independent(
     def write(body: Json) -> Json:
         stage, data = _request(body)
         if stage == "threads":
-            return _reply(
-                {
-                    "threads": [
-                        {"sceneIds": [i]} for i in range(1, len(edits["scenes"]) + 1)
-                    ],
-                    "links": [],
-                }
-            )
+            return _reply(_separate_threads(data))
         return _reply(_answer(stage, data))
 
     choice = Mock(

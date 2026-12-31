@@ -271,7 +271,7 @@ def test_recap_reserves_the_next_paragraph_without_cutting_claims(case: str) -> 
     def chat(body: Json) -> Json:
         stage, data = _request(body)
         if stage == "boundaries":
-            return _reply({"ends": [1, 2]})
+            return _reply({"ends": {f"s{s[0]}": 1 for s in data["scenes"]}})
         if stage != "recap":
             return _reply(_answer(stage, data))
         sid = data["supports"][0]["sourceId"]

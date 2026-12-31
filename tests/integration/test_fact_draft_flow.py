@@ -35,10 +35,24 @@ def _answer(name: str, data: Json) -> Json:
         count = len(data["items"])
         return {"ends": [*range(4, count, 4), count]}
     if name == "scenes":
+        if "endField" in data["items"][0]:
+            last = data["items"][-1]["n"]
+            return {
+                "join": False,
+                "ends": {
+                    item["endField"]: int(item["n"] == last) for item in data["items"]
+                },
+            }
         return {"join": False, "ends": [data["items"][-1]["n"]]}
     if name == "sceneText":
         return {"title": "Семья", "summary": "Разговор дома.", "importance": "high"}
     if name == "threads":
+        if "selected" in data:
+            mask = {f"s{s[0]}": 1 for s in data["scenes"]}
+            return {
+                "threads": [] if "after" in data else [{"sceneIds": mask}],
+                "links": [],
+            }
         return {"threads": [{"sceneIds": [s[0] for s in data["scenes"]]}], "links": []}
     if name == "bridges":
         return {"threads": [], "links": []}
@@ -51,6 +65,9 @@ def _answer(name: str, data: Json) -> Json:
             "links": [{"text": "Продолжение встречи."} for _ in data["links"]],
         }
     if name == "boundaries":
+        if "selected" in data:
+            last = data["scenes"][-1][0]
+            return {"ends": {f"s{s[0]}": int(s[0] == last) for s in data["scenes"]}}
         return {"ends": [data["scenes"][-1][0]]}
     text = data["facts"][0]["text"] if data["facts"] else "Стемнело."
     if "supports" in data and text.startswith("Он "):
