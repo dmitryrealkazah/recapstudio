@@ -123,6 +123,7 @@ _POSSESSIVE = re.compile(
 )
 
 
+# @requirement REQ-FACT-008
 def _attributed_suspicion(claim: Json, source: Json) -> bool:
     """Только пересказ прямой реплики, не доказательство её содержания."""
     name = source.get("directName")
@@ -134,8 +135,11 @@ def _attributed_suspicion(claim: Json, source: Json) -> bool:
         or statement["verb"].casefold() != "подозреваю"
         or source.get("report")
         or _QUOTED.search(source["text"])
-        or _QUOTED.search(claim["claim"])
-        or re.search(r"[?;]", claim["claim"])
+        # При сверке токенов кавычки и двоеточие могли исчезнуть из ответа.
+        or any(
+            _QUOTED.search(text) or re.search(r"[?;]", text)
+            for text in (claim["text"], claim["claim"])
+        )
     ):
         return False
     a, b = _pair(source, claim)
@@ -143,7 +147,6 @@ def _attributed_suspicion(claim: Json, source: Json) -> bool:
         a["speaker"] not in {"я", "говорящий"}
         or a["actor"] != a["speaker"]
         or a["action"] != "подозревать"
-        or b["action"] != a["action"]
         or b["actor"] != name
         or b["speaker"] not in ("", name)
         or a["addressee"]
@@ -153,10 +156,14 @@ def _attributed_suspicion(claim: Json, source: Json) -> bool:
     ):
         return False
     reported = re.fullmatch(
-        re.escape(name) + r" (подозревала?|подозревает) что (.+)",
+        re.escape(name) + r" (подозревала?|подозревает|заподозрила?) что (.+)",
         _norm(claim["claim"]),
     )
     if not reported:
+        return False
+    verb = reported[1]
+    expected = "заподозрить" if verb.startswith("за") else a["action"]
+    if b["action"] != expected:
         return False
     body = _norm(source["text"]).partition(" что ")[2]
     if (
@@ -170,7 +177,12 @@ def _attributed_suspicion(claim: Json, source: Json) -> bool:
     if any(w in _UNRESOLVED or _POSSESSIVE.fullmatch(w) for w in body.split()):
         return False
     if "меня" in body.split():
-        pronoun = {"подозревала": "нее", "подозревал": "него"}.get(reported[1])
+        pronoun = {
+            "подозревала": "нее",
+            "подозревал": "него",
+            "заподозрила": "нее",
+            "заподозрил": "него",
+        }.get(verb)
         original_body = re.split(r"(?i)\bчто\b", source["text"], maxsplit=1)[-1]
         if (
             not pronoun
