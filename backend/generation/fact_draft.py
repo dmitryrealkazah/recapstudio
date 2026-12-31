@@ -14,6 +14,7 @@ from backend.generation.draft_structure import (
 )
 from backend.generation.narrative import _links, draft_passage
 from backend.generation.scenes import _input_json
+from backend.generation.story_memory import event_at, visible_fact
 from backend.inference.local_api import Target
 from backend.inference.server import Server
 
@@ -44,6 +45,19 @@ def _batches(windows: list[list[Json]], budget: int) -> list[list[Json]]:
 
 def _union(rows: Iterable[Json], field: str) -> list[str]:
     return list(dict.fromkeys(i for row in rows for i in row[field]))
+
+
+def _references(rows: list[Json]) -> Json:
+    if "actionIds" not in rows[0]:
+        return {}
+    return {key: _union(rows, key) for key in ("actionIds", "segmentIds")}
+
+
+def _sources(rows: list[Json]) -> Json:
+    return {
+        "actionIds": [r["action"]["id"] for r in rows if "action" in r],
+        "segmentIds": _union(rows, "segmentIds"),
+    }
 
 
 # @requirement REQ-FACT-008
@@ -109,6 +123,7 @@ def _point(blocks: list[Json], scene_numbers: list[int], ids: list[int]) -> Json
         "sceneIds": list(dict.fromkeys(scene_numbers[i - 1] for i in ids)),
         "blockIds": ids,
         "factIds": _union(rows, "factIds"),
+        **_references(rows),
     }
 
 
@@ -118,6 +133,7 @@ def _thread(scenes: list[Json], ids: list[int]) -> Json:
         "memoryId": rows[0]["memoryId"],
         "throughMs": rows[-1]["throughMs"],
         "factIds": _union(rows, "factIds"),
+        **_references(rows),
     }
 
 
@@ -131,7 +147,11 @@ def validate_draft(
     stop: Event,
 ) -> None:
     """Повторяем привязку к первоисточникам, не доверяем даже согласованной подмене ID."""
-    if answer["memoryId"] != memory_id or answer["facts"] != memory["facts"]:
+    if (
+        answer["memoryId"] != memory_id
+        or answer["facts"] != memory["facts"]
+        or answer.get("storyDigest") != memory.get("storyDigest")
+    ):
         raise ValueError("Вариант относится к другой памяти.")
     windows = timeline(story, speech, memory, memory_id, stop)
     scenes = answer["scenes"]
@@ -159,6 +179,7 @@ def validate_draft(
                     "throughMs": rows[-1]["timeMs"],
                     "eventIds": _union(rows, "eventIds"),
                     "factIds": [f["id"] for r in rows for f in r["facts"]],
+                    **(_sources(rows) if "story" in memory else {}),
                 },
             )
             blocks.append(block)
@@ -174,6 +195,7 @@ def validate_draft(
                 "memoryId": memory_id,
                 "throughMs": blocks[-1]["throughMs"],
                 "factIds": _union(scene["blocks"], "factIds"),
+                **_references(scene["blocks"]),
             },
         )
     if window != len(windows) or not answer["threads"]:
@@ -241,9 +263,35 @@ def generate_draft(
         "recap": [],
     }
     facts = {f["id"]: f for f in memory["facts"]}
-    # У связи единственный срез: фраза могла закончиться до события,
-    # которое её включает. Не возвращаем позднюю ссылку из полной памяти.
-    facts.update(_relation_slices(windows))
+    relations = _relation_slices(windows)
+    if "story" in memory:
+        answer["storyDigest"] = memory["storyDigest"]
+        indexed = {e["eventId"]: e for e in memory["story"]["events"]}
+        frames = {f["frameId"]: f for f in memory["story"]["frames"]}
+        # У одного ID теперь возможны два среза: до и после опорного кадра.
+        # Не подставляем поздний снимок вместо исходного факта.
+        for key, row in relations.items():
+            if "previousStatements" in row:
+                facts[key] = {
+                    **facts[key],
+                    "previousStatements": row["previousStatements"],
+                }
+    else:
+        facts.update(relations)
+
+    def at_time(rows: list[Json], through: int) -> list[Json]:
+        if "story" not in memory:
+            return rows
+        result = []
+        for item in rows:
+            updated = dict(item)
+            if item["eventIds"]:
+                event = indexed[item["eventIds"][0]]
+                updated["roles"] = event_at(event, frames, through)["roles"]
+                updated["throughMs"] = through
+            result.append(updated)
+        return result
+
     segments = {s["segmentId"]: s for s in speech["segments"]}
     events = {e["eventId"]: e for e in story["events"]}
     size = len(batches)
@@ -259,9 +307,20 @@ def generate_draft(
             cursor = 0
             for block in groups:
                 rows = batch[cursor : cursor + block["itemCount"]]
+                if "story" in memory:
+                    block.update(_sources(rows))
                 cursor += len(rows)
                 blocks.append(block)
-                sources.append(rows)
+                details = at_time(rows, block["throughMs"])
+                if "story" in memory:
+                    for item in details:
+                        item["facts"] = [
+                            visible_fact(
+                                facts[f["id"]], block["throughMs"], set(f["eventIds"])
+                            )
+                            for f in item["facts"]
+                        ]
+                sources.append(details)
             cuts.add(len(blocks))
             progress(n, total)
         # Один разговор может пересекать несколько границ знания.
@@ -273,6 +332,9 @@ def generate_draft(
             sources,
         )
         answer["scenes"] = scenes
+        if "story" in memory:
+            for scene in scenes:
+                scene.update(_references(scene["blocks"]))
         numbers = [i for i, s in enumerate(scenes, 1) for _ in s["blocks"]]
         progress(size + 1, total)
         structure = draft_structure(
@@ -292,18 +354,24 @@ def generate_draft(
         progress(size + 3, total)
         for stage, name in enumerate(("plan", "recap"), 1):
             server = stages.use(limits[name])
+            visible: set[str] = set()
             start = 1
             for i, end in enumerate(sorted(cuts)):
                 _check(stop)
                 scope = _point(blocks, numbers, list(range(start, end + 1)))
                 rows = [r for source in sources[start - 1 : end] for r in source]
+                rows = at_time(rows, scope["throughMs"])
+                visible.update(_union(rows, "eventIds"))
                 start = end + 1
                 # Ни заголовки целых сцен, ни тексты блоков из более широкого
                 # запроса не могут пронести будущее в текущий фрагмент.
                 data = {
                     **scope,
                     "facts": [
-                        snapshot(facts[k], scope["throughMs"]) for k in scope["factIds"]
+                        visible_fact(facts[k], scope["throughMs"], visible)
+                        if "story" in memory
+                        else snapshot(facts[k], scope["throughMs"])
+                        for k in scope["factIds"]
                     ],
                     "speech": [segments[k] for k in _union(rows, "segmentIds")],
                     "events": [
@@ -312,6 +380,7 @@ def generate_draft(
                             "timeMs": r["timeMs"],
                             "segmentIds": events[r["eventIds"][0]]["segmentIds"],
                             "text": r["text"],
+                            **{k: r[k] for k in ("action", "roles") if k in r},
                             **(
                                 {"visualNote": r["visualNote"]}
                                 if "visualNote" in r

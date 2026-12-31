@@ -240,8 +240,7 @@
           @if (p.factIds && p.throughMs !== undefined) {
             <details class="evidence">
               <summary>Источники к {{ time(p.throughMs) }} · {{ p.factIds.join(', ') || 'только события' }}</summary>
-              @for (id of p.factIds; track id) {
-                @let f = draftFacts().get(id)!;
+              @for (f of draftEvidence()[$index]; track f.id) {
                 <article>
                   <strong>{{ f.id }} · {{ kinds[f.kind] }} · {{ time(f.revealedMs ?? f.endMs) }}</strong>
                   <p>{{ f.text }} @if (f.certainty) { · {{ certainty[f.certainty] }} }</p>
@@ -275,7 +274,7 @@
                     @let phrase = segments().get(sid)!;
                     <p>{{ sid }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
                   }
-                  @for (eid of visibleEvents(f, p.throughMs); track eid) {
+                  @for (eid of f.eventIds; track eid) {
                     <button class="ask" [disabled]="locked()" (click)="ask.emit({id: eid, claim: p.text})">Спросить о событии {{ eid }}</button>
                   } @empty { <small>Без связанного события</small> }
                 </article>

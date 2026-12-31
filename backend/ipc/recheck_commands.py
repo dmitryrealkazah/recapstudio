@@ -192,6 +192,14 @@ def read(choice: Selection) -> dict[str, object]:
             records = insight_commands.records(choice, identity, inputs=inputs)
             if identity:
                 record = next(records, None)
+                if (
+                    record
+                    and record["summary"]["kind"] == "facts"
+                    and "story" in record["answer"]
+                ):
+                    # memoryId в IPC обозначает зависимость от другой записи.
+                    # Сама память, как и прежде, открывается по insightId.
+                    record["answer"].pop("memoryId")
                 return {
                     "result": {**record["answer"], **record["summary"]}
                     if record
@@ -292,7 +300,7 @@ def run(
             )
         else:
             answer = insight_commands.generate(
-                choice, inputs, options, saved, stop, progress
+                choice, inputs, options, saved, stop, progress, memory_id=identity
             )
             prefix = insight_commands.prefix(
                 choice, options["kind"] in insight_commands.NARRATIVE_KINDS
@@ -300,6 +308,10 @@ def run(
             summary["insightId"] = identity
         summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
         record: dict[str, Any] = {"summary": summary, "answer": answer}
+        if options.get("kind") in ("facts", "draft") and "storyDigest" in answer:
+            record["storyBinding"] = insight_commands.story_binding(
+                choice, saved, record
+            )
         if options.get("kind") in insight_commands.NARRATIVE_KINDS:
             record["binding"] = insight_commands.binding(inputs, saved, record)
         data = json.dumps(record, ensure_ascii=False).encode()

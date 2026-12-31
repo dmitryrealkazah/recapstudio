@@ -278,6 +278,7 @@ if __name__ == "__main__":
         stop: Event,
         progress: Callable[[int, int], None],
         speakers: Any = None,
+        memory_id: str | None = None,
     ) -> object:
         if (root / "offline").exists():
             raise ValueError("Нет сервера")

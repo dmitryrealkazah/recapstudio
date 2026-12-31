@@ -149,12 +149,33 @@ export class Insights {
   relationText(f: Fact) {
     const r = f.relation!;
     return `${r.fromId} → ${r.toId} · ${r.negated ? 'не ' : ''}${r.predicate} · ${this.relationStatus[r.status]}: ` +
-      `${r.holderId || 'говорящий не установлен'} · с ${this.time(f.revealedMs!)} · ${f.segmentIds[0]}`;
+      `${r.holderId || 'говорящий не установлен'} · с ${this.time(f.knowledgeEvidenceMs ?? f.revealedMs!)} · ${f.segmentIds[0]}`;
   }
 
-  visibleEvents(f: Fact, through: number) {
-    if (!f.relation) return f.eventIds;
-    return f.eventIds.filter(id => this.draftBlocks().some(b => b.throughMs! <= through && b.eventIds.includes(id)));
+  // @requirement REQ-FACT-008
+  private factAt(f: Fact, through: number, eventTimes: Map<string, number>, indexed: boolean): Fact {
+    const eventIds = f.eventIds.filter(id => (eventTimes.get(id) ?? Infinity) <= through);
+    if (!indexed) return f.relation ? { ...f, eventIds } : f;
+    const frames = f.frames?.filter(frame => frame.timeMs !== null && frame.timeMs <= through &&
+      (frame.segmentIds.length || frame.eventIds.some(id => eventIds.includes(id))));
+    const shown = new Set(frames?.map(frame => frame.frameId));
+    const roles = { ...f.roles };
+    const participants = f.participants && { ...f.participants };
+    const hidden = new Set<string>();
+    let attributed = (f.knowledgeEvidenceMs ?? 0) <= through;
+    if (participants) for (const key of this.participants) {
+      const person = participants[key];
+      if (!person.frameIds?.some(id => !shown.has(id))) continue;
+      if (key === 'speaker') attributed = false;
+      hidden.add(person.characterId);
+      participants[key] = { characterId: '', basis: 'unknown', segmentId: person.segmentId };
+      roles[key] = '';
+    }
+    const knowledge = (f.knowledge ?? []).map(k => ({ ...k, sinceMs: Math.max(k.sinceMs, f.knowledgeEvidenceMs ?? 0) }))
+      .filter(k => k.sinceMs <= through && !hidden.has(k.characterId));
+    return { ...f, eventIds, frames, participants, roles, knowledge, knownBy: knowledge.map(k => k.person),
+      kind: f.knowledge?.length && !knowledge.length ? 'uncertain' : f.kind,
+      relation: attributed ? f.relation : undefined, relationTarget: attributed ? f.relationTarget : undefined };
   }
   readonly basis = { direct: 'Совпадение речи и движения губ', profile: 'Гипотеза по голосовому профилю',
     narrator: 'Возможный рассказчик', unknown: 'Личность не установлена', phrase: 'По словам в реплике',
@@ -380,16 +401,25 @@ export class Insights {
     }
     const before = new Set<number>();
     const after = new Set<number>();
+    for (const f of facts) if (f.knowledgeEvidenceMs !== undefined) {
+      const refs = f.participants?.speaker.frameIds ?? [];
+      const frames = f.frames?.filter(frame => refs.includes(frame.frameId)) ?? [];
+      if (!f.relation?.holderId || f.knowledgeEvidenceMs <= f.endMs ||
+        !Number.isInteger(f.knowledgeEvidenceMs) || frames.some(frame => frame.timeMs === null) ||
+        f.knowledgeEvidenceMs !== Math.max(...frames.map(frame => frame.timeMs!))) return false;
+    }
     const times = new Map(facts.map(f => {
       const at = Math.max(f.endMs, ...f.segmentIds.map(id => embargo.get(id) ?? 0));
       if (f.relation) { before.add(at); after.add(at); }
       if (at > f.endMs || f.kind === 'knowledge' || f.certainty === 'admission' || f.certainty === 'confirmed') before.add(at);
       if (f.kind === 'suspicion') after.add(at);
-      for (const k of f.knowledge ?? []) if (k.sinceMs > at) {
-        before.add(k.sinceMs);
-        after.add(k.sinceMs);
+      const disclosures = (f.knowledge ?? []).map(k => Math.max(at, k.sinceMs));
+      if (f.knowledgeEvidenceMs !== undefined) disclosures.push(Math.max(at, f.knowledgeEvidenceMs));
+      for (const time of disclosures) if (time > at) {
+        before.add(time);
+        after.add(time);
       }
-      return [f.id, [...new Set([at, ...(f.knowledge ?? []).map(k => Math.max(at, k.sinceMs))])].sort((a, b) => a - b)];
+      return [f.id, [...new Set([at, ...disclosures])].sort((a, b) => a - b)];
     }));
     if (times.size !== facts.length) return false;
     let prefix = 0;
@@ -461,9 +491,14 @@ export class Insights {
     });
   }
 
-  readonly draftFacts = computed(() => {
+  readonly draftEvidence = computed(() => {
     const r = this.result();
-    return new Map((r?.kind === 'draft' ? r.facts ?? [] : []).map(f => [f.id, f]));
+    if (r?.kind !== 'draft' || !r.facts) return [];
+    const facts = new Map(r.facts.map(f => [f.id, f]));
+    const indexed = !!r.storyDigest || r.facts.some(f => f.knowledgeEvidenceMs !== undefined);
+    const times = new Map<string, number>();
+    for (const block of this.draftBlocks()) for (const id of block.eventIds) times.set(id, block.throughMs!);
+    return r.recap.map(p => p.factIds!.map(id => this.factAt(facts.get(id)!, p.throughMs!, times, indexed)));
   });
 
   readonly draftBlocks = computed(() => {

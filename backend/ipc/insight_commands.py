@@ -144,6 +144,26 @@ def binding(inputs: Inputs, saved: dict[str, Any], record: dict[str, Any]) -> st
     ).hexdigest()
 
 
+# @requirement REQ-FACT-008
+def story_binding(
+    choice: Selection, saved: dict[str, Any], record: dict[str, Any]
+) -> str:
+    # Сцены и обычный пересказ не входят в область версии хронологии.
+    return sha256(
+        json.dumps(
+            [
+                prefix(choice, False),
+                record["summary"],
+                record["answer"],
+                saved.get("speakers"),
+                saved.get("memory", {}).get("storyDigest"),
+            ],
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+
+
 def records(
     choice: Selection,
     identity: str | None,
@@ -173,6 +193,32 @@ def records(
             key
             == prefix(choice, summary["kind"] in NARRATIVE_KINDS) + summary["insightId"]
         ):
+            sources = None
+            if (
+                identity
+                and summary["kind"] in ("facts", "draft")
+                and (
+                    "storyBinding" in record
+                    or "story" in record["answer"]
+                    or "storyDigest" in record["answer"]
+                )
+            ):
+                from backend.generation.story_memory import checked
+
+                inputs = inputs or choice.inputs()
+                if inputs is None:
+                    raise ValueError("Нет источников истории.")
+                if summary["kind"] == "facts" and "memoryId" in summary:
+                    raise ValueError("Память не может зависеть от другой памяти.")
+                sources = dependencies(choice, summary, inputs)
+                if record.get("storyBinding") != story_binding(choice, sources, record):
+                    raise ValueError("Изменились версия или содержание истории.")
+                if (
+                    summary["kind"] == "facts"
+                    and checked(record["answer"], identity, inputs.story, inputs.speech)
+                    is None
+                ):
+                    raise ValueError("Нет истории выбранной памяти.")
             if (
                 identity
                 and summary["kind"] in NARRATIVE_KINDS
@@ -225,7 +271,7 @@ def records(
                     validate_draft(
                         answer,
                         summary["memoryId"],
-                        dependencies(choice, summary)["memory"],
+                        (sources or dependencies(choice, summary, inputs))["memory"],
                         inputs.story,
                         inputs.speech,
                         Event(),
@@ -246,7 +292,13 @@ def dependencies(
         if field not in options:
             continue
         record = next(
-            records(choice, options[field], chronology_only=True, required_kind=kind),
+            records(
+                choice,
+                options[field],
+                chronology_only=True,
+                required_kind=kind,
+                inputs=inputs,
+            ),
             None,
         )
         if record is None or record["summary"]["kind"] != kind:
@@ -294,6 +346,8 @@ def generate(
     saved: dict[str, Any],
     stop: Event,
     progress: Callable[[int, int], None],
+    *,
+    memory_id: str | None = None,
 ) -> dict[str, Any]:
     story, speech = inputs.story, inputs.speech
     if options["kind"] == "speakers":
@@ -386,6 +440,7 @@ def generate(
             stop,
             progress,
             speakers=speakers,
+            memory_id=memory_id,
             **extra,
         )
     if options["kind"] == "verification":

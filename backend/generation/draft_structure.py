@@ -62,10 +62,12 @@ def _pack(
     # один факт может иметь разные knownBy в разных блоках.
     remaining = budget - _size(data)
     details: Json = {}
+    # @requirement REQ-PLT-006
     for row in sorted(
         rows,
         key=lambda r: (
-            not any(
+            "action" not in r
+            and not any(
                 f["kind"] in ("knowledge", "suspicion")
                 or f.get("certainty") in ("confirmed", "admission")
                 for f in r["facts"]
@@ -75,6 +77,20 @@ def _pack(
         if remaining < 1:
             break
         for key, values in (
+            (
+                "eventEvidence",
+                [
+                    {
+                        "eventIds": row["eventIds"],
+                        "timeMs": row["timeMs"],
+                        "throughMs": row.get("throughMs", row["timeMs"]),
+                        "roles": row["roles"],
+                        **({"action": row["action"]} if "action" in row else {}),
+                    }
+                ]
+                if "roles" in row
+                else [],
+            ),
             ("facts", row["facts"]),
             (
                 "speech",
@@ -266,6 +282,8 @@ def _block_view(
         visual = [r["visualNote"] for r in sources[i] if "visualNote" in r]
         if visual:
             item["visualNote"] = [_clip(v, limit) for v in visual]
+        if "actionIds" in b:
+            item["actionIds"] = b["actionIds"]
         items.append(item)
     return {"memoryId": blocks[0]["memoryId"], "items": items}
 
@@ -430,7 +448,11 @@ def _scene_view(
         for part in sources[a:b]
         for r in part
     ]
-    refs = [[scenes[i - 1]["throughMs"], scenes[i - 1]["factIds"]] for i in ids]
+    refs = [
+        [s["throughMs"], s["factIds"], *([s["actionIds"]] if "actionIds" in s else [])]
+        for i in ids
+        for s in [scenes[i - 1]]
+    ]
 
     def view(limit: int) -> Json:
         data: Json = {
@@ -610,7 +632,7 @@ def draft_structure(
         _RULES
         + """
 scenes: [глобальный номер, значимость, название, описание]. Используй только номера
-из этой порции, не начинай нумерацию заново. sources — [время, ID фактов] или
+из этой порции, не начинай нумерацию заново. sources — [время, ID фактов, при наличии ID действий] или
 blockRanges — диапазоны исходных блоков. Подробности свидетельств могут быть неполными.
 """
     )

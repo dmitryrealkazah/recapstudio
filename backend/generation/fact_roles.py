@@ -89,6 +89,19 @@ def _address(text: str, value: str) -> bool:
     return bool(re.search(rf"(?i)(?:^|[,!?.]\s*){re.escape(value)}\s*[,!?.]", text))
 
 
+# @requirement REQ-CAST-012
+def possible_introduction(text: str, value: str) -> bool:
+    # В расшифровке «Имя, это мой ...» запятая могла заменить тире.
+    return bool(
+        value
+        and re.search(
+            rf"(?i)(?:^|[.!?…])[\s—–-]*{re.escape(value)}\s*[,—–-]\s*"
+            r"это\s+(?:мой|моя|мо[её]|наш|наша|наше)\b",
+            text,
+        )
+    )
+
+
 def _quoted_first(value: str, text: str) -> bool:
     return _words(value) in _FIRST and bool(_QUOTED.search(text))
 
@@ -108,6 +121,37 @@ def _predicate(clause: str, predicate: str) -> bool:
                 w.startswith(stem) and w[len(stem) :] in endings for w in clause.split()
             )
     return False
+
+
+_NEGATED_AUXILIARY = re.compile(
+    r"\bне (?:буд(?:у|ешь|ет|ем|ете|ут)|стал[аои]?|с?мог(?:ла|ло|ли|у|ут)?|с?мож(?:ешь|ет|ем|ете))"
+    r"(?: (?:мне|тебе|ему|ей|нам|вам|им|меня|тебя|его|ее|нас|вас|их))?$"
+)
+
+
+def action_polarity(text: str, action: str) -> bool | None:
+    """Отрицание выбранного действия, включая связку с вспомогательным глаголом."""
+    verb = _words(action).removeprefix("не ").split()
+    if not verb:
+        return None
+    found = []
+    for clause in re.split(r"[,;:.!?…]", text):
+        words = _words(clause).split()
+        for i, word in enumerate(words):
+            if _predicate(word, verb[0]):
+                direct = i > 0 and words[i - 1] == "не"
+                if "не" in words[:i] and re.search(r"(?:ть|ти|чь)(?:ся|сь)?$", word):
+                    # Лишь тесная связка «не буду [вам] мешать». Через
+                    # другое действие отрицание не переносим. Двойное
+                    # отрицание «не мог не признаться» не интерпретируем.
+                    prefix = " ".join(words[: i - 1] if direct else words[:i])
+                    auxiliary = bool(_NEGATED_AUXILIARY.search(prefix))
+                    if direct == auxiliary:
+                        return None
+                    found.append(True)
+                else:
+                    found.append(direct)
+    return found[0] if len(found) == 1 else None
 
 
 def _unique(ids: list[str]) -> None:
@@ -271,7 +315,7 @@ class Sources:
         if not _contains(text, value) or _quoted_first(value, text):
             return False
         if role == "addressee":
-            return word not in _FIRST
+            return word not in _FIRST and not possible_introduction(text, value)
         if _address(text, value):
             return False
         state = roles.get("state") if role == "subject" else ""
@@ -345,20 +389,24 @@ class Sources:
             return candidates == {word}
         return True
 
+    def speaker(self, key: str) -> Json:
+        hint = self.hints.get(key, {})
+        return {
+            "characterId": hint.get("faceId", ""),
+            "basis": hint.get(
+                "basis", "narrator" if hint.get("status") == "narrator" else "unknown"
+            ),
+            "segmentId": key,
+            "reason": hint.get("reason", ""),
+            "frameIds": hint.get("frameIds", []),
+        }
+
     def _person(self, role: str, value: str, key: str, ids: list[str]) -> Json:
         hint = self.hints.get(key, {})
-        basis = hint.get(
-            "basis", "narrator" if hint.get("status") == "narrator" else "unknown"
-        )
+        basis = hint.get("basis")
         text = self.segments[key]["text"]
         if role == "speaker":
-            return {
-                "characterId": hint.get("faceId", ""),
-                "basis": basis,
-                "segmentId": key,
-                "reason": hint.get("reason", ""),
-                "frameIds": hint.get("frameIds", []),
-            }
+            return self.speaker(key)
         unknown = {"characterId": "", "basis": "unknown", "segmentId": key}
         if not value:
             return unknown

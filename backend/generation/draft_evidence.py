@@ -6,6 +6,7 @@ from threading import Event
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json, _check
 from backend.generation.relations import check_relation
+from backend.generation.story_memory import checked, event_at, visible_fact
 
 
 def _ids(values: list[str]) -> set[str]:
@@ -82,6 +83,7 @@ def timeline(
         raise ValueError("Неверная версия источников.")
     segments = {s["segmentId"]: s for s in speech["segments"]}
     events = {e["eventId"]: e for e in story["events"]}
+    index = checked(memory, memory_id, story, speech)
     _ids([s["segmentId"] for s in speech["segments"]])
     _ids([e["eventId"] for e in story["events"]])
     _ids([f["id"] for f in memory["facts"]])
@@ -130,6 +132,7 @@ def timeline(
     # Сначала собираем все запреты. Иначе другая запись памяти может раскрыть
     # ту же реплику через текст, роли или повторный запрос исходных фраз.
     reveals: dict[int, list[Json]] = {}
+    view = visible_fact if index else snapshot
     before: set[int] = set()
     after: set[int] = set()
     for fact in memory["facts"]:
@@ -145,15 +148,21 @@ def timeline(
             before.add(at)
         if fact["kind"] == "suspicion":
             after.add(at)
-        reveals.setdefault(at, []).append(snapshot(fact, at))
-        for t in sorted(
-            {k["sinceMs"] for k in fact.get("knowledge", []) if k["sinceMs"] > at}
-        ):
+        reveals.setdefault(at, []).append(view(fact, at))
+        disclosures = {k["sinceMs"] for k in fact.get("knowledge", [])}
+        if index and "knowledgeEvidenceMs" in fact:
+            # В том числе признание или отрицание без записи knowledge.
+            disclosures.add(fact["knowledgeEvidenceMs"])
+        for t in sorted(t for t in disclosures if t > at):
             before.add(t)
             after.add(t)
-            reveals.setdefault(t, []).append(snapshot(fact, t))
+            reveals.setdefault(t, []).append(view(fact, t))
 
     shown: dict[int, list[Json]] = {}
+    if index:
+        frames = {f["frameId"]: f for f in index["frames"]}
+        indexed = {e["eventId"]: e for e in index["events"]}
+        actions = {a["id"]: a for a in index["actions"]}
     prefix = 0
     for event in events.values():
         _check(stop)
@@ -185,6 +194,12 @@ def timeline(
                 "memoryId": memory_id,
             }
         )
+        # @requirement REQ-PLT-006
+        if index:
+            entry = event_at(indexed[event["eventId"]], frames, prefix)
+            shown[prefix][-1]["roles"] = entry["roles"]
+            if "actionId" in entry:
+                shown[prefix][-1]["action"] = actions[entry["actionId"]]
 
     windows: list[list[Json]] = []
     current: list[Json] = []
@@ -196,7 +211,7 @@ def timeline(
             windows.append(current)
             current = []
         for fact in reveals.get(t, []):
-            if "relation" in fact:
+            if index or "relation" in fact:
                 fact["eventIds"] = [key for key in fact["eventIds"] if key in visible]
             item = next(
                 (

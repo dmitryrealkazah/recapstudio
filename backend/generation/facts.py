@@ -20,6 +20,7 @@ from backend.generation.fact_roles import PEOPLE as _PEOPLE
 from backend.generation.fact_roles import InvalidFact as _InvalidFact
 from backend.generation.relations import relation_fact
 from backend.generation.scenes import _input_json, _object, _text
+from backend.generation.story_memory import assemble, story_slice
 from backend.inference.local_api import StructuredOutputError, Target, connect
 from backend.inference.server import ContextOverflow, Server, ServerError
 
@@ -172,6 +173,8 @@ def differences(expected: Json, actual: Json) -> list[Json]:
 # @requirement REQ-FACT-001
 def relevant(memory: Json, start_ms: int, end_ms: int) -> list[Json]:
     """Предыстория и локальные свидетельства, только уже завершённые."""
+    if "story" in memory:
+        return list(story_slice(memory, end_ms)["facts"]) if start_ms < end_ms else []
     return [
         fact
         for fact in memory["facts"]
@@ -439,14 +442,21 @@ def generate_facts(
     faces: Annotations | None = None,
     frame_time: Callable[[str], int] | None = None,
     grid: FrameGrid | None = None,
+    memory_id: str | None = None,
 ) -> Json:
     _check(stop)
     if story["transcriptId"] != speech["transcriptId"]:
         raise ValueError("Хронология относится к другой расшифровке.")
     phrases = sorted(speech["segments"], key=lambda s: s["startMs"])
     links = Sources(story, speech, speakers, faces or {}, frame_time, grid)
+
+    def result(rows: list[Json]) -> Json:
+        if memory_id is None:
+            return {"facts": rows}
+        return assemble(memory_id, story, speech, rows, links, faces or {})
+
     if not phrases:
-        return {"facts": []}
+        return result([])
     # Не передаём имена кандидатов: группировка по всей серии может раскрыть их позже.
     hints = list(links.hints.values())
     candidates = _candidates(phrases, hints)
@@ -480,7 +490,14 @@ def generate_facts(
                 sources = {s["segmentId"]: s for s in previous + part}
                 schema = _schema(list(sources))
                 user = _input_json({"previous": rows(previous), "speech": rows(part)})
-                system = _SYSTEM + retry
+                system = _SYSTEM
+                if memory_id is not None:
+                    system += (
+                        "\nСлух или обвинение — reported, не подтверждение поступка. "
+                        "План не означает исполнения. Сохрани отрицание в text и action или state. "
+                        "Если имя может представлять третье лицо, пунктуация не доказывает обращения."
+                    )
+                system += retry
                 try:
                     if len((system + user).encode()) + 256 > budget.input_budget(
                         "facts", schema
@@ -578,4 +595,4 @@ def generate_facts(
     facts.sort(key=lambda f: (f["endMs"], f["startMs"]))
     for number, fact in enumerate(facts, 1):
         fact["id"] = f"fact{number}"
-    return {"facts": facts}
+    return result(facts)

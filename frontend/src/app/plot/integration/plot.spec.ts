@@ -90,6 +90,72 @@ const models = { events: target };
 const sceneModels = { blocks: target };
 const storyModels = { recap: target };
 
+// @verifies REQ-FACT-008
+it.each([false, true])('показывает автора и событие только с опорного кадра, признание: %s', async admission => {
+  const text = admission ? 'Я отец Лены.' : 'Я знаю, что Виктор — отец Лены.';
+  const chronology = [{ ...events[0], frames: [{ frameId: 'late', timeMs: 500 }] }, ...events.slice(1)];
+  const { root, click, calls, reply, settle } = await setup([source], events, { cast: { events: chronology } }, text);
+  reply(calls('scenes')[0], { analysis });
+  await settle();
+  const saved = { kind: 'draft', memoryId: 'm', insightId: 'd', target: null, elapsedMs: 42 };
+  await click(root.querySelector<HTMLButtonElement>('app-insights .toggle')!);
+  reply(calls('insights')[0], { items: [saved] });
+  await settle();
+  const unknown = { segmentId: 's', basis: 'unknown', characterId: '' };
+  const speaker = { ...unknown, basis: 'direct', characterId: 'P1', frameIds: ['voice'], reason: 'По артикуляции' };
+  const fact = { id: 'f1', text, kind: admission ? 'uncertain' : 'knowledge', important: true,
+    certainty: admission ? 'admission' : 'reported',
+    roles: { subject: admission ? 'Я' : 'Виктор', state: 'отец Лены' }, segmentIds: ['s'], eventIds: ['e1'],
+    startMs: 25, endMs: 330, revealedMs: 330, knownBy: admission ? [] : ['я'],
+    frames: [{ frameId: 'voice', timeMs: 500, segmentIds: ['s'], eventIds: [] },
+      { frameId: 'late', timeMs: 500, segmentIds: [], eventIds: ['e1'] }],
+    participants: { speaker, subject: admission ? speaker : { ...unknown, basis: 'phrase', characterId: 'P2' },
+      actor: unknown, addressee: unknown },
+    relation: { fromId: admission ? 'P1' : 'P2', toId: 'P3', predicate: 'отец', negated: false,
+      holderId: 'P1', status: admission ? 'admission' : 'knowledge' },
+    relationTarget: { ...unknown, basis: 'phrase', characterId: 'P3', quote: 'Лены' },
+    knowledge: admission ? [] : [{ person: 'я', characterId: 'P1', kind: 'knowledge', sinceMs: 330 }] };
+  for (const [i, [time, repeat]] of ([[500, true], [500, false], [0, false], [510, true]] as const).entries()) {
+    const ref = { memoryId: 'm', factIds: ['f1', 'f2'] };
+    const blocks = [{ ...ref, text, throughMs: 330, eventIds: [] },
+      ...(repeat ? [{ ...ref, text, throughMs: time, eventIds: ['e1'] }] : []),
+      { ...ref, text: 'Уход.', throughMs: 2300, factIds: [], eventIds: repeat ? ['e2', 'e3'] : ['e1', 'e2', 'e3'] }];
+    const plan = blocks.map((b, n) => ({ ...b, sceneIds: [1], blockIds: [n + 1] }));
+    await click(root.querySelector<HTMLButtonElement>('[data-kind=draft]')!);
+    reply(calls('insight')[i], { result: { ...saved,
+      ...(time ? { storyDigest: 'new' } : {}),
+      facts: [{ ...fact, ...(time ? { knowledgeEvidenceMs: time } : {}) },
+        { ...fact, id: 'f2', relation: undefined, relationTarget: undefined, knownBy: ['я'],
+          kind: 'knowledge', knowledge: [{ person: 'я', characterId: 'P1', kind: 'knowledge', sinceMs: time || 330 }] }],
+      scenes: [{ ...analysis.scenes[0], ...ref, blocks, throughMs: 2300 }],
+      threads: [{ ...ref, throughMs: 2300, sceneIds: [1], title: 'Семья', text }],
+      links: [], plan, recap: plan } });
+    await settle();
+    if (time && (!repeat || time !== 500)) expect(root.textContent).toContain('Анализ не соответствует источникам');
+    else {
+      const details = root.querySelectorAll('app-insights details.evidence');
+      expect(details).toHaveLength(blocks.length);
+      if (!time) {
+        expect(details[0].textContent).toContain('P1');
+        expect(details[0].querySelectorAll('button.ask')).toHaveLength(1);
+        continue;
+      }
+      const [early, late] = Array.from(details);
+      expect(early.textContent).toContain(text);
+      expect(early.textContent).not.toMatch(/P1|По артикуляции|Кадр voice|Кадр late|Знание|событии e1/);
+      expect(early.querySelector('.relation')).toBeNull();
+      expect(early.querySelectorAll('button.ask')).toHaveLength(0);
+      expect(late.querySelector('.relation')?.textContent).toContain(
+        `${admission ? 'Признание' : 'Узнавание'}: P1 · с 00:00:00.500`);
+      expect(late.textContent).toContain('По артикуляции');
+      expect(late.textContent).toContain('Кадр voice');
+      expect(late.textContent).toContain('Знание · я P1 · с 00:00:00.500');
+      expect(late.textContent).not.toContain('P1 · с 00:00:00.330');
+      expect(late.querySelectorAll('button.ask')).toHaveLength(2);
+    }
+  }
+});
+
 // @verifies REQ-FACT-001
 it('показывает направление, источник и момент подозрения, отвергает подмену участника или цитаты', async () => {
   const text = 'Я подозреваю, что Виктор — отец Лены.';

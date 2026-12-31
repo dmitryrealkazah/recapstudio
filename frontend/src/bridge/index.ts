@@ -167,6 +167,7 @@ export type Fact = {
   participants?: Record<FactRole, Participant>;
   certainty?: 'reported' | 'confirmed' | 'admission' | 'uncertain';
   knowledge?: { person: string; characterId: string; sinceMs: number; kind: Fact['kind'] }[];
+  knowledgeEvidenceMs?: number;
   relationTarget?: Participant;
   relation?: {
     fromId: string; toId: string; predicate: string; negated: boolean; holderId: string;
@@ -191,7 +192,7 @@ export type InsightSummary = InsightInputs & {
 type DraftSources = { memoryId: string; throughMs: number; factIds: string[] };
 type DraftPoint = Fragment & Partial<DraftSources> & { blockIds?: number[] };
 type Draft = {
-  kind: 'draft'; facts?: Fact[];
+  kind: 'draft'; facts?: Fact[]; storyDigest?: string;
   scenes: (Omit<Scene, 'blocks'> & Partial<DraftSources> & {
     blocks: (Scene['blocks'][number] & Partial<DraftSources>)[];
   })[];
