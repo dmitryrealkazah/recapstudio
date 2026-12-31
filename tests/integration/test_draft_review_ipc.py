@@ -10,7 +10,7 @@ from backend.cache.files import publish_new
 from backend.generation.dialogue import Json
 from backend.ipc import insight_commands, recheck_commands, scene_commands
 from backend.project import Draft, create_project
-from tests.integration.test_draft_review_flow import GOAL, extract
+from tests.integration.test_draft_review_flow import GOAL, assert_model_choice, extract
 from tests.integration.test_draft_selection_flow import analysis, respond
 from tests.integration.test_fact_review_flow import _TARGET
 from tests.integration.test_facts_flow import _fact
@@ -65,6 +65,8 @@ def test_draft_report_is_bound_to_its_own_inputs(tmp_path: Path) -> None:
             run({"kind": "draft", "memoryId": memory, "draftGoal": GOAL})["insightId"]
             for _ in range(2)
         ]
+    for key in drafts:
+        assert_model_choice(next(insight_commands.records(choice, key))["answer"])
     options = {
         "kind": "draftReview",
         "draftId": drafts[0],

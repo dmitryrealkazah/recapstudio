@@ -570,7 +570,17 @@ def test_recap_density_and_two_complete_claims_in_a_long_plan(
 def test_shorter_draft_keeps_required_chain_and_only_its_sources() -> None:
     story, speech, memory = _episode()
     goal = {"minutes": 1, "wordsPerMinute": 14, "includeIds": ["action:v4"]}
-    server = Mock(chat=Mock(side_effect=respond))
+
+    def write(body: Json) -> Json:
+        stage, data = _request(body)
+        if stage == "recap" and data["selectedActionIds"]:
+            assert data["includeIds"] == ["action:v4"]
+            return _reply(
+                {"parts": [{"sourceId": "action:v4", "text": "Достаёт письмо."}]}
+            )
+        return respond(body)
+
+    server = Mock(chat=Mock(side_effect=write))
     with patch("backend.generation.dialogue.connect", return_value=nullcontext(server)):
         short, long = [
             generate_draft(
@@ -607,6 +617,8 @@ def test_shorter_draft_keeps_required_chain_and_only_its_sources() -> None:
     assert all("дождь" not in str(d) and "action:v2" not in str(d) for d in first)
     assert "action:v4" not in str(first[0])
     assert first[1]["events"][-1]["action"]["frameIds"] == ["f4"]
+    (claim,) = short["recap"][-1]["claims"]
+    assert claim["sourceId"] == "action:v4" and claim["frameIds"] == ["f4"]
     validate_draft(short, VERSION, memory, story, speech, Event(), goal=goal)
     for key in ("scenes", "threads", "plan", "recap"):
         bad = deepcopy(short)

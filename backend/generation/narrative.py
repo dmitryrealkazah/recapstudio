@@ -497,6 +497,10 @@ def _draft_request(
                 pronoun_hint = _PRONOUN_RETRY
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
+            if isinstance(exc, _MissingChoice):
+                hint = "\nПропущен выбор автора. Перепиши абзац с отдельной частью для каждого ID из includeIds."
+                if len(hint.encode()) <= len(retry.encode()):
+                    retry = hint
             if isinstance(exc, _TooLong):
                 hint = f"\nС учётом резерва напиши абзац заново, не более {exc} слов всего, сохрани опоры."
                 if len(hint.encode()) <= len(retry.encode()):
@@ -506,6 +510,8 @@ def _draft_request(
                 if len(hint.encode()) <= len(retry.encode()):
                     retry = hint
             failure = exc
+    if isinstance(failure, _MissingChoice):
+        raise ServerError(f"В пересказе пропущен выбор автора: {failure}.") from failure
     if isinstance(failure, _TooLong):
         raise (PassageOverload if prose_only else ServerError)(
             f"Модель превысила бюджет слов: на этот абзац с учётом резерва доступно {failure}."
@@ -513,6 +519,10 @@ def _draft_request(
     raise (PassageOverload if prose_only else _InvalidDraftReply)(
         f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}."
     ) from failure
+
+
+class _MissingChoice(ValueError):
+    """Модель не сослалась на явно выбранный автором источник."""
 
 
 class _ProseError(ValueError):
@@ -602,7 +612,11 @@ changes, legacy отмечает редакцию без указания пол
             task += f"\nОколо {data['targetWords']} слов."
     if stage == "plan":
         goal = "Напиши пункт плана одним очень коротким предложением."
+        if data.get("includeIds"):
+            goal += " Обязательно отрази содержание каждого источника из includeIds — это выбор автора."
     elif "supports" in data:
+        if data.get("includeIds"):
+            task += "\nДля каждого ID из includeIds обязательно изложи выбор автора отдельной частью parts с этим sourceId."
         string = {"type": "string", "minLength": 1}
         ids = [row["sourceId"] for row in data["supports"]]
         part = _object({"text": string, "sourceId": {"type": "string", "enum": ids}})
@@ -747,6 +761,12 @@ def draft_passage(
                 if splittable:
                     _check_failed_parts(parts, options, data)
                 raise
+            # @requirement REQ-FACT-008
+            if data.get("includeIds"):
+                cited = {claim["sourceId"] for claim in row["claims"]}
+                missing = [key for key in data["includeIds"] if key not in cited]
+                if missing:
+                    raise _MissingChoice(", ".join(missing))
         checked = _passage_text(row["text"], stage, data)
         if options is not None and checked != row["text"]:
             raise ValueError("Нельзя обрезать утверждение.")

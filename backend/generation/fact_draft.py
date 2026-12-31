@@ -702,6 +702,21 @@ def _generate(
         for i, n in enumerate(numbers, 1):
             if n in ends and (i == len(numbers) or numbers[i] != n):
                 cuts.add(i)
+        # @requirement REQ-PLT-002
+        # Отделяем весь блок только в момент доступности выбранного ID.
+        # Границы сцен и более ранние снимки того же факта не меняются.
+        included = set(selection["includeIds"]) if selection else set()
+        if included:
+            for number, block in enumerate(blocks, 1):
+                if any(
+                    not included.isdisjoint(block[field])
+                    for field in (
+                        "selectedFactIds",
+                        "selectedActionIds",
+                        "selectedQuestionIds",
+                    )
+                ):
+                    cuts.update((number - 1, number))
         progress(size + 3, total)
         ranges: list[list[int]] = []
         start = 1
@@ -721,6 +736,7 @@ def _generate(
         # После дробления обе стадии продолжаются с конца принятого пересказа.
         # Каждый возврат к плану добавляет границу между целыми блоками.
         weights: list[int] = []
+        minimums: list[int] = []
         seen_events: set[str] = set()
         seen_sources: set[str] = set()
         remaining: int | None = selection["wordBudget"] if selection else None
@@ -732,6 +748,7 @@ def _generate(
             i = len(answer["recap"])
             start = ranges[i - 1][-1] + 1 if i else 1
             pending_weight = sum(weights[i:])
+            reserved = sum(minimums[i:])
             while i < len(ranges):
                 ids = ranges[i]
                 _check(stop)
@@ -792,6 +809,13 @@ def _generate(
                         accepted,
                     )
                     available = catalogue.at(scope, shown)
+                    # @requirement REQ-FACT-008
+                    # Единственная опора уже обязательна по схеме parts.
+                    # Для нескольких учитываем выбор и в оценке обоих запросов.
+                    if included and len(available) > 1:
+                        local = [key for key in available if key in included]
+                        if local:
+                            data["includeIds"] = local
                     supports = [draft_claims.support(row) for row in available.values()]
                     if name == "recap":
                         options = available
@@ -817,17 +841,23 @@ def _generate(
                             )
                             continue
                     if remaining is not None and name == "recap":
-                        # Каждому следующему абзацу нужно хотя бы одно слово.
-                        # Остальное распределяем по плотности, не превращая
-                        # рекомендацию в отдельный бюджет пункта.
-                        word_limit = remaining - (len(ranges) - i - 1)
-                        if word_limit < 1:
+                        # @requirement REQ-FACT-008
+                        # Резервируем по слову на каждую обязательную часть
+                        # следующих абзацев. Только остаток делим по плотности.
+                        minimum = minimums[i]
+                        reserved -= minimum
+                        word_limit = remaining - reserved
+                        if word_limit < minimum:
+                            if remaining >= len(ranges) - i:
+                                raise ValueError(
+                                    "Бюджет слов не вмещает отдельные части для выбора автора."
+                                )
                             raise ValueError(
                                 "Бюджет слов меньше числа абзацев пересказа."
                             )
-                        data["targetWords"] = min(
-                            weights[i],
-                            1 + (word_limit - 1) * weights[i] // pending_weight,
+                        share = (word_limit - minimum) * weights[i] // pending_weight
+                        data["targetWords"] = max(
+                            minimum, min(weights[i], minimum + share)
                         )
                         pending_weight -= weights[i]
                 try:
@@ -850,6 +880,7 @@ def _generate(
                         continue
                     del answer["plan"][i:]
                     del weights[i:]
+                    del minimums[i:]
                     break
                 visible, prior = shown, accepted
                 start = end + 1
@@ -858,6 +889,7 @@ def _generate(
                 if remaining is not None:
                     if name == "plan":
                         weights.append(_recap_weight(data, passage["text"]))
+                        minimums.append(max(1, len(data.get("includeIds", []))))
                     else:
                         remaining -= len(passage["text"].split())
                 answer[name].append({**scope, **passage})

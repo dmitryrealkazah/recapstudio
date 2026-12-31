@@ -32,9 +32,17 @@ from tests.integration.test_story_selection_flow import _episode
 GOAL = {
     "minutes": 2,
     "wordsPerMinute": 60,
-    "includeIds": ["action:v4"],
     "excludeIds": ["action:v2"],
 }
+
+
+def assert_model_choice(draft: Json) -> None:
+    # Не задаём ручной выбор: проверке нужен общий пункт с разными опорами.
+    selection = draft["selection"]
+    assert not selection["includeIds"]
+    assert "action:v4" in selection["requiredIds"]
+    assert "action:v4" in selection["mandatoryIds"]
+    assert "action:v4" in draft["plan"][1]["selectedActionIds"]
 
 
 # @verifies REQ-FACT-002
@@ -182,8 +190,10 @@ def test_text_alone_then_plan_in_both_directions() -> None:
         draft = generate_draft(
             story, speech, memory, {}, Event(), Mock(), VERSION, goal=GOAL
         )
+    assert_model_choice(draft)
     action = draft["recap"][1]
     assert action["claims"][0]["sourceId"] == "action:v1"
+    assert action["text"] == "Достаёт письмо."
     with patch(
         "backend.generation.dialogue.connect",
         return_value=nullcontext(Mock(chat=extract)),
@@ -231,6 +241,7 @@ def test_independent_action_reconstruction_can_disagree_with_memory(
         draft = generate_draft(
             story, speech, memory, {}, Event(), Mock(), VERSION, goal=GOAL
         )
+    assert_model_choice(draft)
     with patch(
         "backend.generation.dialogue.connect",
         return_value=nullcontext(Mock(chat=extract)),
@@ -343,6 +354,7 @@ def test_valid_links_do_not_prove_knowledge_or_a_later_action() -> None:
         draft = generate_draft(
             story, speech, memory, {}, Event(), Mock(), VERSION, goal=GOAL
         )
+    assert_model_choice(draft)
     validate_draft(draft, VERSION, memory, story, speech, Event(), goal=GOAL)
     with patch(
         "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=read))

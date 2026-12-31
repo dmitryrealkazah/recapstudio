@@ -11,7 +11,7 @@ from backend.generation import draft_correction, draft_review
 from backend.generation.claim_recheck import verify
 from backend.generation.dialogue import Json
 from backend.generation.fact_draft import generate_draft
-from tests.integration.test_draft_review_flow import GOAL
+from tests.integration.test_draft_review_flow import GOAL, assert_model_choice
 from tests.integration.test_draft_selection_flow import analysis, respond
 from tests.integration.test_fact_draft_flow import VERSION, _request
 from tests.integration.test_fact_review_flow import _ROLES, _TARGET, _reply
@@ -71,6 +71,9 @@ def test_action_has_its_own_frame_and_only_one_clause_changes() -> None:
             goal=GOAL,
             analysis=edits,
         )
+    assert_model_choice(draft)
+    last = draft["recap"][1]["claims"][-1]
+    assert last["sourceId"] == "action:v4" and last["frameIds"] == ["f4"]
     original = deepcopy(draft)
     with patch(
         "backend.generation.dialogue.connect",
