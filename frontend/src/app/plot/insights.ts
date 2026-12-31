@@ -163,6 +163,7 @@ export class Insights {
   readonly describe = describe;
   readonly profile = profile;
   readonly labels = { speakers: 'Голоса', facts: 'Память', review: 'Проверка предложений', draft: 'Вариант по фактам',
+    draftReview: 'Проверка варианта', draftVerification: 'Независимая перепроверка варианта',
     verification: 'Независимая перепроверка', correction: 'Исправленный пересказ' };
   readonly visual = signal(false);
   readonly reasoning = signal<Target['reasoning'] | undefined>(undefined);
@@ -294,12 +295,12 @@ export class Insights {
     if (kind === 'review' || kind === 'verification' || kind === 'correction') return this.source();
     const { inputRevision, dialogueId, transcriptId, mode, models, analysisId, sceneModels } = this.source();
     return { inputRevision, dialogueId, transcriptId, mode, ...(models ? { models } : {}),
-      ...(kind === 'draft' && analysisId ? { analysisId, ...(sceneModels ? { sceneModels } : {}) } : {}) };
+      ...(kind.startsWith('draft') && analysisId ? { analysisId, ...(sceneModels ? { sceneModels } : {}) } : {}) };
   }
 
   // @requirement REQ-FACT-006
   // @requirement REQ-FACT-008
-  generate(kind: Exclude<Kind, 'verification' | 'correction'>) {
+  generate(kind: 'draft' | 'facts' | 'speakers' | 'review') {
     // @requirement REQ-FACT-010
     const voiceModel = kind === 'speakers' ? this.method() : undefined;
     // @requirement REQ-FACT-011
@@ -320,12 +321,23 @@ export class Insights {
     return this.start({ ...options, target: target ?? null });
   }
 
+  // @requirement REQ-FACT-008
+  reviewDraft() {
+    const draft = this.result();
+    if (this.locked() || draft?.kind !== 'draft' || draft.claimsVersion !== 1 ||
+        !draft.memoryId || this.memory() !== draft.memoryId) return;
+    return this.start({kind: 'draftReview', draftId: draft.insightId, draftAnalysisId: draft.draftAnalysisId,
+      memoryId: draft.memoryId, target: this.profiles.assignments().audit ?? null});
+  }
+
   // @requirement REQ-FACT-004
   verify(row: ReviewRow) {
     const report = this.result();
-    if (this.locked() || report?.kind !== 'review' || !row.claimId || !report.rows.includes(row) ||
+    if (this.locked() || (report?.kind !== 'review' && report?.kind !== 'draftReview') || !row.claimId || !report.rows.includes(row) ||
       !report.memoryId || report.memoryId !== this.memory()) return;
-    return this.start({ kind: 'verification', reportId: report.insightId, claimId: row.claimId,
+    return this.start({ ...(report.kind === 'draftReview' ?
+      {kind: 'draftVerification', draftId: report.draftId, draftAnalysisId: report.draftAnalysisId} : {kind: 'verification'}),
+      reportId: report.insightId, claimId: row.claimId,
       memoryId: report.memoryId, visual: this.visual(), target: this.verificationTarget() ?? null });
   }
 
@@ -339,7 +351,7 @@ export class Insights {
 
   private async start(pending: Omit<Expected, 'insightId'>) {
     const request = ++this.request;
-    const { target, ...options } = pending;
+    const { target, draftAnalysisId, ...options } = pending;
     const kind = options.kind;
     this.pending = pending;
     this.active.set(true);
@@ -369,6 +381,8 @@ export class Insights {
       if (request !== this.request) return;
       if (!result || result.insightId !== expected.insightId || result.kind !== expected.kind ||
         result.voiceModel !== expected.voiceModel ||
+        result.draftId !== expected.draftId ||
+        (result.draftId && result.draftAnalysisId !== expected.draftAnalysisId) ||
         goalKey(result.draftGoal) !== goalKey(expected.draftGoal) ||
         (!published && result.selectionVersion !== expected.selectionVersion) ||
         (!published && result.claimsVersion !== expected.claimsVersion) ||
@@ -439,31 +453,42 @@ export class Insights {
   private validSources(result: Insight, questions?: Questions) {
     const valid = (row: Fact | ReviewRow) => row.segmentIds.every(id => this.segments().has(id)) &&
       row.eventIds.every(id => this.events().has(id));
+    if (result.kind === 'draftReview' || result.kind === 'draftVerification') {
+      if (!result.draftId || !result.memoryId || !this.items().some(i => i.kind === 'draft' &&
+        i.insightId === result.draftId && i.memoryId === result.memoryId && i.claimsVersion === 1 &&
+        i.draftAnalysisId === result.draftAnalysisId)) return false;
+    }
     switch (result.kind) {
       case 'speakers': return result.speakers.every(s => this.segments().has(s.segmentId));
       case 'facts': return result.facts.every(f => valid(f) && this.validFact(f));
       case 'review': return !!this.source().narrativeId && result.rows.every(r =>
         valid(r) && r.sceneIds.every(id => !!this.scenes()[id - 1]));
+      case 'draftReview': return !!result.storyDigest && !!result.rows.length && result.rows.every(r =>
+        !!r.claimId && valid(r) && r.sceneIds.every(id => !!result.scenes[id - 1]?.title));
+      case 'draftVerification':
       case 'verification':
       case 'correction': {
         const frames = new Set(result.frames.map(f => f.frameId));
         const quote = result.judgement.quoteId;
         const targets = result.targetSegmentIds;
         if (targets && (!targets.every(id => result.row.segmentIds.includes(id) && result.shownIds.includes(id)) ||
-          (!targets.length && (frames.size || result.judgement.verdict !== 'uncertain' || result.proposal)) ||
+          (!targets.length && !(result.kind === 'draftVerification' && frames.size && result.row.actionFrames?.length &&
+            result.row.actionFrames.every(f => frames.has(f.frameId))) &&
+            (frames.size || result.judgement.verdict !== 'uncertain' || result.proposal)) ||
           (result.proposal && !targets.includes(quote)))) return false;
         if (result.proposal && (result.row.status === 'missing' || result.row.ambiguous || !result.row.segmentIds.includes(quote) ||
           result.primary.certainty !== 'clear' ||
           result.judgement.verdict !== 'conflict' || !result.primary.segmentIds.includes(quote) ||
           !result.judgement.segmentIds.includes(quote) || result.proposal.paragraph !== result.row.paragraph ||
           !result.proposal.before.includes(result.row.text) || result.proposal.before === result.proposal.after)) return false;
-        return !!this.source().narrativeId && !!result.memoryId && !!result.reportId && !!result.claimId &&
+        return (result.kind === 'draftVerification' ? !result.proposal : !!this.source().narrativeId) &&
+          !!result.memoryId && !!result.reportId && !!result.claimId &&
           result.row.claimId === result.claimId && valid(result.row) &&
-          result.row.sceneIds.every(id => !!this.scenes()[id - 1]) &&
+          (result.kind === 'draftVerification' || result.row.sceneIds.every(id => !!this.scenes()[id - 1])) &&
           result.shownIds.every(id => this.segments().has(id)) &&
           [result.primary, result.judgement].every(c => c.segmentIds.every(id => result.shownIds.includes(id)) &&
             c.frameIds.every(id => frames.has(id))) &&
-          (result.kind === 'verification' ? result.visual === !!frames.size :
+          (result.kind !== 'correction' ? result.visual === !!frames.size :
             !!result.verificationId && result.originalId === this.source().narrativeId && !!result.proposal &&
             result.recap[result.proposal.paragraph - 1]?.text === result.proposal.after);
       }
@@ -674,7 +699,7 @@ export class Insights {
   // @requirement REQ-FACT-007
   readonly groups = computed(() => {
     const result = this.result();
-    if (result?.kind !== 'review') return [];
+    if (result?.kind !== 'review' && result?.kind !== 'draftReview') return [];
     return ['Проверка утверждений', 'Возможные пропуски'].map((title, i) => ({
       title, rows: result.rows.filter(row => (row.status === 'missing') === !!i).map(row => {
         const ids = new Set(row.eventIds);

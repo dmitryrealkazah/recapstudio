@@ -342,6 +342,10 @@ def run(
                 choice, options["kind"] in insight_commands.NARRATIVE_KINDS
             )
             summary["insightId"] = identity
+            if options["kind"] in insight_commands.DRAFT_CHECKS and (
+                analysis_id := saved["draft"]["summary"].get("draftAnalysisId")
+            ):
+                summary["draftAnalysisId"] = analysis_id
             if options["kind"] == "draft" and "selection" in answer:
                 summary["selectionVersion"] = 1
                 if (
@@ -358,7 +362,10 @@ def run(
             record["storyBinding"] = insight_commands.story_binding(
                 choice, saved, record
             )
-        if options.get("kind") in insight_commands.NARRATIVE_KINDS:
+        if options.get("kind") in (
+            *insight_commands.NARRATIVE_KINDS,
+            *insight_commands.DRAFT_CHECKS,
+        ):
             record["binding"] = insight_commands.binding(inputs, saved, record)
         data = json.dumps(record, ensure_ascii=False).encode()
 

@@ -19,8 +19,10 @@ from backend.generation.claim_comparison import (
     local_candidates,
 )
 from backend.generation.dialogue import Json, _Budget, _check, _Stages
+from backend.generation.draft_comparison import same_verb
 from backend.generation.draft_evidence import snapshot, timeline
 from backend.generation.fact_draft import _LABELS
+from backend.generation.fact_roles import _predicate
 from backend.generation.relations import current_positions
 from backend.generation.scenes import _object, _text
 from backend.inference.local_api import Target
@@ -55,9 +57,8 @@ n — номер исходного предложения, НЕ порядко�
 абзаца. kind — что именно утверждает текст: fact — событие, belief — убеждение,
 plan — замысел, suspicion — подозрение, knowledge — знание героя, motive — мотив,
 uncertain — неясно. Не выдавай замысел за состоявшееся действие.
-scene — номер сцены именно на момент утверждения из списка номеров scenes его абзаца.
-Учитывай «сначала», «уже», «позже». Не датируй раннее знание моментом позднего признания.
-При неоднозначности scene=0. Не дополняй claim догадками. Сохрани время и предмет действия.
+{dating}
+Не дополняй claim догадками. Сохрани время и предмет действия.
 В claim оставь предмет полностью, включая «о чём» и «что именно», даже если заполнил subject.
 «Узнал о…», «узнал, что…» — kind=knowledge, не fact. Не отбрасывай содержание знания
 и не выдавай подозрение за знание.
@@ -68,6 +69,21 @@ scene — номер сцены именно на момент утвержде�
 Не дублируй исполнителя в speaker и адресата в subject. В «Вера угрожала Ире»
 actor=Вера, addressee=Ире, speaker и subject пусты. В «Вера предупредила Иру о поездке»
 speaker=Вера, addressee=Иру, subject=поездка, actor пуст. Сохраняй падеж имён из текста."""
+)
+_DATING = """scene — номер сцены именно на момент утверждения из списка номеров scenes его абзаца.
+Учитывай «сначала», «уже», «позже». Не датируй раннее знание моментом позднего признания.
+При неоднозначности scene=0."""
+_VERBATIM = """В claim процитируй непрерывную часть предложения дословно. Вместе части
+должны передать всё предложение по порядку, без потери слов. Разрешай местоимения
+только в roles, в claim не заменяй их именами."""
+_SCOPE_MARKER = re.compile(
+    r"""[?:"«»—–();]|,(?!\s*(?:и|а|но)\b)|"""
+    r"\b(?:что|чтобы|как|когда|где|котор\w*|ли|не|ни|нет|разве|неужели|возможно|вероятно|наверное|пожалуй|"
+    r"кажется|похоже|якобы|будто|если|бы|мог\w*|может|вряд|предполож\w*|"
+    r"слух\w*|со\s+слов|по\s+(?:словам|мнению|версии|данным)|"
+    r"(?:говор|сказ|рассказ|сообщ|поговар|утвержд|заяв|отрица|опроверг|счит|уверя)\w*|"
+    r"подозрева\w*|сомнева\w*|планир\w*|хоте\w*|собира\w*|намерен\w*)\b",
+    re.IGNORECASE,
 )
 _COMPARE = (
     _COMMON
@@ -159,23 +175,58 @@ def _check_fragment(sentence: str, claim: str) -> tuple[str, str]:
     ], "При разборе утрачено отрицание или вопрос."
 
 
-def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
+def _simple_clause(piece: Json, words: list[str]) -> bool:
+    """Союз не снимает общую модальность. Проверяем, что в самой части
+    есть собственное сказуемое и перед ним нет неразобранного оборота."""
+    roles = piece["roles"]
+    if piece["kind"] != "fact" or roles["speaker"] or roles["addressee"]:
+        return False
+    if words and words[0] in ("и", "а", "но"):
+        words = words[1:]
+    actor = facts._norm(roles["actor"])
+    if actor:
+        if words[:1] != [actor]:
+            return False
+        words = words[1:]
+    action = facts._norm(roles["action"])
+    if not action or not words or roles["state"]:
+        return False
+    if not (same_verb(words[0], action) or _predicate(words[0], action)):
+        return False
+    return words[1:] == facts._norm(roles["subject"]).split()
+
+
+def _extract(
+    audit: _Audit, part: list[Json], retry: str, *, blind: bool = False
+) -> list[Json]:
     data = {
         "sentences": [
             {
                 "n": i,
                 "paragraph": s["paragraph"],
                 "text": s["text"],
-                "scenes": s["sceneIds"],
+                **({} if blind else {"scenes": s["sceneIds"]}),
             }
             for i, s in enumerate(part, 1)
         ]
     }
-    rows = audit.ask(_EXTRACT + retry, data, _SINGLE if len(part) == 1 else _CLAIMS)
+    schema = _SINGLE if len(part) == 1 else _CLAIMS
+    if blind:
+        fields = {k: v for k, v in _CLAIM_FIELDS.items() if k != "scene"}
+        if len(part) == 1:
+            fields["n"] = {"type": "integer", "enum": [1]}
+        schema = _schema(fields)
+    rows = audit.ask(
+        _EXTRACT.format(dating=_VERBATIM if blind else _DATING) + retry, data, schema
+    )
     seen: set[tuple[int, str]] = set()
     last = 0
     result = []
     for row in rows:
+        if blind:
+            if "scene" in row:
+                raise ValueError
+            row = {**row, "scene": 0}
         n, claim, roles = row["n"], _text(row["claim"]), row["roles"]
         if (
             row.keys() != {"n", "claim", "roles", "scene", "kind"}
@@ -193,7 +244,11 @@ def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
         last = n
         source = part[n - 1]
         scene = row["scene"] or min(source["sceneIds"])
-        claim, problem = _check_fragment(source["text"], claim)
+        # У варианта проверяем точное разбиение ниже. Не переносим «не» с
+        # предыдущего фрагмента, иначе оно появится в тексте дважды.
+        claim, problem = (
+            (claim, "") if blind else _check_fragment(source["text"], claim)
+        )
         if (n, claim) in seen:
             raise ValueError
         seen.add((n, claim))
@@ -211,14 +266,49 @@ def _extract(audit: _Audit, part: list[Json], retry: str) -> list[Json]:
                 **source,
                 "claim": claim,
                 "roles": roles,
-                "sceneIds": [scene],
+                "sceneIds": source["sceneIds"] if blind else [scene],
                 "kind": kind,
                 "fragmentProblem": problem,
-                "ambiguous": not row["scene"] and len(source["sceneIds"]) > 1,
+                "ambiguous": not blind
+                and not row["scene"]
+                and len(source["sceneIds"]) > 1,
             }
         )
     if last != len(part):
         raise ValueError
+    if blind:
+        for _, group in groupby(result, key=lambda c: (c["paragraph"], c["sentence"])):
+            pieces = list(group)
+            tokens = re.findall(r"\w+|\?", literal_key(pieces[0]["text"]))
+            offset = 0
+            independent = True
+            for piece in pieces:
+                words = re.findall(r"\w+|\?", literal_key(piece["claim"]))
+                # Точная цитата сама по себе не доказывает независимость
+                # от вводного оборота или чужой речи. Разрешаем только
+                # явно сочинённые части с отдельными предикатами.
+                if offset and tokens[offset : offset + 1] not in (["и"], ["а"], ["но"]):
+                    independent = False
+                if len(pieces) > 1 and not _simple_clause(piece, words):
+                    independent = False
+                if (
+                    offset < len(tokens)
+                    and tokens[offset] in ("и", "а", "но")
+                    and tokens[offset : offset + 1] != words[:1]
+                ):
+                    offset += 1
+                if not words or tokens[offset : offset + len(words)] != words:
+                    raise ValueError("Разбор не соответствует тексту предложения.")
+                offset += len(words)
+            if offset != len(tokens):
+                raise ValueError("Модель пропустила часть предложения.")
+            if len(pieces) > 1 and (
+                not independent or _SCOPE_MARKER.search(pieces[0]["text"])
+            ):
+                for piece in pieces:
+                    piece["fragmentProblem"] = (
+                        "Не установлена область вопроса, отрицания или модальности предложения."
+                    )
     return result
 
 
@@ -427,11 +517,12 @@ def _scope(
     ids = sentence.get(
         "blockIds", [i for i, (n, _) in enumerate(blocks, 1) if n in scenes]
     )
+    draft = analysis.get("claimsVersion") == 1
     if (
         not ids
         or any(type(i) is not int or not 1 <= i <= len(blocks) for i in ids)
         or ids != sorted(set(ids))
-        or {blocks[i - 1][0] for i in ids} != set(scenes)
+        or (not draft and {blocks[i - 1][0] for i in ids} != set(scenes))
     ):
         raise ValueError("Нет блока абзаца.")
     selected = [blocks[i - 1] for i in ids]
@@ -457,7 +548,9 @@ def _scope(
     sentence["limits"] = {}
     sentence["scopeFacts"] = {}
     for n in scenes:
-        rows = [b for i, b in selected if i == n]
+        # У проверенного варианта sceneIds — владельцы по исходным
+        # событиям, а срез определяется блоками раскрытия всего пункта.
+        rows = [b for i, b in selected if draft or i == n]
         end = min(through, rows[-1]["throughMs"])
         events = [key for b in rows for key in b["eventIds"]]
         sentence["limits"][n] = (end, tuple(events))

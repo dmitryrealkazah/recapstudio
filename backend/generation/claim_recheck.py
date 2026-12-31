@@ -15,7 +15,7 @@ from backend.generation.evidence import Conversation
 from backend.generation.fact_review import _blocks, _scope, _sentences, _sources
 from backend.generation.recap_correction import proposal
 from backend.generation.recheck import _fields, _ids, _long_side
-from backend.generation.recheck_frames import extract_windows, previews
+from backend.generation.recheck_frames import claim_frame, extract_windows, previews
 from backend.generation.scenes import _input_json, _object
 from backend.inference.local_api import Target
 from backend.inference.server import Server
@@ -91,6 +91,7 @@ def _conversation(
     context_events: set[str] = set()
     later_facts: set[str] = set()
     limit = ""
+    draft = narrative.get("claimsVersion") == 1
     if row["paragraph"]:
         sentence = next(
             s
@@ -104,7 +105,9 @@ def _conversation(
         # При перекрытии PTS конец предыдущего события может оказаться
         # позже следующего. Время само по себе не разрешает следующий блок.
         selected = sentence.get("blockIds", range(1, len(blocks) + 1))
-        last = max(i for i in selected if blocks[i - 1][0] == row["claimScene"])
+        last = max(
+            i for i in selected if draft or blocks[i - 1][0] == row["claimScene"]
+        )
         allowed = {k for _, block in blocks[:last] for k in block["eventIds"]}
         # У фразы может не быть события. Повтор факта в следующем блоке
         # (обновление знания) не отменяет его более раннее раскрытие.
@@ -127,7 +130,10 @@ def _conversation(
                 context_events = {local[0]}
     else:
         through = row["availableMs"]
-        if events:
+        if draft:
+            last = row["lastBlock"]
+            allowed = {k for _, block in blocks[:last] for k in block["eventIds"]}
+        elif events:
             allowed = set(ordered[: max(ordered.index(k) for k in events) + 1])
     # В том числе задержка раскрытия общей фразы другими фактами T112.
     pool = _sources(story, speech, analysis, memory, stop)
@@ -167,6 +173,18 @@ def _conversation(
                 for f in e.get("frames", [])
                 if f["timeMs"] <= through
             )
+    if draft:
+        # Фраза уже может быть раскрыта, хотя связанное с ней длинное
+        # событие ещё не показано. Будущие события и их кадры не открываем.
+        released = {
+            s["segmentId"]
+            for s in memory["story"]["segments"]
+            if s["revealedMs"] <= through
+        }
+        visible = {sid for _, b in blocks[:last] for sid in b["segmentIds"]} & released
+        if row.get("ambiguous"):
+            visible -= hidden
+        hidden = {s["segmentId"] for s in speech["segments"]} - visible
     available: Transcript = {
         **speech,
         "segments": [
@@ -176,7 +194,7 @@ def _conversation(
         ],
     }
     anchors = [s for s in available["segments"] if s["segmentId"] in ids]
-    if not anchors:
+    if not anchors and not row.get("actionFrames"):
         reason = (
             "На этот момент целевые фразы недоступны."
             if ids
@@ -302,7 +320,8 @@ def verify(
         "shownIds": [s["segmentId"] for s in data["speech"]],
         "omittedPhrases": data["omittedPhrases"],
     }
-    if not data["targetSegmentIds"]:
+    action_frames = row.get("actionFrames", [])
+    if not data["targetSegmentIds"] and not (visual and action_frames):
         _check(stop)
         if visual:
             raise ValueError(
@@ -323,7 +342,7 @@ def verify(
             "judgement": {
                 "verdict": "uncertain",
                 "comparison": "Сопоставление невозможно. Фразы сцены — только контекст.",
-                "limitation": limit,
+                "limitation": limit or "Нужна проверка видимого действия с кадрами.",
                 "quoteId": "",
                 "segmentIds": [],
                 "frameIds": [],
@@ -331,7 +350,14 @@ def verify(
         }
     frames: list[Json] = []
     uncovered: list[str] = []
-    if visual:
+    if visual and action_frames:
+        # У видимого действия может вообще не быть реплик. Первичный
+        # разбор получает только исходные кадры без подписей из памяти.
+        if row.get("ambiguous"):
+            raise ValueError("Не установлен момент видимого действия.")
+        frames = [claim_frame(project, ref, stop) for ref in action_frames]
+        data["actionFrameIds"] = [f["frameId"] for f in frames]
+    elif visual:
         if not windows:
             raise ValueError("Нет кадров MKV в доступных интервалах целевых фраз.")
         targets = set(data["targetSegmentIds"])
@@ -399,7 +425,12 @@ def verify(
     with _Stages(stop, Server) as stages:
         server = stages.use(budget)
         primary = ask(
-            _RECONSTRUCT,
+            _RECONSTRUCT
+            + (
+                " Восстанови действие по actionFrameIds, а речь только по targetSegmentIds. Укажи основания отдельно."
+                if visual and action_frames
+                else ""
+            ),
             data,
             {
                 "explanation": text,
@@ -413,7 +444,12 @@ def verify(
         progress(1, 2)
         review = row if not limit else {k: row[k] for k in ("claim", "status")}
         judge = ask(
-            _COMPARE,
+            _COMPARE
+            + (
+                " Оцени отдельно действие по actionFrameIds и речь по targetSegmentIds. Кадры не подтверждают содержание речи, слова не подтверждают видимое действие."
+                if visual and action_frames
+                else ""
+            ),
             {
                 **data,
                 "reconstruction": primary,
@@ -433,17 +469,33 @@ def verify(
     _check(stop)
     edit = None
     key = judge["quoteId"]
+    # Кадр и реплика — разные основания. Наличие обоих не является
+    # ограничением, но одного из них недостаточно для общего вывода.
+    if (
+        action_frames
+        and data["targetSegmentIds"]
+        and (
+            not visual
+            or any(
+                not answer["frameIds"]
+                or not set(answer["segmentIds"]).intersection(data["targetSegmentIds"])
+                for answer in (primary, judge)
+            )
+        )
+    ):
+        limit = (limit + " Не приведены отдельные основания речи и действия.").strip()
     if primary["certainty"] == "uncertain" or limit:
         judge["verdict"] = "uncertain"
         judge["quoteId"] = ""
     if limit:
         judge["limitation"] = limit + " " + judge["limitation"]
+    if limit and not action_frames:
         judge["comparison"] = (
             "По кадрам части фраз нельзя оценить утверждение целиком."
             if uncovered
             else "Разбор поясняет контекст, но не позволяет проверить утверждение в указанный момент."
         )
-    if visual and len(windows) > 1:
+    if visual and not action_frames and len(windows) > 1:
         judge["limitation"] += (
             " Кадры взяты только из отдельных интервалов целевых фраз, без промежутков между ними."
         )
@@ -452,6 +504,7 @@ def verify(
         and key in primary["segmentIds"]
         and key in judge["segmentIds"]
         and row["status"] != "missing"
+        and "actionFrames" not in row
     ):
         quote = next(s["text"] for s in data["speech"] if s["segmentId"] == key)
         edit = proposal(narrative, rows, row, quote)

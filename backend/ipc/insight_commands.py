@@ -14,6 +14,7 @@ from backend.inference.local_api import targets
 from backend.ipc import narrative_commands, scene_commands
 
 NARRATIVE_KINDS = ("review", "verification", "correction")
+DRAFT_CHECKS = ("draftReview", "draftVerification")
 
 if TYPE_CHECKING:
     from backend.ipc.recheck_commands import Inputs, Selection
@@ -69,10 +70,14 @@ def request(fields: dict[str, object], method: str) -> Request | None:
         options["voiceModel"] = model
     if kind in NARRATIVE_KINDS and "narrativeId" not in fields:
         raise ValueError("Для отчёта нужен пересказ.")
-    if kind in ("verification", "correction"):
+    if kind in DRAFT_CHECKS:
+        if {"narrativeId", "continuityId"} & fields.keys():
+            raise ValueError("Для проверки варианта укажите только его источники.")
+        options["draftId"] = text(fields, "draftId")
+    if kind in ("verification", "draftVerification", "correction"):
         options["reportId"] = text(fields, "reportId")
         options["claimId"] = text(fields, "claimId")
-        if kind == "verification":
+        if kind != "correction":
             visual = fields.pop("visual", None)
             if not isinstance(visual, bool):
                 raise ValueError("Укажите способ проверки.")
@@ -81,7 +86,7 @@ def request(fields: dict[str, object], method: str) -> Request | None:
             options["verificationId"] = text(fields, "verificationId")
             if fields.pop("accept", None) is not True:
                 raise ValueError("Подтвердите создание исправленного варианта.")
-    if kind in ("facts", "review", "verification"):
+    if kind in ("facts", "review", "verification", *DRAFT_CHECKS):
         if "target" in fields:
             options["target"] = targets({"audit": fields.pop("target")}, {"audit"})[
                 "audit"
@@ -99,7 +104,7 @@ def request(fields: dict[str, object], method: str) -> Request | None:
         )
     elif kind not in ("speakers", "correction"):
         raise ValueError("Неизвестный вид анализа.")
-    if kind in (*NARRATIVE_KINDS, "draft"):
+    if kind in (*NARRATIVE_KINDS, "draft", *DRAFT_CHECKS):
         options["memoryId"] = text(fields, "memoryId")
     return Request(None, options)
 
@@ -149,11 +154,14 @@ def prefix(choice: Selection, review: bool) -> str:
 
 
 def binding(inputs: Inputs, saved: dict[str, Any], record: dict[str, Any]) -> str:
+    draft = record["summary"]["kind"] in DRAFT_CHECKS
     data = [
         inputs.story,
         inputs.speech,
-        inputs.analysis,
-        inputs.narrative,
+        inputs.analysis
+        if not draft or "draftAnalysisId" in record["summary"]
+        else None,
+        None if draft else inputs.narrative,
         saved,
         record["summary"],
         record["answer"],
@@ -246,7 +254,7 @@ def records(
                     raise ValueError("Нет истории выбранной памяти.")
             if (
                 identity
-                and summary["kind"] in NARRATIVE_KINDS
+                and summary["kind"] in (*NARRATIVE_KINDS, *DRAFT_CHECKS)
                 and (
                     "binding" in record or summary["kind"] != "review" or required_kind
                 )
@@ -368,12 +376,38 @@ def dependencies(
             result["memoryId"] = record["summary"]["insightId"]
         if options.get("kind") == "facts" and kind == "speakers":
             result["profiles"] = record["summary"].get("voiceModel") == "profiles"
-    if options.get("kind") in ("verification", "correction"):
-        report = next(
-            records(choice, options["reportId"], inputs=inputs, required_kind="review"),
+    # @requirement REQ-FACT-008
+    if options.get("kind") in DRAFT_CHECKS:
+        draft = next(
+            records(choice, options["draftId"], inputs=inputs, required_kind="draft"),
             None,
         )
-        if not report or report["summary"]["memoryId"] != options["memoryId"]:
+        if (
+            not draft
+            or draft["summary"].get("memoryId") != options["memoryId"]
+            or draft["summary"].get("claimsVersion") != 1
+        ):
+            raise ValueError("Нет варианта с утверждениями для выбранной памяти.")
+        if "insightId" in options and options.get("draftAnalysisId") != draft[
+            "summary"
+        ].get("draftAnalysisId"):
+            raise ValueError("Отчёт другого разбора.")
+        result["draft"] = draft
+    if options.get("kind") in ("verification", "draftVerification", "correction"):
+        report = next(
+            records(
+                choice,
+                options["reportId"],
+                inputs=inputs,
+                required_kind="draftReview" if "draft" in result else "review",
+            ),
+            None,
+        )
+        if (
+            not report
+            or report["summary"]["memoryId"] != options["memoryId"]
+            or report["summary"].get("draftId") != options.get("draftId")
+        ):
             raise ValueError("Отчёт другой версии или памяти.")
         rows = report["answer"]["rows"]
         matches = [r for r in rows if r.get("claimId") == options["claimId"]]
@@ -503,16 +537,32 @@ def generate(
             memory_id=memory_id,
             **extra,
         )
-    if options["kind"] == "verification":
+    if options["kind"] == "draftReview":
+        from backend.generation.draft_review import generate
+
+        return generate(
+            story,
+            speech,
+            saved["draft"]["answer"],
+            saved["memory"],
+            options["target"],
+            stop,
+            progress,
+        )
+    if options["kind"] in ("verification", "draftVerification"):
         from backend.generation.claim_recheck import verify
 
-        assert inputs.analysis is not None and inputs.narrative is not None
+        analysis = inputs.analysis
+        narrative = inputs.narrative
+        if options["kind"] == "draftVerification":
+            analysis = narrative = saved["draft"]["answer"]
+        assert analysis is not None and narrative is not None
         return verify(
             choice.project,
             story,
             speech,
-            dict(inputs.analysis),
-            inputs.narrative,
+            dict(analysis),
+            narrative,
             saved["memory"],
             saved["rows"],
             saved["row"],

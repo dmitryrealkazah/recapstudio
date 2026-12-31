@@ -87,6 +87,7 @@
       {{ labels[i.kind] }} · {{ i.insightId }} · {{ i.elapsedMs / 1000 }} с
       @if (i.kind === 'speakers') { · {{ voiceLabels[i.voiceModel ?? 'builtin'] }} }
       @if (i.memoryId) { · Память: {{ i.memoryId }} }
+      @if (i.draftId) { · Вариант: {{ i.draftId }} · {{ describe(i.target ?? undefined) }} }
       @if (i.speakersId) { · Голоса: {{ i.speakersId }} }
       @if (i.kind === 'review' || i.kind === 'facts' || i.kind === 'verification') { <small>{{ describe(i.target ?? undefined) }}</small> }
       @if (i.reportId) { <small>Отчёт: {{ i.reportId }} · {{ i.visual ? 'С кадрами' : i.verificationId || 'По речи' }}</small> }
@@ -164,7 +165,11 @@
           </article>
         }
       }
+      @case ('draftReview')
       @case ('review') {
+        @if (r.kind === 'draftReview') {
+          <p>Вариант {{ r.draftId }} · память {{ r.memoryId }}. Оценка по памяти может быть ошибочной. Перепроверьте по первоисточникам.</p>
+        }
         <label><input class="verify-visual" type="checkbox" [checked]="visual()" [disabled]="locked()"
           (change)="visual.set(!visual())"> Дополнить независимый разбор кадрами MKV</label>
         @if (assigned()) {
@@ -185,16 +190,27 @@
             @let row = entry.row;
             <article>
               @if (row.paragraph) { <p>Абзац {{ row.paragraph }}, предложение {{ row.sentence }} · {{ row.text }}</p> }
-              <strong>{{ verdict[row.status] }} · {{ row.claim }}</strong>
+              <strong>{{ row.addition ? 'Возможное добавление' : verdict[row.status] }} · {{ row.claim }}</strong>
               <p>{{ row.reason }}</p>
               @if (row.correction) { <p class="accent">Предложение: {{ row.correction }}</p> }
-              @if (row.factIds.length) { <small>Факты: {{ row.factIds.join(', ') }}</small> }
+              @if (row.factIds.length) { <small>{{ r.kind === 'draftReview' ? 'Источники' : 'Факты' }}: {{ row.factIds.join(', ') }}</small> }
+              @if (row.coveredIds?.length) { <small>Передано: {{ row.coveredIds?.join(', ') }}</small> }
+              @for (f of row.actionFrames; track f.frameId) {
+                <small>Кадр {{ f.frameId }} · {{ time(f.timeMs) }} · доступен при перепроверке с кадрами</small>
+              }
               @for (id of row.segmentIds; track id) {
                 @let phrase = segments().get(id)!;
                 <p>{{ id }} · {{ time(phrase.startMs) }} — {{ time(phrase.endMs) }} · {{ phrase.text }}</p>
               }
               @for (id of row.sceneIds; track id) {
-                <button (click)="scene.emit(id)">Сцена {{ id }} · {{ scenes()[id - 1].title }}</button>
+                @if (r.kind === 'draftReview') {
+                  <details>
+                    <summary>Сцена варианта {{ id }} · {{ r.scenes[id - 1].title }}</summary>
+                    <p>{{ r.scenes[id - 1].summary }}</p>
+                  </details>
+                } @else {
+                  <button (click)="scene.emit(id)">Сцена {{ id }} · {{ scenes()[id - 1].title }}</button>
+                }
               }
               @for (id of entry.ids; track id) {
                 <button class="ask" [disabled]="locked()" (click)="ask.emit({id, claim: row.claim || row.text})">
@@ -210,6 +226,7 @@
           }
         }
       }
+      @case ('draftVerification')
       @case ('verification')
       @case ('correction') {
         @if (r.kind === 'correction') {
@@ -221,10 +238,10 @@
           <small>Перепроверка: {{ r.verificationId }}</small>
         }
         <article class="verification">
-          <small>Отчёт {{ r.reportId }} · память {{ r.memoryId }} · факты {{ r.row.factIds.join(', ') || 'не найдены' }}</small>
+          <small>Отчёт {{ r.reportId }} · память {{ r.memoryId }} · источники {{ r.row.factIds.join(', ') || 'не найдены' }}</small>
           <p>{{ r.row.text }} · {{ r.row.claim }}</p>
           <p>В отчёте: {{ verdict[r.row.status] }} · {{ r.row.reason }}</p>
-          @if (r.targetSegmentIds?.length === 0) {
+          @if (r.targetSegmentIds?.length === 0 && !r.frames.length) {
             <p>Нет доступных целевых фраз. Фразы сцены приведены для контекста, а не как доказательство.</p>
           } @else {
             @if (r.targetSegmentIds) { <small>Целевые фразы: {{ r.targetSegmentIds.join(', ') }}</small> }
@@ -259,6 +276,9 @@
       }
       @case ('draft') {
         <h3>Отдельный пересказ</h3>
+        @if (r.claimsVersion === 1) {
+          <button class="draft-review" [disabled]="locked() || memory() !== r.memoryId" (click)="reviewDraft()">Проверить текст и пропуски</button>
+        }
         @if (r.facts) { <small>Память: {{ r.memoryId }}</small> }
         @if (r.selection; as pick) {
           <p>Тема: {{ pick.options.theme || 'Вся серия' }}

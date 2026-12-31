@@ -179,6 +179,7 @@ export type Fact = {
   frames?: { frameId: string; timeMs: number | null; segmentIds: string[]; eventIds: string[] }[];
 };
 export type ReviewRow = {
+  addition?: boolean; coveredIds?: string[]; actionFrames?: {frameId: string; timeMs: number}[];
   claimId?: string; ambiguous?: boolean; availableMs?: number; clauseSubject?: string;
   paragraph: number; sentence: number; text: string; claim: string; reason: string; correction: string;
   status: 'confirmed' | 'uncertain' | 'conflict' | 'missing';
@@ -190,7 +191,8 @@ export type DraftGoal = {
 export type InsightSummary = InsightInputs & {
   draftGoal?: DraftGoal; draftAnalysisId?: string; selectionVersion?: number; claimsVersion?: number;
   voiceModel?: 'wespeaker' | 'profiles' | DialogueModel;
-  insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft' | 'verification' | 'correction'; elapsedMs: number;
+  insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft' | 'verification' | 'correction' | 'draftReview' | 'draftVerification'; elapsedMs: number;
+  draftId?: string;
   reportId?: string; claimId?: string; verificationId?: string; visual?: boolean;
   target: Target | null; modelsForDraft?: SceneModels & StoryModels;
 };
@@ -246,6 +248,8 @@ export type Insight = InsightSummary & (
   | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
   | { kind: 'facts'; facts: Fact[]; storyDigest?: string; story?: MemoryStory }
   | { kind: 'review'; rows: ReviewRow[] }
+  | { kind: 'draftReview'; draftId: string; memoryId: string; storyDigest: string; scenes: Pick<Scene, 'title' | 'summary'>[]; rows: ReviewRow[] }
+  | (Verification & { kind: 'draftVerification'; draftId: string; visual: boolean })
   | (Verification & { kind: 'verification'; visual: boolean })
   | (Verification & { kind: 'correction'; originalId: string; verificationId: string; recap: Fragment[] })
   | Draft
@@ -376,7 +380,7 @@ export type Operations = {
   insights: [RecheckKey, { items: InsightSummary[] }];
   insight: [RecheckKey & { insightId: string; claimFrame?: FrameAddress }, { result: Insight | null; claimFrame?: ClaimFrame }];
   generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'draftGoal' | 'voiceModel' |
-    'reportId' | 'claimId' | 'verificationId' | 'visual'> & { target?: Target; accept?: true }, Attempt];
+    'reportId' | 'claimId' | 'verificationId' | 'visual' | 'draftId'> & { target?: Target; accept?: true }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];
   generateScenes: [SceneKey & { analysisId: string | null }, Attempt];
   saveScenes: [SceneKey & Pick<SceneAnalysis, 'analysisId' | 'scenes'>, { analysis: SceneAnalysis }];

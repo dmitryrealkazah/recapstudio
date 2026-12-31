@@ -923,6 +923,44 @@ it('различает два действия внутри предложени
     await settle();
     expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
   }
+  await click('[data-kind=draft]');
+  reply(calls('insight').at(-1)!, {result});
+  await settle();
+  await click('.draft-review');
+  expect(calls('generateInsight')[0].params).toEqual({...key, kind: 'draftReview',
+    draftId: 'two', memoryId: 'memory', target: TestBed.inject(Profiles).assignments().audit});
+});
+
+// @verifies REQ-FACT-004
+// @verifies REQ-FACT-007
+it('показывает отчёт варианта без обычного пересказа, не подменяет его вывод перепроверкой', async () => {
+  const {click, field, calls, reply, settle, emit} = await setup();
+  const draft = {kind: 'draft', insightId: 'variant', memoryId: 'memory', claimsVersion: 1, selectionVersion: 1};
+  const report = {kind: 'draftReview', draftId: 'variant', insightId: 'report', memoryId: 'memory', elapsedMs: 1, target: text};
+  const row = {claimId: 'claim', paragraph: 1, sentence: 1, text: 'Она знала.', claim: 'Она знала', status: 'confirmed',
+    reason: 'По памяти', correction: '', segmentIds: ['s'], eventIds: ['e2'], sceneIds: [1], factIds: ['f']};
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], {items: [facts, draft, report]});
+  await settle();
+  await click('[data-kind=draftReview]');
+  reply(calls('insight')[0], {result: {...report, storyDigest: 'digest', scenes: [{title: 'Раскрытие', summary: 'Узнала о письме.'}],
+    rows: [row, {...row, claimId: 'missing', status: 'missing', paragraph: 0, claim: 'Открыла дверь.'}]}});
+  await settle();
+  expect(field('app-insights').textContent).toMatch(/По памяти.*Теперь знаю.*Сцена варианта 1.*Раскрытие.*Возможные пропуски.*Открыла дверь/s);
+  await click('.verify');
+  const options = {kind: 'draftVerification', draftId: 'variant', reportId: 'report', claimId: 'claim',
+    memoryId: 'memory', target: text, visual: false};
+  expect(calls('generateInsight')[0].params).toEqual({...key, ...options});
+  emit({...insight, event: 'insightReady', insightId: 'check'});
+  await settle();
+  const refs = {segmentIds: ['s'], frameIds: []};
+  reply(calls('insight')[1], {result: {...options, insightId: 'check', elapsedMs: 2, row,
+    frames: [], targetSegmentIds: ['s'], shownIds: ['s'], omittedPhrases: 0, proposal: null,
+    primary: {...refs, explanation: 'Узнала только сейчас', alternative: 'Догадка', certainty: 'clear', basis: 'Теперь'},
+    judgement: {...refs, comparison: 'Ошибка памяти', verdict: 'conflict', limitation: 'Только речь', quoteId: ''}}});
+  await settle();
+  expect(field('.verification').textContent).toMatch(/По памяти.*Догадка.*Противоречие.*Ошибка памяти/s);
+  expect(field('app-insights .accept')).toBeNull();
 });
 
 // @verifies REQ-SCN-004
