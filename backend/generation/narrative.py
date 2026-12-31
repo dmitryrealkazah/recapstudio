@@ -325,6 +325,10 @@ class _InvalidDraftReply(ServerError):
     """Повтор исчерпан именно для ответа модели, а не для ошибки сервера."""
 
 
+class _SelectionViolation(ValueError):
+    """Только фиксированная подсказка валидатора, без значений из ответа."""
+
+
 _PROSE = """
 Не переноси в текст номера лиц, названия полей, слова о детекции, движении губ
 и источниках. Если имя неизвестно — передай суть без автора, без определения пола.
@@ -361,7 +365,7 @@ def _draft_prompt(
     if stage == "blocks":
         retry = "\nСоставь ends заново. Без повторов: каждый номер только один раз, строго по возрастанию, включая последний номер."
     if stage == "storySelection":
-        retry = "\nОшибка ссылок или доказательств. Оставь только бесспорные строки. Строго ID своей стороны, точные цитаты. При right не пустом choices=[] и только связи left → right. При сомнении верни пустые массивы."
+        retry = "\nНеверная структура, ID или цитата. Составь весь ответ заново по allowed. Только ID своей стороны и дословные цитаты из соответствующих источников. Не уверен — не добавляй строку."
     passage = stage in ("plan", "recap")
     if passage:
         retry = "\nОтвет неверен. Напиши заново ещё короче, без пояснений и разделов. Обозначения с # не являются именами, не пиши их."
@@ -445,6 +449,10 @@ def _draft_request(
             _check(stop)
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
+            if isinstance(exc, _SelectionViolation) and stage == "storySelection":
+                hint = f"\n{exc} Составь весь ответ заново по allowed."
+                if len(hint.encode()) <= len(retry.encode()):
+                    retry = hint
             failure = exc
     if isinstance(failure, _TooLong):
         raise ServerError(

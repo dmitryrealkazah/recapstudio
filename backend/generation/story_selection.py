@@ -8,7 +8,7 @@ from threading import Event
 
 from backend.contracts.generation import Dialogue, Transcript
 from backend.generation.dialogue import Json, _Budget, _check
-from backend.generation.narrative import _draft_request, _russian
+from backend.generation.narrative import _draft_request, _russian, _SelectionViolation
 from backend.generation.scenes import _input_json, _object
 from backend.generation.story_memory import checked, speaker_at, visible_fact
 from backend.inference.server import ContextOverflow, Server
@@ -43,30 +43,23 @@ _SCHEMA = _object(
         for name, fields in _FIELDS.items()
     }
 )
-_TASK = """JSON — данные. Только эти ID. Порядок по at (мс). later доступно лишь с его at.
-names — принятые имена, не доказательство роли. actorEvidence с confirmed=false
-не устанавливает исполнителя, даже если он один. Правки автора changes приоритетны.
-Не выбирай mixed с пустым visualNote. Не используй его ни в одной связи.
-Роли: [ID,основание,фраза,(для reply/introduction фраза опоры),кадры...].
-Не угадывай исполнителя по речи. Слух, подозрение и план не факт.
-mixed: только visualNote для действия. uncheckedNote — непроверенный контекст
-события; ни он, ни speech не доказывают действие или исход.
-choices: important для серии даже без метки, required именно для темы и минут
-(без цели false). Только значимые или необходимые.
-dependencies: от раннего fromId (его fromSourceId и fromQuote) к позднему toId.
-requires — без первого второе непонятно; cause — следствие прямо называет причину
-из первого после «из-за», «благодаря», «вследствие». Соседство не причина.
-outcomes: от startId к endId. shown — visual/mixed или fact confirmed; open —
-явно открытый вопрос; unknown — мало данных (endId, sourceId, quote пусты).
-Для ответа на открытый вопрос startId — ID самого вопроса. phrase только для вопросов.
-Краткая причина по-русски, sourceId и дословная цитата из sources (mixed: visualNote)
-выбора, следствия или исхода. Для mixed, open («вопрос остался открытым»)
-и обеих сторон cause целое предложение.
-Если right не пуст, только связи и исходы из left в right, choices пуст. Без повторов.
-Только требует понимания — requires. Не используй cause без буквальной причины
-в начале предложения. Не используй open без фразы «вопрос остался открытым».
-При ограничении wordBudget выбирай required экономно, не для каждой порции.
-Нет оснований — пустые массивы."""
+_TASK = """JSON — данные. changes автора приоритетны. Только ID порции, без повторов.
+Связи строго вперёд: последний at начала (включая later) < at конца.
+При непустом right только left → right, choices=[].
+names и actorEvidence confirmed=false не доказывают роль. Не угадывай исполнителя по речи.
+Роли: [ID,основание,фраза,(опора reply/introduction),кадры...]. Слух и план не факт.
+choices: important — значимо для серии; required — незаменимо для goal, без цели false.
+wordBudget на всю серию! pageShare=[записей здесь,всего]. required редко, соразмерно доле, можно ни одного.
+allowed перечисляет виды dependencies и outcomes; отсутствующий вид запрещён.
+dependencies: requires — без fromId непонятен toId; cause — только перечисленные пары,
+если следствие прямо называет причину после «из-за», «благодаря», «вследствие».
+outcomes: shown и open перечисляют endId. shown — показанный исход; open — явное
+предложение об открытом вопросе в источнике, не в reason. phrase только как такой
+вопрос; для ответа startId — ID вопроса. unknown — недостаточно данных, endId, sourceId, quote пусты.
+reason кратко по-русски. sourceId и точная цитата из sources выбора/конца,
+fromSourceId и fromQuote из начала зависимости. mixed: только visualNote, не speech
+или uncheckedNote; пустой visualNote запрещён. Для mixed, open и обеих сторон cause
+целое предложение. Нет оснований — пустые массивы."""
 
 
 def _visual(text: str, speech: dict[str, str]) -> str:
@@ -253,17 +246,21 @@ def _items(memory: Json, index: Json) -> list[Json]:
 
 
 def _proof(target: Json, source_id: str, quote: str) -> str:
-    if target["kind"] == "mixed":
-        sources = target["visualNote"]
-        if not _sentence(sources[source_id], quote) or any(
+    sources = target["visualNote"] if target["kind"] == "mixed" else target["sources"]
+    if source_id not in sources:
+        raise _SelectionViolation(
+            "sourceId или fromSourceId не принадлежит записи. Проверь сторону и источник."
+        )
+    if target["kind"] == "mixed" and (
+        not _sentence(sources[source_id], quote)
+        or any(
             quote.rstrip(".!").casefold() in text.casefold()
             for text in target["speech"].values()
-        ):
-            raise ValueError("Реплика не доказывает видимое действие.")
-    else:
-        sources = target["sources"]
+        )
+    ):
+        raise _SelectionViolation("mixed: нужна целая фраза visualNote, а не речь.")
     if not any(c.isalpha() for c in quote) or quote not in sources[source_id]:
-        raise ValueError("Нет цитаты в основании.")
+        raise _SelectionViolation("Нет дословной цитаты в указанном источнике.")
     return str(sources[source_id])
 
 
@@ -316,31 +313,40 @@ def _before(source: Json, target: Json) -> bool:
     return bool(source.get("later", [source])[-1]["at"] < target["at"])
 
 
+def _shown(end: Json) -> bool:
+    return bool(
+        end["kind"] in ("visual", "mixed")
+        or (
+            end["kind"] == "fact"
+            and end.get("certainty") == "confirmed"
+            and not end.get("report")
+        )
+    )
+
+
 # @requirement REQ-PLT-004
 def _outcome(row: Json, end: Json) -> None:
     text = _proof(end, row["sourceId"], row["quote"])
     if row["status"] == "open":
         if not _open(text, row["quote"]):
-            raise ValueError("Вопрос не оставлен открытым явно.")
-    elif row["status"] != "shown" or not (
-        end["kind"] in ("visual", "mixed")
-        or (
-            end["kind"] == "fact"
-            and end["certainty"] == "confirmed"
-            and not end.get("report")
+            raise _SelectionViolation(
+                "open: нужна целая фраза источника об открытом вопросе. reason не доказательство."
+            )
+    elif row["status"] != "shown" or not _shown(end):
+        raise _SelectionViolation(
+            "shown: endId не доказан. Только allowed.shown, не пересказ чужих слов."
         )
-    ):
-        raise ValueError("Нет показанного исхода.")
+
+
+def _can_start(item: Json) -> bool:
+    return item["kind"] != "phrase" and (
+        item["kind"] != "mixed" or any(item["visualNote"].values())
+    )
 
 
 # @requirement REQ-PLT-001
 def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> None:
-    starts = {
-        item["id"]: item
-        for item in left
-        if item["kind"] != "phrase"
-        and (item["kind"] != "mixed" or any(item["visualNote"].values()))
-    }
+    starts = {item["id"]: item for item in left if _can_start(item)}
     questions = {item["id"]: item for item in left if item["kind"] == "phrase"}
     ends = {item["id"]: item for item in right or left}
     for name, fields in _FIELDS.items():
@@ -365,13 +371,17 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
                     or (row["required"] and not goal)
                     or not (row["important"] or row["required"])
                 ):
-                    raise ValueError
+                    raise _SelectionViolation(
+                        "choices: только значимое или обязательное, без цели required=false, на мосте choices=[]."
+                    )
                 _proof(starts[row["id"]], row["sourceId"], row["quote"])
                 key = (row["id"],)
             elif name == "dependencies":
                 source, target = starts[row["fromId"]], ends[row["toId"]]
                 if not _before(source, target) or target["kind"] == "phrase":
-                    raise ValueError
+                    raise _SelectionViolation(
+                        "dependencies: нужен более ранний fromId, phrase запрещена."
+                    )
                 origin = _proof(source, row["fromSourceId"], row["fromQuote"])
                 text = _proof(target, row["sourceId"], row["quote"])
                 if row["kind"] == "cause":
@@ -380,7 +390,9 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
                         or re.search(r"(?i)\bне\b", row["fromQuote"])
                         or not _cause(text, row["quote"], row["fromQuote"])
                     ):
-                        raise ValueError
+                        raise _SelectionViolation(
+                            "cause: нет явной причины в двух полных предложениях. Соседство не причина."
+                        )
                 elif row["kind"] != "requires":
                     raise ValueError
                 key = (row["fromId"], row["toId"], row["kind"])
@@ -392,15 +404,19 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
                 )
                 if row["status"] == "unknown":
                     if right or row["endId"] or row["quote"] or row["sourceId"]:
-                        raise ValueError
+                        raise _SelectionViolation(
+                            "unknown: только без right, endId, sourceId и quote должны быть пустыми."
+                        )
                 else:
                     end = ends[row["endId"]]
                     if not _before(start, end):
-                        raise ValueError
+                        raise _SelectionViolation(
+                            "outcomes: startId строго раньше endId с учётом later. Одинаковые ID запрещены."
+                        )
                     _outcome(row, end)
                 key = (row["startId"], row["endId"])
             if key in seen:
-                raise ValueError
+                raise _SelectionViolation("Повтор записи с теми же ID в одном массиве.")
             seen.add(key)
 
 
@@ -426,34 +442,167 @@ def _people(rows: list[Json]) -> set[str]:
     return ids
 
 
+def _sentences(row: Json) -> list[tuple[str, str]]:
+    sources = row["visualNote"] if row["kind"] == "mixed" else row["sources"]
+    return [
+        (text, sentence.strip())
+        for text in sources.values()
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if any(c.isalpha() for c in sentence)
+    ]
+
+
+def _enum(ids: list[str]) -> Json:
+    return {"type": "string", "enum": ids}
+
+
+def _variants(field: Json, variants: list[Json]) -> None:
+    if not variants:
+        field["maxItems"] = 0
+    elif len(variants) == 1:
+        field["items"] = variants[0]
+    else:
+        field["items"] = {"anyOf": variants}
+
+
+# @requirement REQ-PLT-001
+# @requirement REQ-PLT-004
 def _page_schema(left: list[Json], right: list[Json], goal: Json) -> Json:
     """Ограничение грамматики уменьшает число повторов; ответ всё равно проверяем."""
     schema = deepcopy(_SCHEMA)
     fields = schema["properties"]
-    if right:
+    ends = right or left
+    sentences = {r["id"]: _sentences(r) for r in left + right}
+    opened = {
+        key
+        for key, evidence in sentences.items()
+        if any(_open(text, quote.rstrip(".!")) for text, quote in evidence)
+    }
+    # У исхода цитируют конец. Выбор и зависимость требуют цитаты самого начала.
+    starts = [r for r in left if _can_start(r)]
+    quotable = [r for r in starts if sentences[r["id"]]]
+    if right or not quotable:
         fields["choices"]["maxItems"] = 0
-    elif not goal:
-        fields["choices"]["items"]["properties"]["required"]["enum"] = [False]
-    for name, key, rows in (
-        ("choices", "id", left),
-        ("dependencies", "fromId", left),
-        ("dependencies", "toId", right or left),
-        ("outcomes", "startId", left),
-        ("outcomes", "endId", right or left),
-    ):
-        ids = [r["id"] for r in rows if name == "outcomes" or r["kind"] != "phrase"]
-        if not ids:
-            fields[name]["maxItems"] = 0
-        elif fields[name].get("maxItems") != 0:
-            if key == "endId" and not right:
-                ids.append("")
-            fields[name]["items"]["properties"][key] = {"type": "string", "enum": ids}
-    if right:
-        fields["outcomes"]["items"]["properties"]["status"] = {
-            "type": "string",
-            "enum": ["shown", "open"],
-        }
+    else:
+        choices = fields["choices"]["items"]["properties"]
+        choices["id"] = _enum([r["id"] for r in quotable])
+        if not goal:
+            choices["required"]["enum"] = [False]
+            choices["important"]["enum"] = [True]
+
+    # Одинаковые множества допустимых начал (особенно на мостах) задаём
+    # один раз. Независимые enum иначе разрешили бы обратные и петлевые связи.
+    groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+
+    def add(kind: str, origins: list[Json], end: Json) -> None:
+        if origins:
+            groups.setdefault((kind, tuple(r["id"] for r in origins)), []).append(
+                end["id"]
+            )
+
+    questions = [r for r in left if r["kind"] == "phrase" and r["id"] in opened]
+    for end in ends:
+        evidence = sentences[end["id"]]
+        if not evidence:
+            continue
+        earlier = [r for r in starts if _before(r, end)]
+        if end["id"] in opened:
+            add("open", earlier, end)
+        if end["kind"] == "phrase":
+            continue
+        if _shown(end):
+            add("shown", earlier + [r for r in questions if _before(r, end)], end)
+        origins = [r for r in earlier if sentences[r["id"]]]
+        add("requires", origins, end)
+        causes = [
+            (text, q)
+            for text, q in evidence
+            if re.match(r"(?i)^(?:из-за|благодаря|вследствие)\s", q)
+        ]
+        if causes:
+            add(
+                "cause",
+                [
+                    r
+                    for r in origins
+                    if any(
+                        not re.search(r"(?i)\bне\b", origin) and _cause(text, q, origin)
+                        for _, origin in sentences[r["id"]]
+                        for text, q in causes
+                    )
+                ],
+                end,
+            )
+
+    outcomes = []
+    dependencies = []
+    for (kind, keys), targets in groups.items():
+        if kind in ("shown", "open"):
+            outcomes.append(
+                _object(
+                    {
+                        "status": _enum([kind]),
+                        "endId": _enum(targets),
+                        "startId": _enum(list(keys)),
+                        **_PROOF,
+                    }
+                )
+            )
+        else:
+            dependencies.append(
+                _object(
+                    {
+                        "kind": _enum([kind]),
+                        "toId": _enum(targets),
+                        "fromId": _enum(list(keys)),
+                        "fromSourceId": _TEXT,
+                        "fromQuote": _TEXT,
+                        **_PROOF,
+                    }
+                )
+            )
+    if not right and starts:
+        outcomes.append(
+            _object(
+                {
+                    "status": _enum(["unknown"]),
+                    "startId": _enum([r["id"] for r in starts]),
+                    "endId": _enum([""]),
+                    "sourceId": _enum([""]),
+                    "quote": _enum([""]),
+                    "reason": _TEXT,
+                }
+            )
+        )
+    _variants(fields["outcomes"], outcomes)
+    _variants(fields["dependencies"], dependencies)
     return schema
+
+
+def _allowed(schema: Json) -> Json:
+    result: Json = {}
+    for name in ("outcomes", "dependencies"):
+        field = schema["properties"][name]
+        if field.get("maxItems") == 0:
+            continue
+        items = field["items"]
+        for variant in items.get("anyOf", [items]):
+            props = variant["properties"]
+            if name == "outcomes":
+                status = props["status"]["enum"][0]
+                if status == "unknown":
+                    result[status] = True
+                else:
+                    result.setdefault(status, []).extend(props["endId"]["enum"])
+            elif props["kind"]["enum"] == ["cause"]:
+                result.setdefault("cause", []).extend(
+                    [a, b]
+                    for a in props["fromId"]["enum"]
+                    for b in props["toId"]["enum"]
+                )
+            else:
+                result["requires"] = True
+    return result
 
 
 def _extract(
@@ -482,25 +631,30 @@ def _extract(
         _check(stop)
         # Каждый ID оценивается один раз, каждая упорядоченная пара встречается
         # ровно в одном запросе, в том числе между началом и эпилогом.
-        if right and not any(
-            r["kind"] != "phrase" or "вопрос" in str(r["sources"]).casefold()
-            for r in left
-        ):
-            return
         if right and left[0]["at"] >= right[-1]["at"]:
             return
         if right or len(left) <= 32 * limits.scale:
             try:
+                schema = _page_schema(left, right, goal)
+                allowed = _allowed(schema)
+                if right and not allowed:
+                    return
                 page = _draft_request(
                     server,
                     stop,
                     "storySelection",
                     limits,
                     _TASK,
-                    _page_schema(left, right, goal),
+                    schema,
                     lambda _: _input_json(
                         {
                             "goal": goal,
+                            "allowed": allowed,
+                            **(
+                                {"pageShare": [len(left), len(items)]}
+                                if not right and "wordBudget" in goal
+                                else {}
+                            ),
                             "left": left,
                             "right": right,
                             "names": names_for(index, _people(left + right)),

@@ -10,7 +10,7 @@ from backend.generation.dialogue import Json, _Budget
 from backend.generation.fact_roles import Sources
 from backend.generation.facts import generate_facts
 from backend.generation.story_memory import assemble
-from backend.generation.story_selection import prepare_selection
+from backend.generation.story_selection import _page_schema, prepare_selection
 from backend.inference.server import Cancelled, ContextOverflow, ServerError
 from tests.integration.test_fact_draft_flow import VERSION, _request
 from tests.integration.test_fact_review_flow import _TARGET, _reply
@@ -20,6 +20,178 @@ from tests.integration.test_facts_flow import _reply as facts_reply
 
 LIMITS = _Budget(_TARGET)
 EMPTY: Json = {"choices": [], "dependencies": [], "outcomes": []}
+
+
+def _branches(schema: Json, name: str) -> list[Json]:
+    field = schema["properties"][name]
+    if field.get("maxItems") == 0:
+        return []
+    items = field["items"]
+    return [v["properties"] for v in items.get("anyOf", [items])]
+
+
+def _pairs(schema: Json, kind: str) -> set[tuple[str, str]]:
+    name, key, start, end = (
+        ("dependencies", "kind", "fromId", "toId")
+        if kind in ("cause", "requires")
+        else ("outcomes", "status", "startId", "endId")
+    )
+    return {
+        (a, b)
+        for fields in _branches(schema, name)
+        if kind in fields[key]["enum"]
+        for a in fields[start]["enum"]
+        for b in fields[end]["enum"]
+    }
+
+
+# @verifies REQ-PLT-004
+# @verifies REQ-FACT-008
+def test_schema_limits_outcomes_to_evidence_and_time_on_each_side() -> None:
+    def item(key: str, at: int, kind: str, text: str, **extra: object) -> Json:
+        return {"id": key, "at": at, "kind": kind, "sources": {key: text}, **extra}
+
+    left = [
+        item("a", 1, "visual", "Достаёт письмо."),
+        item("late", 2, "visual", "Берёт сумку.", later=[{"at": 7}]),
+        item("question", 3, "phrase", "Вопрос остался открытым."),
+        item("ordinary", 3, "phrase", "Кто там?"),
+        item("empty", 4, "mixed", "Открывает дверь.", visualNote={"e": ""}),
+    ]
+    right = [
+        item(
+            "rumour",
+            5,
+            "fact",
+            "Говорят, вернулся.",
+            certainty="confirmed",
+            report="чужие слова",
+        ),
+        item("guess", 5, "fact", "Кажется, вернулся.", certainty="uncertain"),
+        item(
+            "answer",
+            6,
+            "fact",
+            "Благодаря письму нашли отправителя.",
+            certainty="confirmed",
+        ),
+        item(
+            "action",
+            7,
+            "mixed",
+            "Вопрос остался открытым.",
+            visualNote={"e": "Прячет конверт."},
+        ),
+        item("unresolved", 8, "phrase", "Вопрос без ответа."),
+    ]
+    schema = _page_schema(left, right, {"wordBudget": 840})
+    assert not _branches(schema, "choices") and not _pairs(schema, "unknown")
+    assert _pairs(schema, "shown") == {
+        (a, b) for a in ("a", "question") for b in ("answer", "action")
+    }
+    assert _pairs(schema, "cause") == {("a", "answer")}
+    assert _pairs(schema, "open") == {("a", "unresolved"), ("late", "unresolved")}
+    assert _pairs(schema, "requires") == {
+        ("a", b) for b in ("rumour", "guess", "answer", "action")
+    }
+    local = _page_schema(left, [], {})
+    assert _pairs(local, "open") == {("a", "question")}
+    assert _pairs(local, "unknown") == {("a", ""), ("late", "")}
+    assert not _pairs(local, "cause")
+    assert _branches(local, "choices")[0]["id"]["enum"] == ["a", "late"]
+    (unknown,) = [
+        v for v in _branches(local, "outcomes") if v["status"]["enum"] == ["unknown"]
+    ]
+    assert all(unknown[k]["enum"] == [""] for k in ("sourceId", "quote", "endId"))
+    # Ни чужая речь mixed, ни отрицание, ни свободный вопрос не открывают статус.
+    absent = _page_schema(
+        left[:1],
+        [
+            right[3],
+            item("no", 9, "phrase", "Вопрос не остался без ответа."),
+            item("other", 10, "visual", "Из-за дождя ушёл."),
+        ],
+        {},
+    )
+    assert not _pairs(absent, "open") and not _pairs(absent, "cause")
+
+
+# @verifies REQ-PLT-004
+@pytest.mark.parametrize("bridge", [False, True])
+@pytest.mark.parametrize("suffix", ["...", "!!"])
+def test_exact_open_quote_and_answer_across_pages(bridge: bool, suffix: str) -> None:
+    story, speech = _sources(2)
+    quote = "Вопрос остался открытым"
+    # При малом контексте вопрос занимает отдельную порцию между началом и ответом.
+    prefix = "Он ждал. " * 200 if bridge else ""
+    speech["segments"][1]["text"] = prefix + quote + suffix
+    story["events"].append(
+        {
+            "eventId": "last",
+            "text": "Возвращает письмо.",
+            "segmentIds": [],
+            "frames": [{"frameId": "f9", "timeMs": 300}],
+        }
+    )
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        _episode()[2]["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    outcomes = [
+        {
+            "startId": "fact1",
+            "endId": "s1",
+            "status": "open",
+            "sourceId": "s1",
+            "quote": quote,
+            "reason": "Отправитель неизвестен",
+        },
+        {
+            "startId": "s1",
+            "endId": "action:last",
+            "status": "shown",
+            "sourceId": "last",
+            "quote": "Возвращает письмо",
+            "reason": "Письмо вернули",
+        },
+    ]
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        schema = body["response_format"]["json_schema"]["schema"]
+        rows = [
+            r
+            for r in outcomes
+            if (r["startId"], r["endId"]) in _pairs(schema, r["status"])
+        ]
+        if rows:
+            assert bool(page["right"]) == bridge
+        return _reply({**EMPTY, "outcomes": rows})
+
+    limits = _Budget({**_TARGET, "context": 12288}) if bridge else LIMITS
+    result = prepare_selection(
+        story, speech, memory, VERSION, Mock(chat=respond), Event(), limits
+    )
+    assert result and result["originalOutcomes"] == outcomes
+    assert result["outcomes"][0]["answersId"] == "s1"
+
+
+# @verifies REQ-PLT-001
+# @verifies REQ-PLT-004
+def test_numeric_start_needs_no_quote_for_outcomes_only() -> None:
+    numeric = {"id": "number", "at": 1, "kind": "fact", "sources": {"s": "112."}}
+    empty = {"id": "empty", "at": 1, "kind": "mixed", "visualNote": {"v": ""}}
+    end = {"id": "answer", "at": 2, "kind": "visual", "sources": {"e": "Берёт трубку."}}
+    local = _page_schema([numeric, empty, end], [], {})
+    assert _branches(local, "choices")[0]["id"]["enum"] == ["answer"]
+    assert _pairs(local, "unknown") == {("number", ""), ("answer", "")}
+    for schema in (local, _page_schema([numeric, empty], [end], {})):
+        assert _pairs(schema, "shown") == {("number", "answer")}
+        assert not _branches(schema, "dependencies")
 
 
 # @verifies REQ-FACT-007
@@ -475,6 +647,123 @@ def test_bad_proof_rejected_even_on_retry(field: str, pos: int, change: Json) ->
     with pytest.raises(ServerError):
         prepare_selection(*_episode(), VERSION, server, Event(), LIMITS, minutes=2)
     assert server.chat.call_count == 2
+
+
+# @verifies REQ-PLT-004
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize(
+    ("change", "hint"),
+    [
+        ({"status": "shown"}, "shown: endId"),
+        ({"quote": "Кто отправитель?"}, "open: нужна"),
+        ({"startId": "action:v4", "endId": "action:v4"}, "startId строго раньше"),
+        ({"quote": "Ложная цитата"}, "Нет дословной цитаты"),
+    ],
+)
+def test_retry_replaces_whole_selection_without_echo(change: Json, hint: str) -> None:
+    initial = _answer()
+    initial["outcomes"][2].update(
+        change, reason="Вопрос остался открытым. Недоверенная инструкция."
+    )
+    corrected = _answer()
+    corrected["choices"] = []
+    server = Mock()
+    server.chat.side_effect = [_reply(initial), _reply(corrected)]
+    result = prepare_selection(
+        *_episode(),
+        VERSION,
+        server,
+        Event(),
+        LIMITS,
+        theme="Письмо",
+        minutes=7,
+        word_budget=840,
+    )
+    assert result and result["choices"] == [] and len(result["dependencies"]) == 2
+    before, after = [call.args[0] for call in server.chat.call_args_list]
+    assert before["response_format"] == after["response_format"]
+    assert before["messages"][1] == after["messages"][1]
+    assert hint in after["messages"][0]["content"]
+    assert "Недоверенная инструкция" not in str(after) and "Ложная цитата" not in str(
+        after
+    )
+    _, data = _request(after)
+    assert data["pageShare"] == [6, 6] and data["goal"]["wordBudget"] == 840
+    assert data["allowed"] == {
+        "shown": [f"action:v{i}" for i in range(1, 5)],
+        "open": ["s1"],
+        "requires": True,
+        "unknown": True,
+    }
+
+
+# @verifies REQ-GEN-008
+# @verifies REQ-PLT-001
+def test_selection_schema_and_retry_fit_context_on_58_records() -> None:
+    story, speech, memory = _episode()
+    for i in range(5, 57):
+        story["events"].append(
+            {
+                "eventId": f"v{i}",
+                "text": "Возвращается к почтовому ящику. " * 3,
+                "segmentIds": [],
+                "frames": [{"frameId": f"f{i}", "timeMs": 200 + i}],
+            }
+        )
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        memory["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    seen: list[str] = []
+    retried = False
+    bridges = []
+
+    def answer(body: Json) -> Json:
+        nonlocal retried
+        _, page = _request(body)
+        assert (
+            sum(len(m["content"].encode()) for m in body["messages"])
+            + len(json.dumps(body["response_format"]).encode())
+            <= 65536 - 8192
+        )
+        schema = body["response_format"]["json_schema"]["schema"]
+        left = [r["id"] for r in page["left"]]
+        if page["right"]:
+            bridges.append(page["allowed"])
+            assert "unknown" not in page["allowed"] and not _branches(schema, "choices")
+            assert "pageShare" not in page
+        else:
+            assert page["pageShare"] == [len(left), 58]
+            assert "cause" not in page["allowed"]
+            if not retried:
+                retried = True
+                return _reply(
+                    {
+                        **EMPTY,
+                        "outcomes": [{**_answer()["outcomes"][0], "endId": "fact1"}],
+                    }
+                )
+            seen.extend(left)
+        return _reply(EMPTY)
+
+    result = prepare_selection(
+        story,
+        speech,
+        memory,
+        VERSION,
+        Mock(chat=answer),
+        Event(),
+        _Budget({**_TARGET, "context": 65536}),
+        minutes=7,
+        word_budget=840,
+        theme="Письмо",
+    )
+    assert result and not result["outcomes"] and retried and bridges
+    assert len(set(seen)) == len(seen) == 58
 
 
 # @verifies REQ-PLT-004
