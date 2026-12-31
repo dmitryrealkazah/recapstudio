@@ -963,6 +963,94 @@ it('показывает отчёт варианта без обычного п�
   expect(field('app-insights .accept')).toBeNull();
 });
 
+// @verifies REQ-FACT-008
+// @verifies REQ-GEN-015
+it('проверяет предложение по кадру, не передаёт замену при принятии, открывает обе версии', async () => {
+  const {click, calls, field, emit, reply, settle, root} = await setup();
+  const memoryId = 'memory', draftId = 'original', verificationId = 'check', proposalId = 'suggestion';
+  const draft = {kind: 'draft', insightId: draftId, memoryId, elapsedMs: 1, target: null, selectionVersion: 1, claimsVersion: 1};
+  const source = {draftId, memoryId, reportId: 'report', claimId: 'claim'};
+  const verification = {...source, kind: 'draftVerification', insightId: verificationId, target: video, visual: true};
+  const before = 'Потеряла письмо.', after = 'Нашла письмо.';
+  const frame = {frameId: 'a', timeMs: 1200};
+  const actionIds = ['action:e1'];
+  const row = {claimId: 'claim', paragraph: 1, sentence: 1, text: before, claim: before, status: 'uncertain',
+    reason: 'По памяти', correction: '', segmentIds: [], eventIds: ['e1'], sceneIds: [1], factIds: actionIds, actionFrames: [frame]};
+  const refs = {segmentIds: [], frameIds: ['a']};
+  const evidence = {row, primary: {...refs, certainty: 'clear', basis: 'Письмо в руках', explanation: after, alternative: 'Догадка'},
+    judgement: {...refs, verdict: 'conflict', quoteId: '', comparison: 'Письмо найдено', limitation: 'Один кадр'}};
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], {items: [facts, draft, verification]});
+  await settle();
+  const read = async (result: object) => {
+    reply(calls('insight').at(-1)!, {result});
+    await settle();
+  };
+  await click('[data-kind=draftVerification]');
+  await read({...verification, ...evidence, frames: [{...frame, png: 'AA=='}], shownIds: [], targetSegmentIds: [], proposal: null});
+  await click('.retry-draft');
+  const options = {...source, verificationId, kind: 'draftProposal', target: text};
+  expect(calls('generateInsight')[0].params).toEqual({...key, ...options});
+  await click('app-insights .stop');
+  emit({...insight, event: 'stopped'});
+  await settle();
+  expect(field('.accept')).toBeNull();
+  await click('.retry-draft');
+  emit({...insight, runId: 'i2', event: 'insightReady', insightId: proposalId});
+  await settle();
+  const confirmed = {...row, claimId: 'new', text: after, claim: after, status: 'confirmed', coveredIds: actionIds};
+  const confirmation = {...evidence, row: confirmed, frames: [{...frame, png: 'AA=='}], shownIds: [], targetSegmentIds: [],
+    proposal: null, judgement: {...evidence.judgement, verdict: 'confirmed', comparison: 'Кадр подтверждает замену'}};
+  const suggestion = {...options, insightId: proposalId, elapsedMs: 2, ...evidence, confirmation,
+    edit: {paragraph: 1, before, after, replacement: after.slice(0, -1), start: 0, end: before.length - 1},
+    review: {storyDigest: 'digest', rows: [confirmed]}};
+  await read(suggestion);
+  expect(field('.draft-proposal').textContent).toMatch(/Потеряла письмо.*Нашла письмо.*Письмо в руках.*Подтверждено/s);
+  expect(field('.draft-proposal').textContent).toContain('Кадр подтверждает замену');
+  await click('.reject');
+  expect(calls('generateInsight')).toHaveLength(2);
+  await click('[data-kind=draftProposal]');
+  await read({...suggestion, verificationId: 'another'});
+  expect(field('.accept')).toBeNull();
+  for (const change of [{verdict: 'conflict'}, {frameIds: ['other']}]) {
+    await click('[data-kind=draftProposal]');
+    await read({...suggestion, confirmation: {...confirmation, judgement: {...confirmation.judgement, ...change}}});
+    expect(field('.accept')).toBeNull();
+  }
+  await click('[data-kind=draftProposal]');
+  await read({...suggestion, edit: {...suggestion.edit, after: after + ' Ещё одна правка.'}});
+  expect(field('.accept')).toBeNull();
+  await click('[data-kind=draftProposal]');
+  await read(suggestion);
+  await click('.accept');
+  const accepted = {...source, verificationId, proposalId, kind: 'draft'};
+  expect(calls('generateInsight')[2].params).toEqual({...key, ...accepted, accept: true});
+  emit({...insight, runId: 'i3', event: 'insightReady', insightId: 'copy'});
+  await settle();
+  const scope = {memoryId, throughMs: 2400, factIds: [], selectedFactIds: [], questionIds: [],
+    selectedQuestionIds: [], actionIds, selectedActionIds: actionIds};
+  const point = {...scope, blockIds: [1], sceneIds: [1], text: 'Авторский план'};
+  const variant = (value: string) => ({...draft, facts: [], storyDigest: 'digest',
+    selection: {memoryId, storyDigest: 'digest', options: {}, wordBudget: null, sourceWords: 4,
+      selectedIds: actionIds, mandatoryIds: [], importantIds: [], later: {}, questions: {},
+      choices: [], outcomes: [], dependencies: [], decisions: []},
+    scenes: [{...analysis.scenes[0], ...scope, blocks: [{...scope, text: 'Ручная правка', eventIds: ['e1', 'e2']}]}],
+    threads: [{...point, title: 'Письмо'}], links: [], plan: [point], recap: [{...point, text: value,
+      claims: [{text: value, sourceId: actionIds[0], start: 0, end: value.length, segmentIds: [], eventIds: ['e1'],
+        frameIds: ['a'], frames: [frame], status: {kind: 'visual', actors: []}}]}]});
+  const copy = {...variant(after), ...accepted, insightId: 'copy'};
+  await read(copy);
+  expect(root.querySelectorAll('[data-kind=draft]')).toHaveLength(2);
+  await click('[data-kind=draft][aria-pressed=false]');
+  await read(variant(before));
+  expect(field('app-insights').textContent).toContain(before);
+  await click('[data-kind=draft]');
+  await read(copy);
+  expect(field('app-insights').textContent).toContain('принято предложение suggestion');
+  expect(field('app-insights').textContent).toContain('Авторский план');
+  expect(calls('generateInsight')).toHaveLength(3);
+});
+
 // @verifies REQ-SCN-004
 // @verifies REQ-PLT-006
 it('позднее раскрытие после разделения сцены сохраняет исходную сцену пункта', async () => {

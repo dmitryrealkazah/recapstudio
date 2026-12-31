@@ -178,6 +178,11 @@ def _row(claim: Json, match: Json) -> Json:
             else {}
         ),
         "claimScene": claim["sceneIds"][0],
+        **(
+            {"fragmentProblem": claim["fragmentProblem"]}
+            if claim.get("fragmentProblem")
+            else {}
+        ),
         "addition": match.get("addition", False),
         "coveredIds": match.get("coveredIds", []),
         "actionFrames": list(

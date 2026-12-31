@@ -14,7 +14,7 @@ from backend.inference.local_api import targets
 from backend.ipc import narrative_commands, scene_commands
 
 NARRATIVE_KINDS = ("review", "verification", "correction")
-DRAFT_CHECKS = ("draftReview", "draftVerification")
+DRAFT_CHECKS = ("draftReview", "draftVerification", "draftProposal")
 
 if TYPE_CHECKING:
     from backend.ipc.recheck_commands import Inputs, Selection
@@ -70,14 +70,24 @@ def request(fields: dict[str, object], method: str) -> Request | None:
         options["voiceModel"] = model
     if kind in NARRATIVE_KINDS and "narrativeId" not in fields:
         raise ValueError("Для отчёта нужен пересказ.")
-    if kind in DRAFT_CHECKS:
+    accepting = kind == "draft" and "proposalId" in fields
+    if accepting:
+        options["proposalId"] = text(fields, "proposalId")
+        if fields.pop("accept", None) is not True:
+            raise ValueError("Подтвердите создание исправленного варианта.")
+    if kind in DRAFT_CHECKS or accepting:
         if {"narrativeId", "continuityId"} & fields.keys():
             raise ValueError("Для проверки варианта укажите только его источники.")
         options["draftId"] = text(fields, "draftId")
-    if kind in ("verification", "draftVerification", "correction"):
+    if (
+        kind in ("verification", "draftVerification", "correction", "draftProposal")
+        or accepting
+    ):
         options["reportId"] = text(fields, "reportId")
         options["claimId"] = text(fields, "claimId")
-        if kind != "correction":
+        if accepting or kind == "draftProposal":
+            options["verificationId"] = text(fields, "verificationId")
+        elif kind != "correction":
             visual = fields.pop("visual", None)
             if not isinstance(visual, bool):
                 raise ValueError("Укажите способ проверки.")
@@ -93,7 +103,7 @@ def request(fields: dict[str, object], method: str) -> Request | None:
             ]
         if kind == "facts" and "speakersId" in fields:
             options["speakersId"] = text(fields, "speakersId")
-    elif kind == "draft":
+    elif kind == "draft" and not accepting:
         if "draftGoal" in fields:
             from backend.generation.draft_selection import options as draft_options
 
@@ -102,7 +112,7 @@ def request(fields: dict[str, object], method: str) -> Request | None:
             fields.pop("modelsForDraft", {}),
             scene_commands.STAGES | narrative_commands.STAGES,
         )
-    elif kind not in ("speakers", "correction"):
+    elif kind not in ("speakers", "correction") and not accepting:
         raise ValueError("Неизвестный вид анализа.")
     if kind in (*NARRATIVE_KINDS, "draft", *DRAFT_CHECKS):
         options["memoryId"] = text(fields, "memoryId")
@@ -184,6 +194,7 @@ def story_binding(
                 record["answer"],
                 saved.get("speakers"),
                 saved.get("memory", {}).get("storyDigest"),
+                *([saved["proposal"]["binding"]] if "proposal" in saved else []),
             ],
             sort_keys=True,
             ensure_ascii=False,
@@ -199,6 +210,7 @@ def records(
     inputs: Inputs | None = None,
     required_kind: str | None = None,
     reader_stop: Event | None = None,
+    drafts: dict[str, dict[str, Any]] | None = None,
 ) -> Iterator[dict[str, Any]]:
     files = Files(choice.project)
     files.index()
@@ -243,7 +255,7 @@ def records(
                     raise ValueError("Нет источников истории.")
                 if summary["kind"] == "facts" and "memoryId" in summary:
                     raise ValueError("Память не может зависеть от другой памяти.")
-                sources = dependencies(choice, summary, inputs)
+                sources = dependencies(choice, summary, inputs, drafts)
                 if record.get("storyBinding") != story_binding(choice, sources, record):
                     raise ValueError("Изменились версия или содержание истории.")
                 if (
@@ -262,9 +274,13 @@ def records(
                 inputs = inputs or choice.inputs()
                 if not inputs:
                     raise ValueError("Нет источников проверки.")
-                saved = dependencies(choice, summary, inputs)
+                saved = dependencies(choice, summary, inputs, drafts)
                 if record.get("binding") != binding(inputs, saved, record):
                     raise ValueError("Изменились источники или содержание проверки.")
+                if summary["kind"] == "draftProposal" and not required_kind:
+                    _candidate(
+                        choice, inputs, saved, record["answer"], reader_stop or Event()
+                    )
                 if (
                     summary["kind"] == "verification"
                     and not required_kind
@@ -296,6 +312,18 @@ def records(
                 if inputs is None:
                     raise ValueError("Нет источников варианта.")
                 answer = record["answer"]
+                if sources and "proposal" in sources:
+                    expected = _candidate(
+                        choice,
+                        inputs,
+                        sources,
+                        sources["proposal"]["answer"],
+                        reader_stop or Event(),
+                    )
+                    if answer != expected:
+                        raise ValueError(
+                            "Вариант не соответствует принятому предложению."
+                        )
                 linked = (
                     "claimsVersion" in summary
                     or "claimsVersion" in answer
@@ -350,7 +378,10 @@ def records(
 # @requirement REQ-FACT-008
 # @requirement REQ-REV-004
 def dependencies(
-    choice: Selection, options: dict[str, Any], inputs: Inputs | None = None
+    choice: Selection,
+    options: dict[str, Any],
+    inputs: Inputs | None = None,
+    drafts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for field, kind, argument in (
@@ -377,11 +408,24 @@ def dependencies(
         if options.get("kind") == "facts" and kind == "speakers":
             result["profiles"] = record["summary"].get("voiceModel") == "profiles"
     # @requirement REQ-FACT-008
-    if options.get("kind") in DRAFT_CHECKS:
-        draft = next(
-            records(choice, options["draftId"], inputs=inputs, required_kind="draft"),
-            None,
-        )
+    accepting = options.get("kind") == "draft" and "proposalId" in options
+    proposing = options.get("kind") == "draftProposal"
+    if options.get("kind") in DRAFT_CHECKS or accepting:
+        # Один снимок на обход графа в рамках project_lock. Перед публикацией
+        # dependencies вызывается заново, без кэша предыдущего обхода.
+        if drafts is None:
+            drafts = {}
+        key = options["draftId"]
+        draft = drafts.get(key)
+        if not draft:
+            draft = next(
+                records(
+                    choice, key, inputs=inputs, required_kind="draft", drafts=drafts
+                ),
+                None,
+            )
+            if draft:
+                drafts[key] = draft
         if (
             not draft
             or draft["summary"].get("memoryId") != options["memoryId"]
@@ -393,13 +437,18 @@ def dependencies(
         ].get("draftAnalysisId"):
             raise ValueError("Отчёт другого разбора.")
         result["draft"] = draft
-    if options.get("kind") in ("verification", "draftVerification", "correction"):
+    if (
+        options.get("kind") in ("verification", "draftVerification", "correction")
+        or proposing
+        or accepting
+    ):
         report = next(
             records(
                 choice,
                 options["reportId"],
                 inputs=inputs,
                 required_kind="draftReview" if "draft" in result else "review",
+                drafts=drafts,
             ),
             None,
         )
@@ -414,23 +463,89 @@ def dependencies(
         if len(matches) != 1:
             raise ValueError("Нет такого утверждения в отчёте.")
         result.update(rows=rows, row=matches[0])
-        if options["kind"] == "correction":
+        if options["kind"] == "correction" or proposing or accepting:
             check = next(
                 records(
                     choice,
                     options["verificationId"],
                     inputs=inputs,
-                    required_kind="verification",
+                    required_kind="draftVerification"
+                    if "draft" in result
+                    else "verification",
+                    drafts=drafts,
                 ),
                 None,
             )
-            if not check or any(
-                check["summary"][k] != options[k]
-                for k in ("claimId", "memoryId", "reportId")
+            if (
+                not check
+                or check["summary"].get("draftId") != options.get("draftId")
+                or any(
+                    check["summary"][k] != options[k]
+                    for k in ("claimId", "memoryId", "reportId")
+                )
             ):
                 raise ValueError("Перепроверка другого утверждения.")
             result["verification"] = check["answer"]
+            if proposing or accepting:
+                result["verificationTarget"] = check["summary"]["target"]
+                result["verificationVisual"] = check["summary"]["visual"]
+        if accepting:
+            proposal = next(
+                records(
+                    choice,
+                    options["proposalId"],
+                    inputs=inputs,
+                    required_kind="draftProposal",
+                    drafts=drafts,
+                ),
+                None,
+            )
+            if not proposal or any(
+                proposal["summary"][k] != options[k]
+                for k in (
+                    "claimId",
+                    "memoryId",
+                    "draftId",
+                    "reportId",
+                    "verificationId",
+                )
+            ):
+                raise ValueError("Предложение другой перепроверки.")
+            result["proposal"] = proposal
     return result
+
+
+def _candidate(
+    choice: Selection,
+    inputs: Inputs,
+    saved: dict[str, Any],
+    proposal: dict[str, Any],
+    stop: Event,
+) -> dict[str, Any]:
+    from backend.generation import draft_correction
+
+    analysis = None
+    if "draftAnalysisId" in saved["draft"]["summary"]:
+        current = choice.scenes.check(with_edits=True)[1]
+        if current:
+            analysis = dict(current)
+    candidate, edit = draft_correction.replace(
+        saved,
+        proposal["edit"]["replacement"],
+        inputs.story,
+        inputs.speech,
+        analysis,
+        stop,
+    )
+    if edit != proposal["edit"] or any(
+        proposal[k] != saved["verification"][k] for k in ("row", "primary", "judgement")
+    ):
+        raise ValueError("Изменился исходный абзац или строка отчёта.")
+    corrected = draft_correction.check_review(
+        saved, proposal["review"]["rows"], edit, candidate
+    )
+    draft_correction.check_confirmation(saved, corrected, proposal["confirmation"])
+    return candidate
 
 
 def generate(
@@ -537,6 +652,26 @@ def generate(
             memory_id=memory_id,
             **extra,
         )
+    if options["kind"] == "draftProposal":
+        from backend.generation import draft_correction
+
+        current = (
+            choice.scenes.check(with_edits=True)[1]
+            if "draftAnalysisId" in saved["draft"]["summary"]
+            else None
+        )
+        return draft_correction.generate(
+            choice.project,
+            story,
+            speech,
+            dict(current) if current else None,
+            saved,
+            options["target"],
+            stop,
+            progress,
+        )
+    if "proposalId" in options:
+        return _candidate(choice, inputs, saved, saved["proposal"]["answer"], stop)
     if options["kind"] == "draftReview":
         from backend.generation.draft_review import generate
 

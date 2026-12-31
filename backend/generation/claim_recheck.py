@@ -308,6 +308,8 @@ def verify(
     target: Target | None,
     stop: Event,
     progress: Callable[[int, int], None],
+    *,
+    prior: Json | None = None,
 ) -> Json:
     _check(stop)
     budget = _Budget(target)
@@ -446,6 +448,13 @@ def verify(
         judge = ask(
             _COMPARE
             + (
+                " Проверь новую формулировку также против прежнего независимого разбора prior. "
+                "Подтверждай только если оба разбора по первоисточникам согласуются с ней. "
+                "При расхождении разборов выбери uncertain."
+                if prior
+                else ""
+            )
+            + (
                 " Оцени отдельно действие по actionFrameIds и речь по targetSegmentIds. Кадры не подтверждают содержание речи, слова не подтверждают видимое действие."
                 if visual and action_frames
                 else ""
@@ -453,6 +462,7 @@ def verify(
             {
                 **data,
                 "reconstruction": primary,
+                **({"prior": prior} if prior else {}),
                 "review": review,
                 **({"restriction": limit} if limit else {}),
             },

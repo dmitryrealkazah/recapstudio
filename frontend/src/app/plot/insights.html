@@ -271,11 +271,39 @@
               <button class="accept" [disabled]="locked()" (click)="accept()">Принять и создать отдельный вариант</button>
               <button class="reject" [disabled]="locked()" (click)="result.set(null)">Отклонить</button>
             }
+          } @else if (r.kind === 'draftVerification' && canRetry(r)) {
+            <button class="retry-draft" [disabled]="locked() || memory() !== r.memoryId" (click)="retryDraft()">
+              Переписать спорную часть и повторить сверку
+            </button>
           } @else { <p>Нет обоснованной замены отдельного утверждения.</p> }
+        </article>
+      }
+      @case ('draftProposal') {
+        <article class="draft-proposal">
+          <h3>Предложение · абзац {{ r.edit.paragraph }}</h3>
+          <small>Вариант {{ r.draftId }} · отчёт {{ r.reportId }} · перепроверка {{ r.verificationId }}</small>
+          <p>Было: {{ r.edit.before }}</p>
+          <p>Станет: {{ r.edit.after }}</p>
+          <p>Основание: {{ r.primary.basis }} · {{ r.primary.segmentIds.join(', ') }} {{ r.primary.frameIds.join(', ') }}</p>
+          <p>{{ r.judgement.comparison }} · {{ r.judgement.limitation }}</p>
+          <h4>Новая формулировка по первоисточнику</h4>
+          <p>{{ r.confirmation.primary.explanation }} · {{ r.confirmation.primary.basis }}</p>
+          <p>{{ verdict[r.confirmation.judgement.verdict] }} · {{ r.confirmation.judgement.comparison }}
+            · {{ r.confirmation.judgement.limitation }}</p>
+          <small>Опоры: {{ r.confirmation.judgement.segmentIds.join(', ') }} {{ r.confirmation.judgement.frameIds.join(', ') }}</small>
+          <h4>Повторная сверка текста и пропусков</h4>
+          @for (row of r.review.rows; track row.claimId) {
+            <p><strong>{{ verdict[row.status] }}</strong> · {{ row.claim }} · {{ row.reason }}</p>
+          }
+          <button class="accept" [disabled]="locked() || memory() !== r.memoryId" (click)="accept()">Принять и создать отдельный вариант</button>
+          <button class="reject" [disabled]="locked()" (click)="result.set(null)">Отклонить</button>
         </article>
       }
       @case ('draft') {
         <h3>Отдельный пересказ</h3>
+        @if (r.proposalId) {
+          <small>Исходный вариант {{ r.draftId }} · перепроверка {{ r.verificationId }} · принято предложение {{ r.proposalId }}</small>
+        }
         @if (r.claimsVersion === 1) {
           <button class="draft-review" [disabled]="locked() || memory() !== r.memoryId" (click)="reviewDraft()">Проверить текст и пропуски</button>
         }

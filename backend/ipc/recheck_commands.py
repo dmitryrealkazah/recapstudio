@@ -90,7 +90,11 @@ class Selection:
         if self.scenes.analysis_id is None:
             story = dialogue_commands.read(source)
         else:
-            if self.insight and self.insight.options.get("kind") == "draft":
+            if (
+                self.insight
+                and self.insight.options.get("kind") == "draft"
+                and "proposalId" not in self.insight.options
+            ):
                 story, analysis = self.scenes.check(with_edits=True)
             else:
                 story, analysis = self.scenes.check()
@@ -347,6 +351,11 @@ def run(
             ):
                 summary["draftAnalysisId"] = analysis_id
             if options["kind"] == "draft" and "selection" in answer:
+                if "proposalId" in options:
+                    original = saved["draft"]["summary"]
+                    for field in ("draftGoal", "modelsForDraft", "draftAnalysisId"):
+                        if field in original:
+                            summary[field] = original[field]
                 summary["selectionVersion"] = 1
                 if (
                     type(answer.get("claimsVersion")) is not int
@@ -354,7 +363,7 @@ def run(
                 ):
                     raise ValueError("Нет версии утверждений.")
                 summary["claimsVersion"] = 1
-                if inputs.analysis:
+                if inputs.analysis and "proposalId" not in options:
                     summary["draftAnalysisId"] = inputs.analysis["analysisId"]
         summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000
         record: dict[str, Any] = {"summary": summary, "answer": answer}
@@ -377,6 +386,8 @@ def run(
                 or insight_commands.dependencies(choice, options, inputs) != saved
             ):
                 raise ValueError("Источник изменился во время проверки.")
+            if stop.is_set():
+                raise InterruptedError("Проверка отменена.")
             publish_first(pending, final)
 
         with project_lock(choice.project):
