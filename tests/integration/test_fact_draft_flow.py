@@ -20,6 +20,12 @@ OTHER = "b" * 32
 STAGES = ("blocks", "scenes", "threads", "plan", "recap")
 
 
+def passage(data: Json, text: str) -> Json:
+    if "supports" in data:
+        return {"parts": [{"sourceId": data["supports"][0]["sourceId"], "text": text}]}
+    return {"text": text}
+
+
 def _answer(name: str, data: Json) -> Json:
     if name == "storySelection":
         return {"choices": [], "dependencies": [], "outcomes": []}
@@ -45,7 +51,9 @@ def _answer(name: str, data: Json) -> Json:
     if name == "boundaries":
         return {"ends": [data["scenes"][-1][0]]}
     text = data["facts"][0]["text"] if data["facts"] else "Стемнело."
-    return {"text": text.rstrip(".") + "."}
+    if "supports" in data and text.startswith("Он "):
+        text = "Герой " + text[3:]
+    return passage(data, text.rstrip(".") + ".")
 
 
 def _request(body: Json) -> tuple[str, Json]:

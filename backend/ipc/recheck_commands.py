@@ -179,7 +179,7 @@ def selection(
 
 
 # @requirement REQ-REV-004
-def read(choice: Selection) -> dict[str, object]:
+def read(choice: Selection, reader_stop: Event | None = None) -> dict[str, object]:
     identity = choice.insight.identity if choice.insight else choice.recheck_id
     empty: dict[str, object] = {"result": None} if identity else {"items": []}
     with project_lock(choice.project):
@@ -192,9 +192,42 @@ def read(choice: Selection) -> dict[str, object]:
         except ValueError:
             return empty
         if choice.insight:
-            records = insight_commands.records(choice, identity, inputs=inputs)
+            records = insight_commands.records(
+                choice, identity, inputs=inputs, reader_stop=reader_stop
+            )
             if identity:
                 record = next(records, None)
+                if address := choice.insight.options.get("claimFrame"):
+                    if (
+                        not record
+                        or record["summary"]["kind"] != "draft"
+                        or record["summary"].get("claimsVersion") != 1
+                    ):
+                        raise ValueError("Нет варианта с утверждениями.")
+                    from backend.generation.recheck_frames import claim_frame
+
+                    rows = record["answer"]["recap"]
+                    if address["paragraph"] > len(rows):
+                        raise ValueError("Нет абзаца.")
+                    claims = rows[address["paragraph"] - 1]["claims"]
+                    if address["claim"] > len(claims):
+                        raise ValueError("Нет утверждения.")
+                    claim = claims[address["claim"] - 1]
+                    ref = next(
+                        (
+                            f
+                            for f in claim["frames"]
+                            if f["frameId"] == address["frameId"]
+                        ),
+                        None,
+                    )
+                    if not ref or claim["sourceId"] != address["sourceId"]:
+                        raise ValueError("Кадр не относится к утверждению.")
+                    frame = claim_frame(choice.project, ref, reader_stop or Event())
+                    return {
+                        "result": None,
+                        "claimFrame": {**address, **frame, "insightId": identity},
+                    }
                 if (
                     record
                     and record["summary"]["kind"] == "facts"
@@ -311,6 +344,12 @@ def run(
             summary["insightId"] = identity
             if options["kind"] == "draft" and "selection" in answer:
                 summary["selectionVersion"] = 1
+                if (
+                    type(answer.get("claimsVersion")) is not int
+                    or answer["claimsVersion"] != 1
+                ):
+                    raise ValueError("Нет версии утверждений.")
+                summary["claimsVersion"] = 1
                 if inputs.analysis:
                     summary["draftAnalysisId"] = inputs.analysis["analysisId"]
         summary["elapsedMs"] = (monotonic_ns() - started) // 1_000_000

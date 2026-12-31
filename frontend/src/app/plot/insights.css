@@ -1,5 +1,7 @@
 :host { display: block; overflow-wrap: anywhere; }
-input { display: block; width: 100%; margin: .5rem 0; }
+:host(app-speaker-rows) input { display: block; width: 100%; margin: .5rem 0; }
+.claim { min-width: 0; max-width: 100%; }
+.claim img { display: block; width: auto; max-width: 100%; height: auto; }
 .phrases { max-height: 55vh; overflow: auto; }
 article { background: #141a21; padding: .6rem 1rem; border-radius: .5rem; margin: .7rem 0; }
 small { font-variant-numeric: tabular-nums; }

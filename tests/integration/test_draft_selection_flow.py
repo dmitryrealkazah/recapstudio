@@ -10,6 +10,7 @@ import pytest
 
 from backend.cache.files import publish_new
 from backend.contracts.generation import Dialogue, Transcript
+from backend.generation import draft_claims
 from backend.generation.dialogue import Json
 from backend.generation.fact_draft import generate_draft, validate_draft
 from backend.generation.fact_roles import Sources
@@ -19,7 +20,13 @@ from backend.inference.server import Cancelled, ServerError
 from backend.ipc import insight_commands, recheck_commands, scene_commands
 from backend.ipc.insight_commands import request
 from backend.project import Draft, create_project
-from tests.integration.test_fact_draft_flow import STAGES, VERSION, _answer, _request
+from tests.integration.test_fact_draft_flow import (
+    STAGES,
+    VERSION,
+    _answer,
+    _request,
+    passage,
+)
 from tests.integration.test_fact_review_flow import _TARGET, _reply
 from tests.integration.test_fact_roles_flow import _claim
 from tests.integration.test_facts_flow import _fact, _sources
@@ -34,10 +41,10 @@ def respond(body: Json) -> Json:
         return _reply(selection_reply())
     if stage in ("plan", "recap"):
         if data["selectedQuestionIds"]:
-            return _reply({"text": "Отправитель неизвестен."})
+            return _reply(passage(data, "Отправитель неизвестен."))
         if data["selectedActionIds"]:
-            return _reply({"text": data["events"][-1]["text"]})
-        return _reply({"text": "Он сомневается."})
+            return _reply(passage(data, data["events"][-1]["text"]))
+        return _reply(passage(data, "Он сомневается."))
     return _reply(_answer(stage, data))
 
 
@@ -337,6 +344,10 @@ def test_mixed_action_before_late_voice() -> None:
             goal={"includeIds": ["action:e1"]},
         )
     assert [b["eventIds"] for s in result["scenes"] for b in s["blocks"]] == [["e1"]]
+    claim = result["recap"][0]["claims"][0]
+    assert claim["status"]["kind"] == "mixed"
+    assert claim["frameIds"] == ["f3"] and not claim["segmentIds"]
+    assert claim["status"]["actors"][0]["confirmed"] is False
     validate_draft(result, VERSION, memory, story, speech, Event())
 
 
@@ -813,6 +824,19 @@ def test_repeated_action_different_actors_and_unverified_mixed() -> None:
     thread = answer["threads"][0]
     assert thread["actionIds"] == ["action:v1", "action:v2", "action:v3"]
     assert thread["selectedActionIds"] == ["action:v2"]
+    sources = draft_claims.Sources(memory).at(
+        {**thread, "selectedActionIds": ["action:v1", "action:v2"]}, {"v1", "v2"}
+    )
+    a, b = sources
+    parts = [
+        {"sourceId": a, "text": "Взяли письмо,"},
+        {"sourceId": b, "text": "а он взял письмо."},
+    ]
+    with pytest.raises(ValueError, match="местоимением"):
+        draft_claims.assemble(parts, sources, None)
+    parts[1]["text"] = "а затем письмо взяли снова."
+    claims = draft_claims.assemble(parts, sources, None)["claims"]
+    assert [a["characterId"] for a in claims[1]["status"]["actors"]] == ["p2", "p3"]
 
 
 # @verifies REQ-SCN-003
@@ -866,6 +890,71 @@ def test_ipc_reopens_only_matching_edit_and_rechecks_at_publication(
     choice.inputs.side_effect = None
     reopened = next(insight_commands.records(choice, done["insightId"]))
     assert reopened["summary"]["draftGoal"] == goal
+    assert (
+        reopened["summary"]["claimsVersion"] == reopened["answer"]["claimsVersion"] == 1
+    )
+    n, claim = next(
+        (n, p["claims"][0])
+        for n, p in enumerate(reopened["answer"]["recap"], 1)
+        if p["claims"][0]["frames"]
+    )
+    address = {
+        "paragraph": n,
+        "claim": 1,
+        "sourceId": claim["sourceId"],
+        "frameId": claim["frameIds"][0],
+    }
+    reader = Event()
+    with (
+        patch("backend.ipc.cast_commands.source_key", return_value="film"),
+        patch(
+            "backend.generation.recheck_frames.claim_frame",
+            return_value={**claim["frames"][0], "png": "YWJj"},
+        ) as decode,
+    ):
+        for edit in ({"sourceId": "foreign"}, {"frameId": "f2"}, {"claim": 100}):
+            choice.insight = request(
+                {"insightId": done["insightId"], "claimFrame": {**address, **edit}},
+                "insight",
+            )
+            with pytest.raises(ValueError):
+                recheck_commands.read(choice, reader)
+        decode.assert_not_called()
+        choice.insight = request(
+            {"insightId": done["insightId"], "claimFrame": address}, "insight"
+        )
+        image = recheck_commands.read(choice, reader)
+        assert (
+            image["result"] is None and cast(Json, image["claimFrame"])["png"] == "YWJj"
+        )
+        decode.assert_called_once_with(choice.project, claim["frames"][0], reader)
+    assert next(insight_commands.records(choice, done["insightId"])) == reopened
+    # Даже с пересчитанной привязкой нельзя удалить лишь часть нового формата.
+    saved_sources = insight_commands.dependencies(choice, reopened["summary"], inputs)
+    old = deepcopy(reopened)
+    key = insight_commands.prefix(choice, False) + done["insightId"]
+    with (
+        patch.object(insight_commands, "Files") as files,
+        patch.object(insight_commands, "dependencies", return_value=saved_sources),
+    ):
+        files.return_value.keys.return_value = [key]
+
+        def replay() -> Json:
+            old["storyBinding"] = insight_commands.story_binding(
+                choice, saved_sources, old
+            )
+            files.return_value.get.return_value = json.dumps(old).encode()
+            return next(insight_commands.records(choice, done["insightId"]))
+
+        del old["summary"]["claimsVersion"]
+        with pytest.raises(ValueError, match="версия утверждений"):
+            replay()
+        del old["answer"]["claimsVersion"]
+        with pytest.raises(ValueError, match="версия утверждений"):
+            replay()
+        for paragraph in old["answer"]["recap"]:
+            del paragraph["claims"]
+        assert replay() == old
     assert reopened["answer"]["scenes"][0]["title"] == "Поздний секрет"
     choice.scenes.check.assert_called_with(with_edits=True)
     assert len(list(insight_commands.records(choice, None))) == 2

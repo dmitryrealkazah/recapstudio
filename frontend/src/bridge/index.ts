@@ -161,6 +161,7 @@ export type Participant = {
   quote?: string; replyId?: string; identityId?: string; reason?: string; frameIds?: string[];
 };
 export type Fact = {
+  report?: 'rumor' | 'accusation';
   id: string; text: string; kind: 'fact' | 'belief' | 'suspicion' | 'knowledge' | 'motive' | 'plan' | 'uncertain';
   important: boolean; startMs: number; endMs: number; segmentIds: string[]; eventIds: string[];
   knownBy: string[]; roles: Roles;
@@ -187,7 +188,7 @@ export type DraftGoal = {
   theme?: string; minutes?: number; wordsPerMinute?: number; includeIds?: string[]; excludeIds?: string[];
 };
 export type InsightSummary = InsightInputs & {
-  draftGoal?: DraftGoal; draftAnalysisId?: string; selectionVersion?: number;
+  draftGoal?: DraftGoal; draftAnalysisId?: string; selectionVersion?: number; claimsVersion?: number;
   voiceModel?: 'wespeaker' | 'profiles' | DialogueModel;
   insightId: string; kind: 'speakers' | 'facts' | 'review' | 'draft' | 'verification' | 'correction'; elapsedMs: number;
   reportId?: string; claimId?: string; verificationId?: string; visual?: boolean;
@@ -198,6 +199,20 @@ type DraftSources = {
   selectedFactIds: string[]; selectedActionIds: string[]; selectedQuestionIds: string[];
 };
 type DraftPoint = Fragment & Partial<DraftSources> & { blockIds?: number[] };
+export type DraftClaim = {
+  text: string; start: number; end: number; sourceId: string;
+  segmentIds: string[]; eventIds: string[]; frameIds: string[]; frames: { frameId: string; timeMs: number }[];
+  status: Pick<Fact, 'kind' | 'certainty' | 'report' | 'relation' | 'roles' | 'participants' | 'knowledge'> |
+    {kind: 'question'; speaker: Participant} | {kind: 'visual' | 'mixed'; actors: {frameId: string; characterId: string; basis: 'frame'; confirmed: false}[]};
+};
+export type MemoryStory = {
+  dialogueId: string; transcriptId: string;
+  actions: {id: string; eventId: string; text: string; frameIds: string[]}[];
+  segments: (Transcript['segments'][number] & {revealedMs: number; speaker: Participant & {frameIds: string[]}})[];
+  frames: {frameId: string; timeMs: number | null}[];
+};
+type FrameAddress = {paragraph: number; claim: number; sourceId: string; frameId: string};
+export type ClaimFrame = FrameAddress & {insightId: string; timeMs: number; png: string};
 type Draft = {
   kind: 'draft'; facts?: Fact[]; storyDigest?: string;
   analysisId?: string;
@@ -216,7 +231,7 @@ type Draft = {
   threads: (Narrative['threads'][number] & Partial<DraftSources>)[];
   links: Narrative['links'];
   plan: DraftPoint[];
-  recap: DraftPoint[];
+  recap: (DraftPoint & {claims?: DraftClaim[]})[];
 };
 type Citations = { segmentIds: string[]; frameIds: string[] };
 type Verification = {
@@ -229,7 +244,7 @@ type Verification = {
 export type Insight = InsightSummary & (
   | { kind: 'speakers'; voiceModel?: 'wespeaker' | 'profiles'; speakers: SpeakerRow[] }
   | { kind: 'speakers'; voiceModel: DialogueModel; speakers: DialogueRow[] }
-  | { kind: 'facts'; facts: Fact[]; story?: {actions: {id: string; eventId: string; text: string; frameIds: string[]}[]} }
+  | { kind: 'facts'; facts: Fact[]; storyDigest?: string; story?: MemoryStory }
   | { kind: 'review'; rows: ReviewRow[] }
   | (Verification & { kind: 'verification'; visual: boolean })
   | (Verification & { kind: 'correction'; originalId: string; verificationId: string; recap: Fragment[] })
@@ -359,7 +374,7 @@ export type Operations = {
   generateRecheck: [RecheckKey & RecheckOptions & Pick<RecheckSummary, 'eventId' | 'question' | 'visual'> &
     { target?: Target; detail?: boolean }, Attempt];
   insights: [RecheckKey, { items: InsightSummary[] }];
-  insight: [RecheckKey & { insightId: string }, { result: Insight | null }];
+  insight: [RecheckKey & { insightId: string; claimFrame?: FrameAddress }, { result: Insight | null; claimFrame?: ClaimFrame }];
   generateInsight: [RecheckKey & InsightInputs & Pick<InsightSummary, 'kind' | 'modelsForDraft' | 'draftGoal' | 'voiceModel' |
     'reportId' | 'claimId' | 'verificationId' | 'visual'> & { target?: Target; accept?: true }, Attempt];
   scenes: [SceneKey, { analysis: SceneAnalysis | null }];

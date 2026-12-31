@@ -7,8 +7,15 @@ from itertools import groupby, pairwise
 from threading import Event
 from typing import TypedDict, cast
 
-from backend.generation import role_context
-from backend.generation.dialogue import _PROFILE, Json, _Budget, _request_body, _unique
+from backend.generation import draft_claims, role_context
+from backend.generation.dialogue import (
+    _PROFILE,
+    Json,
+    _Budget,
+    _request_body,
+    _response_format,
+    _unique,
+)
 from backend.generation.scenes import (
     _EVIDENCE,
     Scene,
@@ -377,6 +384,9 @@ def _draft_prompt(
         - len((task + retry + last_try + instruction).encode())
         - 512
     )
+    if stage == "recap" and "parts" in schema["properties"] and limits.target is None:
+        # У внешнего сервера стоимость enum уже включена в input_budget.
+        budget -= len(json.dumps(_response_format(stage, schema)).encode())
     return budget, task, retry, last_try
 
 
@@ -548,6 +558,25 @@ changes, legacy отмечает редакцию без указания пол
             task += f"\nНе более {data['maxWords']} слов."
     if stage == "plan":
         goal = "Напиши пункт плана одним очень коротким предложением."
+    elif "supports" in data:
+        string = {"type": "string", "minLength": 1}
+        ids = [row["sourceId"] for row in data["supports"]]
+        part = _object({"text": string, "sourceId": {"type": "string", "enum": ids}})
+        return (
+            task,
+            _object({"parts": {"type": "array", "minItems": 1, "items": part}}),
+            f"""
+Закадровый пересказ по plan и свидетельствам: 1–2 коротких предложения в прошедшем
+времени до {maximum} символов всего. Только JSON: parts в порядке показа.
+Одна часть text — одно утверждение, даже внутри предложения. Разделяй разные
+действия и сообщения. Для каждой части выбери ровно одну соответствующую
+строку supports, верни только text и её sourceId. Не копируй фразы и номера кадров.
+Не перечисляй лишние источники. Слова не доказывают видимое действие и наоборот.
+В mixed бери только visualNote и свои кадры. Не меняй отрицание, слух, обвинение,
+вопрос, подозрение, признание или степень уверенности. Не продолжай местоимением
+после смены исполнителя. Неизвестного не называй. Части соединяются пробелом,
+знаки препинания оставь в конце части. Закончи точкой. Без ссылок внутри text.""",
+        )
     else:
         goal = (
             "Закадровый пересказ: 1–2 коротких предложения в прошедшем времени. "
@@ -565,12 +594,15 @@ changes, legacy отмечает редакцию без указания пол
     )
 
 
-def fits_passages(data: Json, limits: dict[str, _Budget], words: int | None) -> bool:
+def fits_passages(
+    data: Json, limits: dict[str, _Budget], words: int | None, supports: list[Json]
+) -> bool:
     """Проверяем оба запроса до записи плана. previous можно убрать при тесноте."""
     plan = {**data, "previous": None}
     recap = {k: v for k, v in plan.items() if k not in ("threads", "links")}
     # До шести байт на символ с экранированием JSON.
     recap["plan"] = "\0" * _PASSAGE_LIMIT["plan"]
+    recap["supports"] = supports
     if words is not None:
         recap["maxWords"] = words
     for stage, payload in (("plan", plan), ("recap", recap)):
@@ -584,8 +616,14 @@ def fits_passages(data: Json, limits: dict[str, _Budget], words: int | None) -> 
 
 # @requirement REQ-GEN-011
 def draft_passage(
-    server: Server, stop: Event, stage: str, limits: _Budget, data: Json
-) -> str:
+    server: Server,
+    stop: Event,
+    stage: str,
+    limits: _Budget,
+    data: Json,
+    options: dict[str, Json] | None = None,
+    previous_claim: Json | None = None,
+) -> Json:
     maximum = _PASSAGE_LIMIT[stage]
     task, schema, instruction = _passage_prompt(stage, data)
 
@@ -631,7 +669,12 @@ def draft_passage(
         return user
 
     def validate(row: Json) -> None:
-        row["text"] = _passage_text(row["text"], stage, data)
+        if options is not None:
+            row.update(draft_claims.assemble(row.pop("parts"), options, previous_claim))
+        checked = _passage_text(row["text"], stage, data)
+        if options is not None and checked != row["text"]:
+            raise ValueError("Нельзя обрезать утверждение.")
+        row["text"] = checked
         if "maxWords" in data and len(row["text"].split()) > data["maxWords"]:
             raise _TooLong
 
@@ -646,7 +689,7 @@ def draft_passage(
         validate,
         instruction=instruction,
     )
-    return str(row["text"])
+    return row
 
 
 def _request(

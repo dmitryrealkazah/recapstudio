@@ -16,7 +16,7 @@ from backend.generation.facts import generate_facts
 from backend.generation.story_memory import assemble, story_slice
 from backend.ipc import insight_commands, recheck_commands
 from backend.project import Draft, create_project
-from tests.integration.test_fact_draft_flow import VERSION, _answer, _request
+from tests.integration.test_fact_draft_flow import VERSION, _answer, _request, passage
 from tests.integration.test_fact_review_flow import _reply
 from tests.integration.test_fact_roles_flow import _claim
 from tests.integration.test_facts_flow import _fact, _sources
@@ -79,11 +79,10 @@ def test_speech_can_finish_before_articulation_reference(relation: bool) -> None
             else:
                 assert data["facts"] == late["facts"]
             return _reply(
-                {
-                    "text": "Слышна речь."
-                    if data["throughMs"] == 80
-                    else "Герой знает ответ."
-                }
+                passage(
+                    data,
+                    "Слышна речь." if data["throughMs"] == 80 else "Герой знает ответ.",
+                )
             )
         return _reply(_answer(name, data))
 
@@ -91,7 +90,13 @@ def test_speech_can_finish_before_articulation_reference(relation: bool) -> None
         "backend.generation.dialogue.connect",
         return_value=nullcontext(Mock(chat=respond)),
     ):
-        generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+        answer = generate_draft(story, speech, memory, {}, Event(), Mock(), VERSION)
+    before, after = [p["claims"][0] for p in answer["recap"]]
+    assert before["frames"] == [] and before["status"]["knowledge"] == []
+    assert before["status"]["participants"]["speaker"]["basis"] == "unknown"
+    assert "p1" not in str(before)
+    assert after["frames"] == [{"frameId": "f3", "timeMs": 120}]
+    assert after["status"]["knowledge"][0]["sinceMs"] == 120
     assert observed == [(name, t) for name in ("plan", "recap") for t in (80, 120)]
 
 
@@ -156,14 +161,15 @@ def test_late_admission_and_denial_do_not_invent_knowledge() -> None:
                     (prior,) = fact["previousStatements"]
                     assert prior["status"] == "admission" and prior["sinceMs"] == 120
             return _reply(
-                {
-                    "text": {
+                passage(
+                    data,
+                    {
                         80: "Слышна речь.",
-                        120: "Он признал отцовство.",
+                        120: "Говорящий признал отцовство.",
                         180: "Звучит опровержение.",
-                        200: "Он отрицает отцовство.",
-                    }[t]
-                }
+                        200: "Говорящий отрицает отцовство.",
+                    }[t],
+                )
             )
         return _reply(_answer(name, data))
 

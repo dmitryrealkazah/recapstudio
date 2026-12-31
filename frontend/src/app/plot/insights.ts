@@ -1,9 +1,10 @@
 import { Component, computed, inject, input, output, signal, SimpleChanges } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { BRIDGE, Dialogue, DialogueRow, Fact, FactRole, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
+import { BRIDGE, ClaimFrame, Dialogue, DialogueRow, Fact, FactRole, hasTalkNet, hasWeSpeaker, Insight, InsightInputs, InsightSummary, Problem, RecheckKey, ReviewRow,
   RunEvent, Scene, Target, Transcript } from '../../bridge';
 import { timecode } from '../generation/dialogue';
 import { describe, profile, Profiles, same } from '../models/profiles';
+import { questionIndex, Questions, validClaims } from './draft-claims';
 
 type Kind = InsightSummary['kind'];
 type Expected = Omit<InsightSummary, 'elapsedMs'>;
@@ -83,7 +84,7 @@ export class SpeakerRows {
   selector: 'app-insights',
   imports: [SpeakerRows],
   templateUrl: './insights.html',
-  styleUrls: ['../shell/controls.css', './recheck.css'],
+  styleUrls: ['../shell/controls.css', './insights.css', './recheck.css'],
 })
 export class Insights {
   private readonly bridge = inject(BRIDGE);
@@ -219,6 +220,8 @@ export class Insights {
   readonly roleKeys = Object.keys(roleNames) as (keyof typeof roleNames)[];
   readonly models = computed(() => this.profiles.pick('blocks', 'scenes', 'threads', 'plan', 'recap'));
   private request = 0;
+  private frameRequest = 0;
+  readonly image = signal<ClaimFrame | null>(null);
   private pending?: Omit<Expected, 'insightId'>;
 
   constructor() {
@@ -236,6 +239,7 @@ export class Insights {
     this.finish('');
     this.items.set([]);
     this.result.set(null);
+    this.image.set(null);
     this.chooseMemory('');
     this.voices.set('');
     if (this.expanded()) this.list();
@@ -367,21 +371,36 @@ export class Insights {
         result.voiceModel !== expected.voiceModel ||
         goalKey(result.draftGoal) !== goalKey(expected.draftGoal) ||
         (!published && result.selectionVersion !== expected.selectionVersion) ||
+        (!published && result.claimsVersion !== expected.claimsVersion) ||
+        (published && result.selectionVersion === 1 && result.claimsVersion !== 1) ||
         (published && result.selectionVersion === 1 && result.draftAnalysisId !== this.source().analysisId) ||
         (!published && result.draftAnalysisId !== expected.draftAnalysisId) ||
         result.reportId !== expected.reportId || result.claimId !== expected.claimId ||
         result.verificationId !== expected.verificationId || result.visual !== expected.visual ||
         (result.memoryId ?? '') !== (expected.memoryId ?? '') || (result.speakersId ?? '') !== (expected.speakersId ?? '') ||
         !same(result.modelsForDraft ?? {}, expected.modelsForDraft ?? {}) ||
-        !same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }) ||
-        !this.validSources(result)) throw new Error('Анализ не соответствует источникам. Обновите список.');
+        !same({ audit: result.target ?? undefined }, { audit: expected.target ?? undefined }))
+        throw new Error('Анализ не соответствует источникам. Обновите список.');
+      let questions: Questions | undefined;
+      if (result.kind === 'draft' && result.claimsVersion === 1 && result.memoryId &&
+        result.recap.some(p => p.selectedQuestionIds?.length)) {
+        const {result: memory} = await this.bridge.call('insight', {...this.key('facts'), insightId: result.memoryId});
+        if (request !== this.request) return;
+        if (memory?.kind !== 'facts' || memory.insightId !== result.memoryId || !memory.story ||
+          memory.storyDigest !== result.storyDigest || memory.story.dialogueId !== this.source().dialogueId ||
+          memory.story.transcriptId !== this.source().transcriptId)
+          throw new Error('Память не соответствует варианту.');
+        questions = questionIndex(memory.story, this.speech());
+      }
+      if (!this.validSources(result, questions)) throw new Error('Анализ не соответствует источникам. Обновите список.');
+      this.image.set(null);
       this.result.set(result);
       if (result.kind === 'speakers') this.voices.set(result.insightId);
       if (result.kind === 'facts') this.chooseMemory(result.insightId);
       if (result.memoryId) this.chooseMemory(result.memoryId);
       if (published) {
         this.items.update(items => [{ ...expected, elapsedMs: result.elapsedMs, draftAnalysisId: result.draftAnalysisId,
-          selectionVersion: result.selectionVersion },
+          selectionVersion: result.selectionVersion, claimsVersion: result.claimsVersion },
           ...items.filter(i => i.insightId !== result.insightId)]);
         this.saved.emit();
       }
@@ -391,7 +410,33 @@ export class Insights {
     }
   }
 
-  private validSources(result: Insight) {
+  // @requirement REQ-PLT-002
+  async showFrame(paragraph: number, claim: number, frameId: string) {
+    const r = this.result();
+    if (this.locked() || r?.kind !== 'draft' || r.claimsVersion !== 1) return;
+    const part = r.recap[paragraph - 1]?.claims?.[claim - 1];
+    const ref = part?.frames.find(f => f.frameId === frameId);
+    if (!part || !ref) return;
+    const request = this.request;
+    const ticket = ++this.frameRequest;
+    const current = () => request === this.request && ticket === this.frameRequest && this.result() === r;
+    this.image.set(null);
+    this.error.set('');
+    try {
+      const {claimFrame: frame} = await this.bridge.call('insight', {
+        ...this.key('draft'), insightId: r.insightId, claimFrame: {paragraph, claim, frameId, sourceId: part.sourceId},
+      });
+      if (!current()) return;
+      if (!frame || frame.insightId !== r.insightId || frame.paragraph !== paragraph || frame.claim !== claim ||
+        frame.sourceId !== part.sourceId || frame.frameId !== frameId || frame.timeMs !== ref.timeMs || !frame.png)
+        throw new Error('Кадр не соответствует утверждению.');
+      this.image.set(frame);
+    } catch (problem) {
+      if (current()) this.error.set((problem as Problem).message);
+    }
+  }
+
+  private validSources(result: Insight, questions?: Questions) {
     const valid = (row: Fact | ReviewRow) => row.segmentIds.every(id => this.segments().has(id)) &&
       row.eventIds.every(id => this.events().has(id));
     switch (result.kind) {
@@ -423,6 +468,9 @@ export class Insights {
             result.recap[result.proposal.paragraph - 1]?.text === result.proposal.after);
       }
       case 'draft': {
+        if ((result.claimsVersion !== undefined && (result.claimsVersion !== 1 || !result.selection)) ||
+          result.recap.some(p => ('claims' in p) !== (result.claimsVersion === 1)) ||
+          result.plan.some(p => 'claims' in p)) return false;
         if (!!result.selection !== (result.selectionVersion === 1) ||
           (result.draftGoal && !result.selection) ||
           (result.draftAnalysisId && result.draftAnalysisId !== this.source().analysisId) ||
@@ -432,13 +480,13 @@ export class Insights {
           !result.links.every(l => Number.isInteger(l.fromScene) && Number.isInteger(l.toScene) &&
             l.fromScene >= 1 && l.fromScene < l.toScene && l.toScene <= result.scenes.length)) return false;
         if (!result.facts) return result.recap.every(p => !p.factIds && !p.memoryId); // До сохранения ссылок.
-        return result.facts.every(f => valid(f) && this.validFact(f)) && this.validDraft(result);
+        return result.facts.every(f => valid(f) && this.validFact(f)) && this.validDraft(result, questions);
       }
     }
   }
 
   // @requirement REQ-FACT-008
-  private validDraft(r: Extract<Insight, { kind: 'draft' }>) {
+  private validDraft(r: Extract<Insight, { kind: 'draft' }>, questions?: Questions) {
     const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const facts = r.facts!;
     const choice = r.selection;
@@ -539,6 +587,9 @@ export class Insights {
     if (choice && !equal([...new Set(blocks.flatMap(b => [...b.selectedFactIds!, ...b.selectedActionIds!,
       ...b.selectedQuestionIds!]))].sort(), [...choice.selectedIds].sort())) return false;
     if (!equal(r.plan.flatMap(p => p.blockIds), planned)) return false;
+    const indexedFacts = new Map(facts.map(f => [f.id, f]));
+    const eventTimes = new Map<string, number>();
+    let cursor = 0;
     return r.plan.every((p, i) => {
       const selected = p.blockIds!.map(id => blocks[id - 1]);
       const scenes = new Set<number>();
@@ -553,8 +604,14 @@ export class Insights {
       const start = starts[p.blockIds![0] - 1];
       if ([...before].some(at => start < at && at <= p.throughMs!) ||
         [...after].some(at => start <= at && at < p.throughMs!)) return false;
-      return [p, r.recap[i]].every(row => equal(row.blockIds, p.blockIds) &&
-        equal(row.sceneIds, [...scenes].sort((a, b) => a - b)) && matches(row, selected));
+      if (![p, r.recap[i]].every(row => equal(row.blockIds, p.blockIds) &&
+        equal(row.sceneIds, [...scenes].sort((a, b) => a - b)) && matches(row, selected))) return false;
+      while (cursor < p.blockIds!.at(-1)!) {
+        const b = blocks[cursor++];
+        for (const id of b.eventIds) eventTimes.set(id, b.throughMs!);
+      }
+      return !r.claimsVersion || validClaims(r.recap[i], new Map(p.selectedFactIds!.map(id =>
+        [id, this.factAt(indexedFacts.get(id)!, p.throughMs!, eventTimes, true)])), this.events(), eventTimes, questions);
     });
   }
 

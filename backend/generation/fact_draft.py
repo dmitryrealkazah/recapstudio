@@ -6,7 +6,7 @@ from copy import deepcopy
 from threading import Event
 
 from backend.contracts.generation import Dialogue, Transcript
-from backend.generation import draft_plan, draft_selection
+from backend.generation import draft_claims, draft_plan, draft_selection
 from backend.generation.dialogue import Json, _Budget, _check, _Stages
 from backend.generation.draft_evidence import snapshot, timeline
 from backend.generation.draft_structure import (
@@ -247,6 +247,20 @@ def validate_draft(
     ):
         raise ValueError("Вариант относится к другой памяти.")
     selection = answer.get("selection")
+    linked = "claimsVersion" in answer
+    if (
+        (
+            linked
+            and (
+                not selection
+                or type(answer["claimsVersion"]) is not int
+                or answer["claimsVersion"] != 1
+            )
+        )
+        or any(("claims" in p) != linked for p in answer["recap"])
+        or any("claims" in p for p in answer["plan"])
+    ):
+        raise ValueError("Неверная версия утверждений.")
     changes = draft_selection.author_scenes(story, analysis)
     if "selection" in answer:
         if not isinstance(selection, dict) or "story" not in memory:
@@ -344,6 +358,10 @@ def validate_draft(
     for thread in answer["threads"]:
         _check_scope(thread, _thread(scenes, thread["sceneIds"]))
     pending = [i for i, b in enumerate(blocks, 1) if _chosen(b)]
+    catalogue = draft_claims.Sources(memory) if linked else None
+    shown: set[str] = set()
+    cursor = 0
+    previous = None
     start = 0
     for plan, paragraph in zip(answer["plan"], answer["recap"], strict=True):
         ids = _numbers(plan["blockIds"], len(blocks))
@@ -356,6 +374,12 @@ def validate_draft(
             _numbers(row["sceneIds"], len(scenes))
             _numbers(row["blockIds"], len(blocks))
             _check_scope(row, scope)
+        if catalogue:
+            _check(stop)
+            shown.update(_union(blocks[cursor : ids[-1]], "eventIds"))
+            cursor = ids[-1]
+            draft_claims.validate(paragraph, catalogue.at(scope, shown), previous)
+            previous = paragraph["claims"][-1]
         start += len(ids)
     if not pending or start != len(pending):
         raise ValueError("Неполный план.")
@@ -539,7 +563,9 @@ def _generate(
     facts = {f["id"]: f for f in memory["facts"]}
     anchors = draft_plan.owners(analysis, memory["facts"]) if analysis else None
     event_refs = draft_plan.event_sources(memory) if analysis else {}
+    catalogue = draft_claims.Sources(memory) if selection else None
     if selection:
+        answer["claimsVersion"] = 1
         answer["selection"] = selection
         if analysis:
             answer["analysisId"] = analysis["analysisId"]
@@ -717,7 +743,9 @@ def _generate(
                 else:
                     _check_scope(answer["plan"][i], scope)
                     data["plan"] = answer["plan"][i]["text"]
-                if selection:
+                options = None
+                previous_claim = None
+                if selection and catalogue:
                     accepted = prior.copy()
                     data = draft_plan.restrict(
                         data,
@@ -726,7 +754,16 @@ def _generate(
                         selection,
                         accepted,
                     )
-                    if name == "plan" and not fits_passages(data, limits, remaining):
+                    available = catalogue.at(scope, shown)
+                    supports = [draft_claims.support(row) for row in available.values()]
+                    if name == "recap":
+                        options = available
+                        data["supports"] = supports
+                        if i:
+                            previous_claim = answer[name][-1]["claims"][-1]
+                    if name == "plan" and not fits_passages(
+                        data, limits, remaining, supports
+                    ):
                         if len(ids) > 1:
                             mid = len(ids) // 2
                             ranges[i : i + 1] = [ids[:mid], ids[mid:]]
@@ -746,12 +783,14 @@ def _generate(
                     prior = accepted
                     if remaining is not None and name == "recap":
                         data["maxWords"] = remaining // (len(ranges) - i)
-                text = draft_passage(server, stop, name, limits[name], data)
+                passage = draft_passage(
+                    server, stop, name, limits[name], data, options, previous_claim
+                )
                 visible = shown
                 start = end + 1
                 if remaining is not None and name == "recap":
-                    remaining -= len(text.split())
-                answer[name].append({**scope, "text": text})
+                    remaining -= len(passage["text"].split())
+                answer[name].append({**scope, **passage})
                 progress(stage * size + 3 + (i + 1) * size // len(ranges), total)
                 i += 1
                 _check(stop)

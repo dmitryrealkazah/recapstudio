@@ -37,7 +37,9 @@ const result: RecheckAnswer = {
 };
 const run = { type: 'event', stage: 'recheck', runId: 'run' } as const;
 
-async function setup(withReport = false, defer: Command['method'][] = [], storyEvents: Dialogue['events'] = events) {
+const phrase = { segmentId: 's', startMs: 2300, endMs: 2400, text: 'Теперь знаю.' };
+async function setup(withReport = false, defer: Command['method'][] = [], storyEvents: Dialogue['events'] = events,
+  segments = [phrase]) {
   let send!: (message: Message) => void;
   const commands: Command[] = [];
   const calls = (method: Command['method']) => commands.filter(c => c.method === method);
@@ -56,9 +58,7 @@ async function setup(withReport = false, defer: Command['method'][] = [], storyE
         narratives: [{ narrativeId: 'n', storyModels: { recap: text }, elapsedMs: 200, threadCount: 1,
           recapCount: 1, checks: [check] }],
       }] : [] }, { ...source, dialogueId: 'fixed', originalId: 'd' }] });
-      case 'transcript': return respond({ transcript: { ...cmd.params, segments: [
-        { segmentId: 's', startMs: 2300, endMs: 2400, text: 'Теперь знаю.' },
-      ] } });
+      case 'transcript': return respond({ transcript: { ...cmd.params, segments } });
       case 'dialogue': return respond({ dialogue: { ...cmd.params, events: storyEvents, lines: [] } });
       case 'scenes': return respond({ analysis: withReport && cmd.params.dialogueId === 'd' ? analysis : null });
       case 'narrative': return respond({ result: { ...cmd.params, narrativeId: 'n', threads: [phase],
@@ -742,7 +742,9 @@ it('показывает фразы абзаца и не подменяет ве
 // @verifies REQ-FACT-008
 // @verifies REQ-GEN-008
 it('передаёт цель и запреты, показывает выбор на трёх уровнях и отклоняет подмену пункта', async () => {
-  const { click, field, calls, reply, settle, change, emit } = await setup(true);
+  const { click, field, calls, reply, settle, change, emit } = await setup(true, [], events, [
+    {segmentId: 'q', startMs: 2100, endMs: 2200, text: 'Кто там?'}, phrase,
+  ]);
   await click('app-insights .toggle');
   reply(calls('insights')[0], { items: [facts] });
   await settle();
@@ -767,23 +769,160 @@ it('передаёт цель и запреты, показывает выбор
   const common = {memoryId: 'memory', questionIds: [], selectedQuestionIds: [], selectedActionIds: []};
   const first = {...common, actionIds: ['action:e1'], selectedFactIds: [], factIds: [], throughMs: 1200};
   const second = {...common, actionIds: [], selectedFactIds: ['f'], factIds: ['f'], throughMs: 2400};
-  const point = {...second, blockIds: [2], sceneIds: [2], text: 'Ира сомневалась.'};
+  const point = {...second, blockIds: [2], sceneIds: [2], text: 'Ира сомневалась 🗝.'};
+  const unknown = {segmentId: 's', basis: 'unknown', characterId: ''};
+  const status = {kind: 'suspicion', certainty: 'reported', roles: memory.facts[0].roles, knowledge: [],
+    participants: {speaker: {...unknown, characterId: 'p1', basis: 'direct', frameIds: ['f1']},
+      actor: {...unknown, segmentId: 'q', basis: 'introduction', identityId: 's', frameIds: ['f1']},
+      subject: unknown, addressee: {...unknown, segmentId: 'q', basis: 'reply', replyId: 's', frameIds: ['f1']}}};
+  const frame = {frameId: 'f1', timeMs: 2340};
+  const claim = {sourceId: 'f', text: point.text, start: 0, end: Array.from(point.text).length,
+    segmentIds: ['q','s'], eventIds: ['e2'], frames: [frame], frameIds: ['f1'], status};
   const result = {...options, insightId: 'selected', elapsedMs: 42, analysisId: 'v', draftAnalysisId: 'v',
-    selectionVersion: 1, storyDigest: 'digest', facts: memory.facts, target: null,
+    selectionVersion: 1, claimsVersion: 1, storyDigest: 'digest', target: null,
+    facts: [{...memory.facts[0], ...status, startMs: 2100, segmentIds: ['q','s'], revealedMs: 2400,
+      frames: [{...frame, segmentIds: ['s'], eventIds: []}]}],
     selection: {memoryId: 'memory', storyDigest: 'digest', options: draftGoal, wordBudget: 90, sourceWords: 4,
       selectedIds: ['f'], mandatoryIds: ['f'], importantIds: ['f'], later: {}, questions: {},
       choices: [], outcomes: [], dependencies: [], decisions: [{id: 'action:e1', selected: false, reason: 'Исключено автором'},
         {id: 'f', selected: true, reason: 'Включено автором'}]},
     scenes: [first, second].map((s, i) => ({...analysis.scenes[i], ...s, blocks: [{...analysis.scenes[i].blocks[0], ...s}]})),
-    threads: [{...point, title: 'Встреча'}], links: [], plan: [point], recap: [point]};
+    threads: [{...point, title: 'Встреча'}], links: [], plan: [point], recap: [{...point, claims: [claim]}]};
   reply(calls('insight')[0], {result});
   await settle();
   expect(field('.decisions').textContent).toContain('Исключено автором');
   expect(field('app-insights').textContent?.match(/Выбрано: f/g)).toHaveLength(4);
+  expect(field('.claim').textContent).toContain('00:00:02.300 — 00:00:02.400 · Теперь знаю.');
+  expect(field('.claim').textContent).toMatch(/ответ: s\s*· кадры роли: f1/);
+  expect(field('.claim').textContent).toMatch(/представление: s\s*· кадры роли: f1/);
+  expect(calls('insight')).toHaveLength(1);
+  await click('.claim-frame');
+  const address = {paragraph: 1, claim: 1, frameId: 'f1', sourceId: 'f'};
+  expect(calls('insight')[1].params).toMatchObject({insightId: 'selected', claimFrame: address});
+  const shot = {result: null, claimFrame: {...address, ...frame, insightId: 'selected', png: 'YWJj'}};
+  reply(calls('insight')[1], shot);
+  await settle();
+  expect(field('.claim img').getAttribute('src')).toContain('YWJj');
+  await click('.claim-frame');
+  const late = calls('insight').at(-1)!;
   await click('[data-kind=draft]');
-  reply(calls('insight')[1], {result: {...result, plan: [{...point, selectedActionIds: ['action:e1']}]}});
+  reply(calls('insight').at(-1)!, {result});
+  await settle();
+  reply(late, shot);
+  await settle();
+  expect(field('.claim img')).toBeNull();
+  for (const bad of [point, ...[{end: point.text.length}, {status: {...status, certainty: 'confirmed'}},
+    {sourceId: 'action:e1'}, {frames: [{...frame, timeMs: 3400}]}].map(edit => ({...point, claims: [{...claim, ...edit}]}))]) {
+    await click('[data-kind=draft]');
+    reply(calls('insight').at(-1)!, {result: {...result, recap: [bad]}});
+    await settle();
+    expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+  }
+  await click('[data-kind=draft]');
+  reply(calls('insight').at(-1)!, {result: {...result, plan: [{...point, selectedActionIds: ['action:e1']}]}});
   await settle();
   expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+});
+
+// @verifies REQ-FACT-001
+// @verifies REQ-PLT-006
+it.each([2400, 2500])('проверяет вопрос по выбранной памяти и срезу %i без повторной генерации', async throughMs => {
+  const question = {...phrase, text: 'Кто там?'};
+  const {click, field, calls, reply, settle} = await setup(false, [], events, [question]);
+  const draft = {kind: 'draft', insightId: 'asked', memoryId: 'memory', target: null, elapsedMs: 1,
+    selectionVersion: 1, claimsVersion: 1};
+  const common = {memoryId: 'memory', factIds: [], selectedFactIds: [], selectedActionIds: []};
+  const first = {...common, actionIds: ['action:e1'], throughMs: 1200, questionIds: [], selectedQuestionIds: []};
+  const second = {...common, actionIds: [], throughMs, questionIds: ['s'], selectedQuestionIds: ['s']};
+  const point = {...second, blockIds: [3], sceneIds: [2], text: 'Раздался вопрос.'};
+  const frame = {frameId: 'f5', timeMs: 2500};
+  const speaker = {segmentId: 's', basis: 'direct', characterId: 'p5', frameIds: ['f5'], reason: 'Артикуляция'};
+  const saved = {...memory, storyDigest: 'digest', story: {dialogueId: 'd', transcriptId: 't', actions: [],
+    frames: [frame], segments: [{...question, speaker, revealedMs: 2400}]}};
+  const hidden = throughMs < 2500;
+  const claim = {sourceId: 's', start: 0, end: point.text.length, text: point.text, segmentIds: ['s'], eventIds: ['e2'],
+    frames: hidden ? [] : [frame], frameIds: hidden ? [] : ['f5'],
+    status: {kind: 'question', speaker: hidden ? {segmentId: 's', characterId: '', basis: 'unknown'} : speaker}};
+  const result = {...draft, facts: [], storyDigest: 'digest',
+    selection: {memoryId: 'memory', storyDigest: 'digest', options: {}, wordBudget: null, sourceWords: 4,
+      selectedIds: ['s'], mandatoryIds: [], importantIds: [], later: {}, questions: {s: throughMs},
+      choices: [], outcomes: [], dependencies: [], decisions: []},
+    scenes: [
+      {...analysis.scenes[0], ...first, blocks: [{...analysis.scenes[0].blocks[0], ...first}]},
+      {...analysis.scenes[1], ...second, blocks: [
+        {...analysis.scenes[1].blocks[0], ...first, actionIds: [], throughMs: 2400},
+        {...second, text: point.text, eventIds: []},
+      ]},
+    ],
+    threads: [{...point, title: 'Вопрос'}], links: [], plan: [point], recap: [{...point, claims: [claim]}]};
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], {items: [facts, draft]});
+  await settle();
+  for (const invalid of [false, true]) {
+    await click('[data-kind=draft]');
+    reply(calls('insight').at(-1)!, {result: invalid ? {...result, recap: [{...point, claims: [{...claim,
+      status: {kind: 'question', speaker: {...speaker, characterId: 'foreign'}}}]}]} : result});
+    await settle();
+    expect(calls('insight').at(-1)!.params).toEqual({...key, insightId: 'memory'});
+    reply(calls('insight').at(-1)!, {result: saved});
+    await settle();
+    if (invalid) expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+    else {
+      expect(field('.claim').textContent).toContain('Вопрос · e2');
+      expect(field('.claim').textContent).toContain(hidden ? 'не установлено' : 'p5');
+      expect(!!field('.claim-frame')).toBe(!hidden);
+    }
+  }
+  expect(calls('generateInsight')).toHaveLength(0);
+});
+
+// @verifies REQ-PLT-002
+// @verifies REQ-FACT-008
+it('различает два действия внутри предложения и не выдаёт фон и речь за опоры смешанного события', async () => {
+  const b = {frameId: 'b', timeMs: 2350};
+  const background = {frameId: 'c', timeMs: 2380};
+  const {root, click, field, calls, reply, settle} = await setup(false, [], [events[0], {
+    ...events[1], frames: [b, background], roles: {speaker: [], addressee: [], subject: [],
+      actor: [{sourceId: 'b', basis: 'frame', faceId: 'p2', name: '', quote: '', confirmed: false}]},
+  }]);
+  const draft = {kind: 'draft', insightId: 'two', memoryId: 'memory', target: null, elapsedMs: 1,
+    selectionVersion: 1, claimsVersion: 1};
+  const actionIds = ['action:e1', 'action:e2'];
+  const scope = {memoryId: 'memory', throughMs: 2400, factIds: [], selectedFactIds: [], questionIds: [],
+    selectedQuestionIds: [], actionIds, selectedActionIds: actionIds};
+  const first = 'Нашли письмо ✉️,';
+  const last = 'а потом его спрятали.';
+  const text = `${first} ${last}`;
+  const point = {...scope, blockIds: [1], sceneIds: [1], text};
+  const left = {sourceId: actionIds[0], text: first, start: 0, end: Array.from(first).length, segmentIds: [],
+    eventIds: ['e1'], frameIds: ['a'], frames: events[0].frames, status: {kind: 'visual', actors: []}};
+  const right = {sourceId: actionIds[1], text: last, start: left.end + 1, end: Array.from(text).length,
+    segmentIds: [], eventIds: ['e2'], frameIds: ['b'], frames: [b],
+    status: {kind: 'mixed', actors: [{frameId: 'b', characterId: 'p2', basis: 'frame', confirmed: false}]}};
+  const result = {...draft, facts: [], storyDigest: 'digest',
+    selection: {memoryId: 'memory', storyDigest: 'digest', options: {}, wordBudget: null, sourceWords: 4,
+      selectedIds: actionIds, mandatoryIds: [], importantIds: [], later: {}, questions: {},
+      choices: [], outcomes: [], dependencies: [], decisions: []},
+    scenes: [{...analysis.scenes[0], ...scope, blocks: [{...scope, text, eventIds: ['e1', 'e2']}]}],
+    threads: [{...point, title: 'Письмо'}], links: [], plan: [point], recap: [{...point, claims: [left, right]}]};
+  await click('app-insights .toggle');
+  reply(calls('insights')[0], {items: [facts, draft]});
+  await settle();
+  await click('[data-kind=draft]');
+  reply(calls('insight')[0], {result});
+  await settle();
+  const claims = root.querySelectorAll('.claim');
+  expect(claims).toHaveLength(2);
+  expect(claims[0].textContent).toContain('кадр a');
+  expect(claims[1].textContent).toContain('p2 · b · не подтверждено');
+  expect(claims[1].textContent).not.toContain('Теперь знаю');
+  expect(claims[1].querySelectorAll('button')).toHaveLength(1);
+  for (const edit of [{frames: [background], frameIds: ['c']}, {segmentIds: ['s']}, {status: left.status}]) {
+    await click('[data-kind=draft]');
+    reply(calls('insight').at(-1)!, {result: {...result, recap: [{...point, claims: [left, {...right, ...edit}]}]}});
+    await settle();
+    expect(field('app-insights [role=alert]').textContent).toContain('не соответствует');
+  }
 });
 
 // @verifies REQ-SCN-004

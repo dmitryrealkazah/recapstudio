@@ -142,6 +142,25 @@ def extract_windows(
     return _decode(project, video, selected, set(), {}, stop, long_side)
 
 
+# @requirement REQ-FACT-008
+def claim_frame(project: ProjectFile, ref: Json, stop: Event) -> Json:
+    _check(stop)
+    video = admit(project, stop)
+    key = ref["frameId"]
+    pos = int(key[1:])
+    if (
+        key != f"f{pos}"
+        or not 0 <= pos < len(video.pts)
+        or _time_ms(video, pos) != ref["timeMs"]
+    ):
+        raise ValueError("Кадр утверждения не соответствует времени MKV.")
+    (frame,) = _decode(project, video, [pos], {pos}, {}, stop, 768)
+    _check(stop)
+    if frame["frameId"] != key:
+        raise ValueError("Декодирован другой кадр.")
+    return frame
+
+
 def _decode(
     project: ProjectFile,
     video: AdmittedVideo,

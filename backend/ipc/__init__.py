@@ -609,7 +609,9 @@ def serve(
                                     result=continuity_commands.read(experiment)
                                 )
                             elif isinstance(experiment, recheck_commands.Selection):
-                                response = success(**recheck_commands.read(experiment))
+                                response = success(
+                                    **recheck_commands.read(experiment, reader_stop)
+                                )
                             elif isinstance(experiment, scene_commands.Selection):
                                 response = success(
                                     analysis=scene_commands.read(experiment)

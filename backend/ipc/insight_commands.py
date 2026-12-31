@@ -36,7 +36,22 @@ def request(fields: dict[str, object], method: str) -> Request | None:
     if method == "insights":
         return Request(None, {})
     if method == "insight":
-        return Request(text(fields, "insightId"), {})
+        read: dict[str, Any] = {}
+        if "claimFrame" in fields:
+            frame = fields.pop("claimFrame")
+            if (
+                not isinstance(frame, dict)
+                or set(frame) != {"paragraph", "claim", "sourceId", "frameId"}
+                or any(
+                    type(frame[k]) is not int or frame[k] < 1
+                    for k in ("paragraph", "claim")
+                )
+            ):
+                raise ValueError("Неверный адрес кадра утверждения.")
+            for key in ("sourceId", "frameId"):
+                text(dict(frame), key)
+            read["claimFrame"] = frame
+        return Request(text(fields, "insightId"), read)
     if method != "generateInsight":
         return None
     kind = text(fields, "kind")
@@ -175,6 +190,7 @@ def records(
     chronology_only: bool = False,
     inputs: Inputs | None = None,
     required_kind: str | None = None,
+    reader_stop: Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     files = Files(choice.project)
     files.index()
@@ -272,6 +288,20 @@ def records(
                 if inputs is None:
                     raise ValueError("Нет источников варианта.")
                 answer = record["answer"]
+                linked = (
+                    "claimsVersion" in summary
+                    or "claimsVersion" in answer
+                    or any("claims" in p for p in answer["recap"])
+                )
+                if linked and (
+                    "selection" not in answer
+                    or any(
+                        type(row.get("claimsVersion")) is not int
+                        or row["claimsVersion"] != 1
+                        for row in (answer, summary)
+                    )
+                ):
+                    raise ValueError("Неверная версия утверждений.")
                 analysis = None
                 if "draftAnalysisId" in summary:
                     _, current = choice.scenes.check(with_edits=True)
@@ -302,7 +332,7 @@ def records(
                         (sources or dependencies(choice, summary, inputs))["memory"],
                         inputs.story,
                         inputs.speech,
-                        Event(),
+                        reader_stop or Event(),
                         analysis,
                         summary.get("draftGoal", {}) if "selection" in answer else None,
                     )
