@@ -59,12 +59,14 @@ names и actorEvidence confirmed=false не доказывают роль. Не 
 Роли: [ID,основание,фраза,(опора reply/introduction),кадры...]. Слух и план не факт.
 mixed: только visualNote, не speech или uncheckedNote.
 choices: important — значимо для серии; required — незаменимо для goal, без цели false.
+Если оба false, не включай запись.
 wordBudget на всю серию! pageShare=[записей здесь,всего]. required редко, соразмерно доле, можно ни одного.
 allowed перечисляет виды dependencies и outcomes; отсутствующий вид запрещён.
-dependencies: requires — без fromId непонятен toId; cause — только перечисленные пары,
+dependencies: только незаменимые предпосылки, не перечисляй произвольные связи.
+requires — без fromId непонятен toId; cause — только перечисленные пары,
 если следствие прямо называет причину после «из-за», «благодаря», «вследствие».
 outcomes: shown и open перечисляют endId. shown — только показанный итог той же линии,
-не соседство или похожие действия. open — вопрос явно оставлен открытым.
+не соседство, похожие действия или реакция на соседнюю реплику. open — вопрос явно оставлен открытым.
 phrase только как такой вопрос; для ответа startId — ID вопроса.
 unknown — недостаточно данных, endId пуст. Нет оснований — пустые массивы."""
 
@@ -548,9 +550,18 @@ def _page_schema(
         fields["choices"]["maxItems"] = len(quotable)
         choices = fields["choices"]["items"]["properties"]
         choices["id"] = _enum([k for r in quotable for k in proofs.full[r["id"]]])
-        if not goal:
+        # Непересекающиеся ветки: важное (для цели может быть и обязательным)
+        # либо только обязательное. Не дублируем enum ключей для третьего случая.
+        choices["important"]["enum"] = [True]
+        if goal:
+            required_only = {
+                **choices,
+                "important": {"type": "boolean", "enum": [False]},
+                "required": {"type": "boolean", "enum": [True]},
+            }
+            _variants(fields["choices"], [_object(choices), _object(required_only)])
+        else:
             choices["required"]["enum"] = [False]
-            choices["important"]["enum"] = [True]
 
     # Одинаковые множества допустимых начал (особенно на мостах) задаём
     # один раз. Независимые enum иначе разрешили бы обратные и петлевые связи.

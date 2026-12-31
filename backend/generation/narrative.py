@@ -422,9 +422,15 @@ def _draft_request(
                 raise TypeError
             (choice,) = reply["choices"]
             message = choice["message"]
-            if isinstance(message, dict) and message.get("refusal"):
+            if not isinstance(message, dict):
+                raise TypeError
+            if message.get("refusal"):
                 raise ServerError(f"Модель отказалась отвечать на этапе {stage}.")
-            if not isinstance(message, dict) or choice["finish_reason"] != "stop":
+            if stage == "storySelection" and choice["finish_reason"] == "length":
+                # Не разбираем даже синтаксически полный префикс. Владелец порции
+                # заново запросит меньшие части и мост между ними.
+                raise ContextOverflow("Ответ storySelection оборван по лимиту модели.")
+            if choice["finish_reason"] != "stop":
                 raise ValueError
             if (
                 isinstance(message.get("content"), str)

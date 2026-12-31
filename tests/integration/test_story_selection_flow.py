@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from itertools import combinations, product
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,51 @@ def _pairs(schema: Json, kind: str) -> set[tuple[str, str]]:
         for a in fields[start]["enum"]
         for b in fields[end]["enum"]
     }
+
+
+# @verifies REQ-PLT-001
+@pytest.mark.parametrize("theme", ["", "Поиск письма"])
+def test_choice_grammar_matches_only_meaningful_flags(theme: str) -> None:
+    allowed = {(True, False)}
+    if theme:
+        allowed.update({(False, True), (True, True)})
+    for important, required in product((False, True), repeat=2):
+        choice = {
+            **_answer()["choices"][0],
+            "important": important,
+            "required": required,
+        }
+        for compact in (True, False):
+            payload = dict(choice)
+            if compact:
+                del payload["sourceId"], payload["quote"]
+            server = Mock()
+            server.chat.return_value = _reply({**EMPTY, "choices": [payload]})
+            if (important, required) in allowed:
+                result = prepare_selection(
+                    *_episode(), VERSION, server, Event(), LIMITS, theme=theme
+                )
+                assert result and result["choices"][0]["important"] is important
+                assert result["choices"][0]["required"] is required
+            else:
+                with pytest.raises(ServerError):
+                    prepare_selection(
+                        *_episode(), VERSION, server, Event(), LIMITS, theme=theme
+                    )
+                assert server.chat.call_count == 2
+            schema = server.chat.call_args.args[0]["response_format"]["json_schema"][
+                "schema"
+            ]
+            assert {
+                pair
+                for branch in _branches(schema, "choices")
+                for pair in product(
+                    *(
+                        branch[field].get("enum", [False, True])
+                        for field in ("important", "required")
+                    )
+                )
+            } == allowed
 
 
 # @verifies REQ-PLT-004
@@ -860,6 +906,7 @@ def test_compact_evidence_is_exact_on_both_sides_and_reopens(bridge: bool) -> No
         "reversed",
         "cause",
         "duplicate",
+        "same_pair",
         "repeat",
     ],
 )
@@ -893,6 +940,16 @@ def test_bad_keys_and_legacy_mismatches_reject_whole_page(error: str) -> None:
             choice.update(id="fact1", sourceId="s0", quote=quote)
         elif error == "duplicate":
             answer["choices"].append({**choice, "id": first})
+        elif error == "same_pair":
+            answer["dependencies"] = [
+                {
+                    "kind": "requires",
+                    "fromId": key,
+                    "toId": "action:last",
+                    "reason": "Основание",
+                }
+                for key in (first, second)
+            ]
         elif error == "repeat":
             answer["outcomes"] = [
                 {
@@ -924,6 +981,148 @@ def test_bad_keys_and_legacy_mismatches_reject_whole_page(error: str) -> None:
     with pytest.raises(ServerError):
         prepare_selection(story, speech, memory, VERSION, server, Event(), LIMITS)
     assert server.chat.call_count == 2
+
+
+def _truncated() -> Json:
+    # Даже валидный JSON с finish_reason=length не является результатом.
+    reply = _reply(
+        {
+            **EMPTY,
+            "choices": [
+                {
+                    "id": "fact1",
+                    "important": True,
+                    "required": False,
+                    "reason": "Оборвано",
+                }
+            ],
+        }
+    )
+    reply["choices"][0]["finish_reason"] = "length"
+    return reply
+
+
+# @verifies REQ-PLT-001
+# @verifies REQ-FACT-008
+def test_length_splits_pages_and_bridges_covering_each_pair_once() -> None:
+    story, speech, memory = _episode()
+    speech["segments"][1]["text"] = "Пауза."
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        memory["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    ids = ["fact1", *[f"action:v{i}" for i in range(1, 5)]]
+    requested: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    singles = []
+    pairs = []
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        a, b = (tuple(r["id"] for r in page[key]) for key in ("left", "right"))
+        assert (a, b) not in requested
+        requested.add((a, b))
+        assert list(a + b) == sorted(a + b, key=ids.index)
+        if len(a) > 1 or len(b) > 1:
+            return _truncated()
+        if not b:
+            singles.append(a[0])
+            return _reply(
+                {
+                    **EMPTY,
+                    "choices": [
+                        {
+                            "id": a[0],
+                            "important": True,
+                            "required": False,
+                            "reason": "Значимо",
+                        }
+                    ],
+                }
+            )
+        pairs.append((a[0], b[0]))
+        return _reply(
+            {
+                **EMPTY,
+                "dependencies": [
+                    {
+                        "fromId": a[0],
+                        "toId": b[0],
+                        "kind": "requires",
+                        "reason": "Нужна предпосылка",
+                    }
+                ],
+            }
+        )
+
+    result = prepare_selection(
+        story, speech, memory, VERSION, Mock(chat=respond), Event(), LIMITS, changes={}
+    )
+    assert result and singles == ids
+    assert [r["id"] for r in result["choices"]] == ids
+    assert all(r["reason"] == "Значимо" for r in result["choices"])
+    assert sorted(pairs) == sorted(combinations(ids, 2))
+    assert [(r["fromId"], r["toId"]) for r in result["dependencies"]] == pairs
+    assert (tuple(ids), ()) in requested and (
+        tuple(ids[:2]),
+        tuple(ids[2:]),
+    ) in requested
+    assert result == replay_selection(memory, VERSION, result, {})
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("failure", ["invalid", "cancel", "leaf", "bridge"])
+def test_split_stops_on_bad_bridge_cancellation_or_indivisible_length(
+    failure: str,
+) -> None:
+    stop = Event()
+    failed = []
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        a, b = ([r["id"] for r in page[key]] for key in ("left", "right"))
+        if failure == "leaf":
+            if len(a) == 1:
+                failed.append((a, b))
+            return _truncated()
+        if not b:
+            assert not failed
+            return _truncated() if len(a) == 6 else _reply(EMPTY)
+        if failure == "bridge" and (len(a) > 1 or len(b) > 1):
+            return _truncated()
+        failed.append((a, b))
+        if failure == "cancel":
+            stop.set()
+        if failure == "invalid":
+            return _reply(
+                {
+                    **EMPTY,
+                    "dependencies": [
+                        {
+                            "kind": "requires",
+                            "fromId": "foreign",
+                            "toId": b[0],
+                            "reason": "Чужой ключ",
+                        }
+                    ],
+                }
+            )
+        return _truncated()
+
+    error = {"cancel": Cancelled, "invalid": ServerError}.get(failure, ContextOverflow)
+    with pytest.raises(error):
+        prepare_selection(*_episode(), VERSION, Mock(chat=respond), stop, LIMITS)
+    if failure == "invalid":
+        assert len(failed) == 2 and failed[0] == failed[1] and len(failed[0][0]) > 1
+    else:
+        assert len(failed) == 1
+        if failure != "cancel":
+            assert len(failed[0][0]) == 1 and len(failed[0][1]) == int(
+                failure == "bridge"
+            )
 
 
 # @verifies REQ-GEN-008
