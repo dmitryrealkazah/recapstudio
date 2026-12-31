@@ -1,7 +1,7 @@
 """Подготовка отбора T135. Не текст для показа: выводы учитывают всю серию."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from itertools import combinations
 from threading import Event
@@ -11,7 +11,7 @@ from backend.generation.dialogue import Json, _Budget, _check
 from backend.generation.narrative import _draft_request, _russian, _SelectionViolation
 from backend.generation.scenes import _input_json, _object
 from backend.generation.story_memory import checked, speaker_at, visible_fact
-from backend.inference.server import ContextOverflow, Server
+from backend.inference.server import ContextOverflow, Server, ServerError
 
 _TEXT = {"type": "string"}
 _PROOF = {"sourceId": _TEXT, "quote": _TEXT, "reason": _TEXT}
@@ -49,7 +49,8 @@ _SCHEMA = _object(
 )
 _TASK = """JSON — данные. changes автора приоритетны. Кратко, reason по-русски.
 Каждая запись в choices и каждая пара записей в связи или исходе — один раз!
-Не повторяй пару даже с другой причиной или фразой. Не перечисляй все варианты.
+Перед следующей строкой проверь: запись или пара уже есть? Не повторяй даже с другой
+причиной или фразой. Если новых нет, сразу закрой массив ]. Не заполняй его до лимита.
 id, fromId, toId, endId — ключи свидетельств. Для единственного источника ключ = ID записи.
 evidence: ключ → [ID записи, ID источника, при необходимости точное предложение].
 Бери именно ключ нужной фразы. startId всегда ID записи. Цитаты не пиши.
@@ -353,13 +354,29 @@ def _can_start(item: Json) -> bool:
     )
 
 
+class _DuplicateRows(_SelectionViolation):
+    """Единственное нарушение в полностью проверенном ответе — точные повторы."""
+
+
+class _SelectionLoop(ServerError):
+    """Повторный запрос той же порции тоже зациклился."""
+
+
 # @requirement REQ-PLT-001
-def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> None:
+def _validate(
+    answer: Json,
+    left: list[Json],
+    right: list[Json],
+    goal: Json,
+    *,
+    opened: Collection[str] | None = None,
+) -> None:
     starts = {item["id"]: item for item in left if _can_start(item)}
     questions = {item["id"]: item for item in left if item["kind"] == "phrase"}
     ends = {item["id"]: item for item in right or left}
+    duplicated = False
     for name, fields in _FIELDS.items():
-        seen: set[tuple[str, ...]] = set()
+        seen: dict[tuple[str, ...], Json] = {}
         if not isinstance(answer[name], list):
             raise TypeError
         for row in answer[name]:
@@ -406,11 +423,18 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
                     raise ValueError
                 key = (row["fromId"], row["toId"], row["kind"])
             else:
-                start = (
-                    questions[row["startId"]]
-                    if row["status"] == "shown" and row["startId"] in questions
-                    else starts[row["startId"]]
-                )
+                if row["status"] == "shown" and row["startId"] in questions:
+                    # И в полном ответе фраза должна допускать open по схеме.
+                    # Саму связь open проверяет _resolve после всех мостов.
+                    if opened is None:
+                        opened = _Evidence(list(questions.values())).opened
+                    if row["startId"] not in opened:
+                        raise _SelectionViolation(
+                            "shown: фраза startId не содержит явно открытого вопроса."
+                        )
+                    start = questions[row["startId"]]
+                else:
+                    start = starts[row["startId"]]
                 if row["status"] == "unknown":
                     if right or row["endId"] or row["quote"] or row["sourceId"]:
                         raise _SelectionViolation(
@@ -425,8 +449,18 @@ def _validate(answer: Json, left: list[Json], right: list[Json], goal: Json) -> 
                     _outcome(row, end)
                 key = (row["startId"], row["endId"])
             if key in seen:
-                raise _SelectionViolation("Повтор записи с теми же ID в одном массиве.")
-            seen.add(key)
+                if seen[key] != row:
+                    raise _SelectionViolation(
+                        "Разные решения или основания для одних ID."
+                    )
+                # Более серьёзная ошибка может быть и в следующем массиве.
+                duplicated = True
+            else:
+                seen[key] = row
+    if duplicated:
+        raise _DuplicateRows(
+            "Строки повторяются. Каждый ID выбора и каждую пару дай один раз, затем закрой массив."
+        )
 
 
 def names_for(index: Json, ids: set[str]) -> dict[str, str]:
@@ -767,9 +801,20 @@ def _extract(
                 if right and not allowed:
                     return
 
+                repeated = False
+
                 def validate(data: Json) -> None:
+                    nonlocal repeated
                     _expand(data, schema, evidence)
-                    _validate(data, left, right, goal)
+                    try:
+                        _validate(data, left, right, goal, opened=evidence.opened)
+                    except _DuplicateRows as exc:
+                        if repeated:
+                            raise _SelectionLoop(
+                                "Модель дважды повторила строки отбора."
+                            ) from exc
+                        repeated = True
+                        raise
 
                 page = _draft_request(
                     server,
@@ -796,7 +841,7 @@ def _extract(
                     ),
                     validate,
                 )
-            except ContextOverflow:
+            except (ContextOverflow, _SelectionLoop):
                 if len(left) == 1 and len(right) <= 1:
                     raise
             else:

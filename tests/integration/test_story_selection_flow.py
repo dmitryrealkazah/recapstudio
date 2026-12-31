@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from copy import deepcopy
 from itertools import combinations, product
 from threading import Event
@@ -239,6 +240,11 @@ def test_exact_open_quote_and_answer_across_pages(
         outcomes[1]["quote"] += "."
     assert result and result["originalOutcomes"] == outcomes
     assert result["outcomes"][0]["answersId"] == "s1"
+    assert replay_selection(memory, VERSION, result, {}) == result
+    # Допустимая фраза сама по себе не заменяет фактическую связь open.
+    missing = {**result, "originalOutcomes": outcomes[1:]}
+    with pytest.raises(ValueError, match="Нет ссылки на открытый вопрос"):
+        replay_selection(memory, VERSION, missing, {})
 
 
 # @verifies REQ-PLT-001
@@ -1002,9 +1008,37 @@ def _truncated() -> Json:
     return reply
 
 
+def _cycle(a: str, b: str | None = None) -> Json:
+    if b is None:
+        return _reply(
+            {
+                **EMPTY,
+                "choices": [
+                    {
+                        "id": a,
+                        "important": True,
+                        "required": False,
+                        "reason": "Повтор выбора",
+                    }
+                ]
+                * 2,
+            }
+        )
+    return _reply(
+        {
+            **EMPTY,
+            "dependencies": [
+                {"fromId": a, "toId": b, "kind": "requires", "reason": "Повтор связи"}
+            ]
+            * 2,
+        }
+    )
+
+
 # @verifies REQ-PLT-001
 # @verifies REQ-FACT-008
-def test_length_splits_pages_and_bridges_covering_each_pair_once() -> None:
+@pytest.mark.parametrize("cycle", [False, True])
+def test_split_pages_and_bridges_cover_each_pair_once(cycle: bool) -> None:
     story, speech, memory = _episode()
     speech["segments"][1]["text"] = "Пауза."
     memory = assemble(
@@ -1016,17 +1050,20 @@ def test_length_splits_pages_and_bridges_covering_each_pair_once() -> None:
         {},
     )
     ids = ["fact1", *[f"action:v{i}" for i in range(1, 5)]]
-    requested: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    requested: Counter[tuple[tuple[str, ...], tuple[str, ...]]] = Counter()
     singles = []
     pairs = []
 
     def respond(body: Json) -> Json:
         _, page = _request(body)
         a, b = (tuple(r["id"] for r in page[key]) for key in ("left", "right"))
-        assert (a, b) not in requested
-        requested.add((a, b))
+        requested[a, b] += 1
         assert list(a + b) == sorted(a + b, key=ids.index)
         if len(a) > 1 or len(b) > 1:
+            if cycle:
+                if requested[a, b] == 2:
+                    assert "Строки повторяются" in body["messages"][0]["content"]
+                return _cycle(a[0], b[0] if b else None)
             return _truncated()
         if not b:
             singles.append(a[0])
@@ -1059,18 +1096,235 @@ def test_length_splits_pages_and_bridges_covering_each_pair_once() -> None:
         )
 
     result = prepare_selection(
-        story, speech, memory, VERSION, Mock(chat=respond), Event(), LIMITS, changes={}
+        story,
+        speech,
+        memory,
+        VERSION,
+        Mock(chat=respond),
+        Event(),
+        _Budget({**_TARGET, "context": 12288}) if cycle else LIMITS,
+        changes={},
     )
     assert result and singles == ids
     assert [r["id"] for r in result["choices"]] == ids
     assert all(r["reason"] == "Значимо" for r in result["choices"])
     assert sorted(pairs) == sorted(combinations(ids, 2))
     assert [(r["fromId"], r["toId"]) for r in result["dependencies"]] == pairs
+    assert all(r["reason"] == "Нужна предпосылка" for r in result["dependencies"])
+    for (a, b), count in requested.items():
+        assert count == (2 if cycle and max(len(a), len(b)) > 1 else 1)
     assert (tuple(ids), ()) in requested and (
         tuple(ids[:2]),
         tuple(ids[2:]),
     ) in requested
     assert result == replay_selection(memory, VERSION, result, {})
+
+
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("failure", ["leaf", "bridge", "cancel", "success"])
+def test_loop_retry_stops_without_partial_result(failure: str) -> None:
+    stop = Event()
+    episode = _several_sources(bridge=True)
+    calls = []
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        if failure == "bridge" and not page["right"]:
+            return _reply(EMPTY)
+        if failure == "success" and (page["right"] or page["left"][0]["id"] != "fact1"):
+            return _reply(EMPTY)
+        calls.append(page)
+        key = next(k for k, v in page["evidence"].items() if v == ["fact1", "s0"])
+        if len(calls) == 2:
+            if failure == "cancel":
+                stop.set()
+            elif failure == "success":
+                return _reply(EMPTY)
+        return _cycle(key, "action:last" if failure == "bridge" else None)
+
+    def run() -> Json | None:
+        return prepare_selection(
+            *episode,
+            VERSION,
+            Mock(chat=respond),
+            stop,
+            _Budget({**_TARGET, "context": 12288}),
+        )
+
+    if failure == "success":
+        result = run()
+        assert result and not result["choices"]
+    elif failure == "cancel":
+        with pytest.raises(Cancelled):
+            run()
+    else:
+        with pytest.raises(ServerError, match="дважды"):
+            run()
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-PLT-001
+def test_two_completed_loops_discard_the_entire_page_and_requery() -> None:
+    story, speech, memory = _episode()
+    for i in range(5, 27):
+        story["events"].append(
+            {
+                "eventId": f"v{i}",
+                "text": "Возвращается к ящику.",
+                "segmentIds": [],
+                "frames": [{"frameId": f"f{i}", "timeMs": 200 + i}],
+            }
+        )
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        memory["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    calls = []
+
+    def respond(body: Json) -> Json:
+        _, page = _request(body)
+        calls.append((len(page["left"]), len(page["right"])))
+        repeated = {
+            "id": "action:v2",
+            "important": True,
+            "required": False,
+            "reason": "Дождь",
+        }
+        if len(calls) == 1:
+            return _reply(
+                {**EMPTY, "choices": [{**repeated, "id": "action:v1"}, *[repeated] * 3]}
+            )
+        if len(calls) == 2:
+            edge = {
+                "fromId": "action:v1",
+                "toId": "action:v3",
+                "kind": "requires",
+                "reason": "Нужен ключ",
+            }
+            return _reply(
+                {**EMPTY, "choices": [repeated] * 27, "dependencies": [edge] * 28}
+            )
+        return _reply(EMPTY)
+
+    result = prepare_selection(
+        story,
+        speech,
+        memory,
+        VERSION,
+        Mock(chat=respond),
+        Event(),
+        LIMITS,
+        theme="Письмо",
+        minutes=7,
+        word_budget=840,
+    )
+    assert calls == [(28, 0), (28, 0), (14, 0), (14, 0), (14, 14)]
+    assert result and not result["choices"] and not result["dependencies"]
+
+
+# @verifies REQ-FACT-008
+def test_replay_does_not_accept_exact_duplicates() -> None:
+    story, speech, memory = _episode()
+    server = Mock()
+    server.chat.return_value = _reply(_answer())
+    saved = prepare_selection(
+        story, speech, memory, VERSION, server, Event(), LIMITS, theme="Письмо"
+    )
+    assert saved
+    for field in ("choices", "dependencies", "originalOutcomes"):
+        changed = deepcopy(saved)
+        changed[field].append(deepcopy(changed[field][0]))
+        with pytest.raises(ValueError):
+            replay_selection(memory, VERSION, changed, {"theme": "Письмо"})
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-PLT-001
+@pytest.mark.parametrize(
+    "error",
+    ["foreign", "proof", "decision", "evidence", "reason", "malformed", "refusal"],
+)
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_duplicate_never_masks_another_error(error: str, bad_first: bool) -> None:
+    sample = _answer()
+    choice = sample["choices"][0]
+    loop = {**EMPTY, "choices": [choice, choice]}
+    bad = deepcopy(loop)
+    if error == "foreign":
+        bad["choices"].append({**choice, "id": "foreign"})
+    elif error == "proof":
+        bad["dependencies"] = [{**sample["dependencies"][0], "kind": "cause"}]
+    elif error == "decision":
+        bad["choices"].append({**choice, "important": True})
+    elif error == "evidence":
+        edge = sample["dependencies"][0]
+        bad["dependencies"] = [edge, edge, {**edge, "fromQuote": "ключ"}]
+    elif error == "reason":
+        bad["choices"].append({**choice, "reason": "Другое обоснование"})
+    elif error == "malformed":
+        bad["outcomes"] = [{}]
+    invalid = _reply(bad)
+    if error == "refusal":
+        invalid["choices"][0]["message"]["refusal"] = "Нет"
+    server = Mock()
+    responses = [invalid, _reply(loop)] if bad_first else [_reply(loop), invalid]
+    server.chat.side_effect = [*responses, _reply(EMPTY)]
+    with pytest.raises(ServerError):
+        prepare_selection(*_episode(), VERSION, server, Event(), LIMITS, minutes=1)
+    assert server.chat.call_count == (1 if error == "refusal" and bad_first else 2)
+
+
+# @verifies REQ-PLT-004
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("text", ["Вопрос уже решён.", "Вопрос открыт. Ответ найден."])
+def test_closed_phrase_after_duplicates_is_not_a_loop(text: str, compact: bool) -> None:
+    story, speech, memory = _episode()
+    speech["segments"][1]["text"] = text
+    story["events"].append(
+        {
+            "eventId": "last",
+            "text": "Возвращает письмо.",
+            "segmentIds": [],
+            "frames": [{"frameId": "f9", "timeMs": 300}],
+        }
+    )
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        memory["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    choice = _answer()["choices"][0]
+    outcome = {
+        "status": "shown",
+        "startId": "s1",
+        "endId": "action:last",
+        "sourceId": "last",
+        "quote": "Возвращает письмо.",
+        "reason": "Письмо вернули",
+    }
+    if compact:
+        for row in (choice, outcome):
+            del row["sourceId"], row["quote"]
+    reply = _reply({**EMPTY, "choices": [choice, choice], "outcomes": [outcome]})
+    server = Mock()
+    server.chat.side_effect = [reply, reply, _reply(EMPTY)]
+    with pytest.raises(ServerError, match="неверный ответ"):
+        prepare_selection(
+            story, speech, memory, VERSION, server, Event(), LIMITS, minutes=1
+        )
+    assert server.chat.call_count == 2
+    schema = server.chat.call_args.args[0]["response_format"]["json_schema"]["schema"]
+    assert ("s1", "action:last") not in _pairs(schema, "shown")
+    assert ("fact1", "action:last") in _pairs(schema, "shown")
 
 
 # @verifies REQ-FACT-008
