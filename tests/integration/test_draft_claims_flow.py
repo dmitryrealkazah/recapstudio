@@ -153,6 +153,84 @@ def test_rumor_and_accusation_are_not_interchangeable(
     )
 
 
+# @verifies REQ-GEN-008
+# @verifies REQ-FACT-008
+@pytest.mark.parametrize("case", ["exact", "first", "last", "cancel", "sentences"])
+def test_recap_reserves_the_next_paragraph_without_cutting_claims(case: str) -> None:
+    story, speech, memory, edits = _series(2)
+    card = edits["scenes"][0]
+    edits["scenes"] = [{**card, "blocks": [block]} for block in card["blocks"]]
+    goal = {"minutes": 1, "wordsPerMinute": 8}
+    stop = Event()
+    attempts = []
+    first = "Пассажир долго ждал свой поезд на платформе."
+
+    def chat(body: Json) -> Json:
+        stage, data = _request(body)
+        if stage == "boundaries":
+            return _reply({"ends": [1, 2]})
+        if stage != "recap":
+            return _reply(_answer(stage, data))
+        sid = data["supports"][0]["sourceId"]
+        attempts.append(sid)
+        if sid == "fact1":
+            assert data["targetWords"] == 4
+            if case == "sentences":
+                return _reply(
+                    {
+                        "parts": [
+                            {"sourceId": sid, "text": t}
+                            for t in (
+                                "Стемнело.",
+                                "Пассажир ждал.",
+                                "Поезд задержался.",
+                                "Рассвело.",
+                            )
+                        ]
+                    }
+                )
+            if len(attempts) > 1:
+                assert "не более 7 слов" in body["messages"][0]["content"]
+                if case == "cancel":
+                    stop.set()
+            text = "Вчера " + first if case == "first" or len(attempts) == 1 else first
+        else:
+            assert data["targetWords"] == 1
+            text = "Поезд прибыл." if case == "last" else "Рассвело."
+        return _reply({"parts": [{"sourceId": sid, "text": text}]})
+
+    def run() -> Json:
+        return generate_draft(
+            story, speech, memory, {}, stop, Mock(), VERSION, analysis=edits, goal=goal
+        )
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        if case == "cancel":
+            with pytest.raises(Cancelled):
+                run()
+            assert attempts == ["fact1"] * 2
+            return
+        if case != "exact":
+            message = "неверный ответ" if case == "sentences" else "бюджет слов"
+            with pytest.raises(ServerError, match=message):
+                run()
+            assert attempts == (
+                ["fact1"] * 2 + ["fact2"] * 3 if case == "last" else ["fact1"] * 3
+            )
+            return
+        answer = run()
+    assert attempts == ["fact1", "fact1", "fact2"]
+    assert [p["text"] for p in answer["recap"]] == [first, "Рассвело."]
+    validate_draft(answer, VERSION, memory, story, speech, Event(), edits, goal)
+    last = answer["recap"][-1]
+    last["text"] = "Поезд прибыл."
+    last["claims"][0].update(text=last["text"], end=len(last["text"]))
+    with pytest.raises(ValueError, match="превышает бюджет слов"):
+        validate_draft(answer, VERSION, memory, story, speech, Event(), edits, goal)
+
+
 # @verifies REQ-PLT-002
 # @verifies REQ-FACT-008
 def test_two_sources_in_one_sentence_and_old_draft() -> None:

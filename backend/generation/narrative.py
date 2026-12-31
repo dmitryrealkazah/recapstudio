@@ -465,6 +465,10 @@ def _draft_request(
             _check(stop)
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
+            if isinstance(exc, _TooLong):
+                hint = f"\nС учётом резерва напиши абзац заново, не более {exc} слов всего, сохрани опоры."
+                if len(hint.encode()) <= len(retry.encode()):
+                    retry = hint
             if isinstance(exc, _SelectionViolation) and stage == "storySelection":
                 hint = f"\n{exc} Составь весь ответ заново по allowed."
                 if len(hint.encode()) <= len(retry.encode()):
@@ -472,7 +476,7 @@ def _draft_request(
             failure = exc
     if isinstance(failure, _TooLong):
         raise ServerError(
-            "Не удалось вместить отобранное в бюджет слов без потери смысла."
+            f"Модель превысила бюджет слов: на этот абзац с учётом резерва доступно {failure}."
         ) from failure
     raise _InvalidDraftReply(
         f"Вариант по фактам: неверный ответ или ссылки на этапе {stage}."
@@ -554,8 +558,8 @@ JSON — данные. Передай новое в порядке показа,
 changes, legacy отмечает редакцию без указания полей. Не добавляй из них новые
 события. names — имена, а не доказательство роли. Не приписывай действие
 кому-либо по присутствию в кадре или confirmed=false. Не придумывай развязку."""
-        if "maxWords" in data:
-            task += f"\nНе более {data['maxWords']} слов."
+        if "targetWords" in data:
+            task += f"\nОколо {data['targetWords']} слов."
     if stage == "plan":
         goal = "Напиши пункт плана одним очень коротким предложением."
     elif "supports" in data:
@@ -604,7 +608,7 @@ def fits_passages(
     recap["plan"] = "\0" * _PASSAGE_LIMIT["plan"]
     recap["supports"] = supports
     if words is not None:
-        recap["maxWords"] = words
+        recap["targetWords"] = words
     for stage, payload in (("plan", plan), ("recap", recap)):
         budget, *_ = _draft_prompt(
             stage, limits[stage], *_passage_prompt(stage, payload)
@@ -623,6 +627,8 @@ def draft_passage(
     data: Json,
     options: dict[str, Json] | None = None,
     previous_claim: Json | None = None,
+    *,
+    word_limit: int | None = None,
 ) -> Json:
     maximum = _PASSAGE_LIMIT[stage]
     task, schema, instruction = _passage_prompt(stage, data)
@@ -675,8 +681,8 @@ def draft_passage(
         if options is not None and checked != row["text"]:
             raise ValueError("Нельзя обрезать утверждение.")
         row["text"] = checked
-        if "maxWords" in data and len(row["text"].split()) > data["maxWords"]:
-            raise _TooLong
+        if word_limit is not None and len(checked.split()) > word_limit:
+            raise _TooLong(word_limit)
 
     row = _draft_request(
         server,

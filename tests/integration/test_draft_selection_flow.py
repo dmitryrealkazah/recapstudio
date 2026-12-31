@@ -474,6 +474,98 @@ def test_equal_priority_empty_answer_covers_whole_series(minutes: int) -> None:
 
 # @verifies REQ-GEN-008
 # @verifies REQ-PLT-002
+@pytest.mark.parametrize("dense_first", [True, False])
+def test_recap_density_and_two_complete_claims_in_a_long_plan(
+    dense_first: bool,
+) -> None:
+    story, speech, memory, edits = _series(94)
+    sizes = ([4, 1] if dense_first else [1, 4]) + [2] * 27 + [1] * 35
+    card = edits["scenes"][0]
+    edits["scenes"] = []
+    start = 0
+    for size in sizes:
+        edits["scenes"].append({**card, "blocks": card["blocks"][start : start + size]})
+        if size == 4:
+            for i in range(start, start + size):
+                text = f"Пассажир ждал поезд номер {i + 1} на платформе до вечера."
+                memory["facts"][i]["text"] = text
+                speech["segments"][i]["text"] = text
+                story["events"][i]["text"] = text
+        start += size
+    memory = assemble(
+        VERSION,
+        story,
+        speech,
+        memory["facts"],
+        Sources(story, speech, None, {}, None),
+        {},
+    )
+    goal = {"minutes": 7, "wordsPerMinute": 120}
+    targets = []
+    sentences = [
+        "Пассажир долго ждал свой поезд на пустой платформе.",
+        "К вечеру на станцию пришёл ещё один пассажир.",
+    ]
+
+    def chat(body: Json) -> Json:
+        stage, data = _request(body)
+        if stage == "boundaries":
+            return _reply({"ends": [s[0] for s in data["scenes"]]})
+        if stage not in ("plan", "recap"):
+            return _reply(_answer(stage, data))
+        n = data["sceneIds"][0]
+        dense = len(data["selectedFactIds"]) == 4
+        if stage == "plan":
+            assert "targetWords" not in data
+            tail = "у входа на старую станцию"
+            if dense:
+                tail += " до вечера"
+            elif n <= 2:
+                tail = "вечером"
+            return _reply({"text": f"Герой ждал свой поезд номер {n} {tail}."})
+        targets.append(data["targetWords"])
+        if dense:
+            assert sum(len(f["text"].split()) for f in data["facts"]) == 36
+            return _reply(
+                {
+                    "parts": [
+                        {"sourceId": s["sourceId"], "text": t}
+                        for s, t in zip(data["supports"][:2], sentences, strict=True)
+                    ]
+                }
+            )
+        return _reply(passage(data, f"Пассажир ждал поезд {n}."))
+
+    with patch(
+        "backend.generation.dialogue.connect", return_value=nullcontext(Mock(chat=chat))
+    ):
+        answer = generate_draft(
+            story,
+            speech,
+            memory,
+            dict.fromkeys(STAGES, _TARGET),
+            Event(),
+            Mock(),
+            VERSION,
+            analysis=edits,
+            goal=goal,
+        )
+    assert len(answer["selection"]["selectedIds"]) == 94
+    assert len(answer["plan"]) == len(targets) == 64
+    assert sum(len(p["text"].split()) for p in answer["plan"]) == 702
+    i = sizes.index(4)
+    assert targets[i] > 13 > targets[1 - i]
+    point = answer["recap"][i]
+    assert point["text"] == " ".join(sentences) and len(point["text"].split()) == 16
+    # @verifies REQ-FACT-008
+    assert [c["sourceId"] for c in point["claims"]] == point["selectedFactIds"][:2]
+    saved = json.loads(json.dumps(answer))
+    validate_draft(saved, VERSION, memory, story, speech, Event(), edits, goal)
+    assert saved == answer
+
+
+# @verifies REQ-GEN-008
+# @verifies REQ-PLT-002
 def test_shorter_draft_keeps_required_chain_and_only_its_sources() -> None:
     story, speech, memory = _episode()
     goal = {"minutes": 1, "wordsPerMinute": 14, "includeIds": ["action:v4"]}

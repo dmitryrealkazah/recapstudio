@@ -534,6 +534,21 @@ def _split_author_block(
     ]
 
 
+# @requirement REQ-GEN-008
+def _recap_weight(data: Json, plan: str) -> int:
+    """Объём пункта и только отобранных источников в его срезе."""
+    texts = [plan, *(f["text"] for f in data["facts"])]
+    texts.extend(
+        e.get("visualNote", e["text"]) for e in data["events"] if "action" in e
+    )
+    texts.extend(
+        s["text"]
+        for s in data["speech"]
+        if s["segmentId"] in data["selectedQuestionIds"]
+    )
+    return sum(len(text.split()) for text in texts)
+
+
 def _generate(
     story: Dialogue,
     speech: Transcript,
@@ -690,12 +705,14 @@ def _generate(
             if ids:
                 ranges.append(ids)
             start = end + 1
+        weights: list[int] = []
         for stage, name in enumerate(("plan", "recap"), 1):
             server = stages.use(limits[name])
             visible: set[str] = set()
             prior: set[str] = set()
             start = 1
             remaining: int | None = selection["wordBudget"] if selection else None
+            pending_weight = sum(weights)
             i = 0
             while i < len(ranges):
                 ids = ranges[i]
@@ -745,6 +762,7 @@ def _generate(
                     data["plan"] = answer["plan"][i]["text"]
                 options = None
                 previous_claim = None
+                word_limit = None
                 if selection and catalogue:
                     accepted = prior.copy()
                     data = draft_plan.restrict(
@@ -782,14 +800,36 @@ def _generate(
                             continue
                     prior = accepted
                     if remaining is not None and name == "recap":
-                        data["maxWords"] = remaining // (len(ranges) - i)
+                        # Каждому следующему абзацу нужно хотя бы одно слово.
+                        # Остальное распределяем по плотности, не превращая
+                        # рекомендацию в отдельный бюджет пункта.
+                        word_limit = remaining - (len(ranges) - i - 1)
+                        if word_limit < 1:
+                            raise ValueError(
+                                "Бюджет слов меньше числа абзацев пересказа."
+                            )
+                        data["targetWords"] = min(
+                            weights[i],
+                            1 + (word_limit - 1) * weights[i] // pending_weight,
+                        )
+                        pending_weight -= weights[i]
                 passage = draft_passage(
-                    server, stop, name, limits[name], data, options, previous_claim
+                    server,
+                    stop,
+                    name,
+                    limits[name],
+                    data,
+                    options,
+                    previous_claim,
+                    word_limit=word_limit,
                 )
                 visible = shown
                 start = end + 1
-                if remaining is not None and name == "recap":
-                    remaining -= len(passage["text"].split())
+                if remaining is not None:
+                    if name == "plan":
+                        weights.append(_recap_weight(data, passage["text"]))
+                    else:
+                        remaining -= len(passage["text"].split())
                 answer[name].append({**scope, **passage})
                 progress(stage * size + 3 + (i + 1) * size // len(ranges), total)
                 i += 1
