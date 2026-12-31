@@ -353,8 +353,8 @@ _PRONOUN_RETRY = """
 «затем» или «потом», даже если так в плане или цитате. Если исполнитель неизвестен,
 опиши само событие нейтрально, не подставляй человека. Сохрани опоры."""
 _ORDER_RETRY = """
-Расположи parts по порядку строк supports, не возвращайся к более ранним строкам.
-Сохрани каждый sourceId вместе с его текстом."""
+Расположи parts по порядку строк supports, а не plan. Сохрани каждый sourceId вместе с его текстом.
+Свяжи 3+ части в 1–2 предложения. Если есть includeIds, сохрани их. ID можно повторять."""
 _PARTS_LAST_TRY = """
 Свяжи части запятыми и союзами в одно или два предложения. Сохрани отдельный
 sourceId у каждой части. Не придумывай исполнителя, не пиши «Неизвестный» вместо него.
@@ -381,7 +381,7 @@ def _draft_prompt(
     task: str,
     schema: Json,
     instruction: str,
-) -> tuple[int, str, str, str]:
+) -> tuple[int, str, str, str, str]:
     prose = stage in ("sceneText", "threadText", "plan", "recap")
     if prose:
         task += _PROSE
@@ -404,12 +404,23 @@ def _draft_prompt(
         - len((task + retry + last_try + instruction).encode())
         - 512
     )
+    order_retry = ""
     if with_parts:
-        budget -= len((_PRONOUN_RETRY + _ORDER_RETRY).encode())
+        order_retry = _ORDER_RETRY
+        ids = schema["properties"]["parts"]["items"]["properties"]["sourceId"]["enum"]
+        # В системную инструкцию допускаем только внутренние ID фактов,
+        # действий и реплик-вопросов, не произвольные строки из данных.
+        if ids and all(
+            isinstance(key, str)
+            and re.fullmatch(r"(?:fact|action:e|s)[1-9][0-9]*", key)
+            for key in ids
+        ):
+            order_retry += "\nsourceId: " + "→".join(ids)
+        budget -= len((_PRONOUN_RETRY + order_retry).encode())
         if limits.target is None:
             # У внешнего сервера стоимость enum уже включена в input_budget.
             budget -= len(json.dumps(_response_format(stage, schema)).encode())
-    return budget, task, retry, last_try
+    return budget, task, retry, last_try, order_retry
 
 
 # @requirement REQ-FACT-008
@@ -427,7 +438,7 @@ def _draft_request(
     splittable: bool = False,
 ) -> Json:
     _check(stop)
-    budget, task, retry, last_try = _draft_prompt(
+    budget, task, retry, last_try, order_retry = _draft_prompt(
         stage, limits, task, schema, instruction
     )
     passage = stage in ("plan", "recap")
@@ -451,12 +462,11 @@ def _draft_request(
                 task
                 + (retry if attempt else "")
                 + pronoun_hint
-                + order_hint
                 + (last_try if attempt == 2 else "")
+                + instruction
+                + order_hint
             )
-            reply = server.chat(
-                _request_body(system + instruction, user, stage, schema)
-            )
+            reply = server.chat(_request_body(system, user, stage, schema))
             _check(stop)
             if not isinstance(reply["choices"], list):
                 raise TypeError
@@ -499,7 +509,7 @@ def _draft_request(
                 if isinstance(exc, draft_claims.AmbiguousPronoun):
                     pronoun_hint = _PRONOUN_RETRY
                 if isinstance(exc, draft_claims.ClaimOrderError):
-                    order_hint = _ORDER_RETRY
+                    order_hint = order_retry
             if isinstance(exc, _PassageMarker):
                 hide_faces = True
             if isinstance(exc, _MissingChoice):

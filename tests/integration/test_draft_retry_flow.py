@@ -6,7 +6,7 @@ import pytest
 
 from backend.generation import draft_claims
 from backend.generation.dialogue import Json, _Budget
-from backend.generation.narrative import PassageOverload, draft_passage
+from backend.generation.narrative import PassageOverload, draft_passage, fits_passages
 from backend.inference.server import ContextOverflow, ServerError
 from tests.integration.test_fact_draft_flow import _request
 from tests.integration.test_fact_review_flow import _reply
@@ -158,6 +158,8 @@ def test_order_retry_preserves_supports_and_budget(first: str) -> None:
         int(first != "repeat"),
     ]
     assert "Сохрани каждый sourceId вместе с его текстом" in systems[-1]
+    tail = systems[-1].partition(ORDER_HINT)[2]
+    assert "Если есть includeIds, сохрани их." in tail and "лишь" not in tail
     if first != "order":
         return
 
@@ -174,3 +176,94 @@ def test_order_retry_preserves_supports_and_budget(first: str) -> None:
     server.chat.side_effect = [order, pronoun, fixed]
     assert run(limits) == result
     assert [call.args[0] for call in server.chat.call_args_list[3:]] == bodies
+
+    plan = data.copy()
+    supports = plan.pop("supports")
+    text = plan.pop("plan")
+    stages: dict[str, _Budget] = {"plan": _Budget(), "recap": limits}
+    # fits_passages резервирует до шести байт на символ будущего плана.
+    limits.input_budget.return_value = size + 140 * 6 - len(text.encode()) - 1
+    assert not fits_passages(plan, stages, None, supports)
+    limits.input_budget.return_value += 1
+    assert fits_passages(plan, stages, None, supports)
+
+
+# @verifies REQ-FACT-008
+# @verifies REQ-GEN-011
+@pytest.mark.parametrize(
+    "middle", ["fact59", "s59", "fact59\nТекст", "s５", "action:v2"]
+)
+def test_order_before_plan_only_on_retry(middle: str) -> None:
+    options: dict[str, Json] = {
+        "fact58": {
+            "_at": 1,
+            "sourceId": "fact58",
+            "segmentIds": ["s1"],
+            "frameIds": [],
+            "status": {"kind": "speech", "roles": {"speaker": "Анна"}},
+        },
+        middle: {
+            "_at": 2,
+            "sourceId": middle,
+            "segmentIds": ["s59"],
+            "frameIds": [],
+            "status": {"kind": "question" if middle == "s59" else "speech"},
+        },
+        "action:e102": {
+            "_at": 3,
+            "sourceId": "action:e102",
+            "segmentIds": [],
+            "frameIds": ["f2"],
+            "status": {"kind": "visual", "actors": [{"characterId": "p2"}]},
+        },
+    }
+    data: Json = {
+        "memoryId": "memory-test",
+        "selectedFactIds": ["fact58"] if middle == "s59" else ["fact58", middle],
+        "selectedQuestionIds": [middle] if middle == "s59" else [],
+        "selectedActionIds": ["action:e102"],
+        "includeIds": ["fact58", "action:e102"],
+        "supports": [draft_claims.support(row) for row in options.values()],
+        "plan": "Борис открыл дверь, гость спросил об адресе, Анна сообщила о стуке.",
+        "previous": None,
+    }
+    a = {"sourceId": "fact58", "text": "Анна сообщила о стуке."}
+    b = {"sourceId": middle, "text": "Гость спросил об адресе."}
+    c = {"sourceId": "action:e102", "text": "Борис открыл дверь."}
+    fixed = _reply(
+        {
+            "parts": [
+                a,
+                {**b, "text": "Гость спросил об адресе,"},
+                {**c, "text": "и Борис открыл дверь."},
+            ]
+        }
+    )
+    three = _reply({"parts": [a, b, c]})
+    server = Mock()
+    server.chat.side_effect = [_reply({"parts": [c, b, a]}), three, fixed, three, fixed]
+    for _ in range(2):
+        result = draft_passage(server, Event(), "recap", _Budget(), data, options)
+        assert (
+            result["text"]
+            == "Анна сообщила о стуке. Гость спросил об адресе, и Борис открыл дверь."
+        )
+        for claim, source in zip(result["claims"], options.values(), strict=True):
+            assert claim["status"] == source["status"]
+            assert draft_claims.support(claim) == draft_claims.support(source)
+            assert result["text"][claim["start"] : claim["end"]] == claim["text"]
+
+    bodies = [call.args[0] for call in server.chat.call_args_list]
+    assert all(_request(body) == ("recap", data) for body in bodies)
+    systems = [body["messages"][0]["content"] for body in bodies]
+    assert [s.count(ORDER_HINT) for s in systems] == [0, 1, 1, 0, 0]
+    assert all("Борис" not in s and "Анна" not in s for s in systems)
+    for system in systems[1:3]:
+        tail = system.split("Без ссылок внутри text.")[-1]
+        assert "supports, а не plan" in tail
+        assert "Если есть includeIds, сохрани их." in tail and "лишь" not in tail
+        assert "1–2 предложения" in tail and "ID можно повторять" in tail
+        if middle in ("fact59", "s59"):
+            assert tail.endswith(f"fact58→{middle}→action:e102")
+        else:
+            assert middle not in system and "fact58" not in system
