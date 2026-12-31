@@ -243,13 +243,20 @@ def restrict(
             p["characterId"] for entries in row["roles"].values() for p in entries
         )
         events.append(row)
-    speech = [s for s in data["speech"] if s["segmentId"] in segments]
+    # В строке события ответ может идти перед добавленной из факта репликой.
+    # Индекс задаёт порядок, но не расширяет набор фраз текущего пункта.
+    available = {s["segmentId"]: s for s in data["speech"]}
     frames = {f["frameId"]: f for f in index["frames"]}
-    voices = [
-        speaker_at(s["speaker"], frames, data["throughMs"])
-        for s in index["segments"]
-        if s["segmentId"] in segments
-    ]
+    speech = []
+    voices = []
+    for source in index["segments"]:
+        sid = source["segmentId"]
+        if sid not in segments or sid not in available:
+            continue
+        if source["revealedMs"] > data["throughMs"]:
+            continue
+        speech.append(available[sid])
+        voices.append(speaker_at(source["speaker"], frames, data["throughMs"]))
     people.update(p["characterId"] for p in voices)
     current = set(
         data["selectedFactIds"]
