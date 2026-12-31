@@ -1,10 +1,12 @@
-"""T134: переходы оценок по ID эталона и независимые кандидаты по ссылкам."""
+"""T134/T141: переходы оценок по ID эталона и независимые кандидаты по ссылкам."""
 
 import argparse
 import json
 import re
+import sys
 from collections import Counter
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
@@ -13,6 +15,8 @@ if TYPE_CHECKING or __package__:
 else:
     from story_reference import Row, check, index, refs, versions
     from story_repeat import VARIANTS, load
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 CONTROLS = [
@@ -52,30 +56,100 @@ def positions(row: Row, key: str, limit: int) -> list[int]:
     return ids
 
 
+# @requirement REQ-FACT-001
+def checked_run(memory: Row, run: Row) -> Row:
+    from backend.generation.story_memory import checked
+    from backend.inference.local_api import targets
+    from backend.ipc.dialogue_commands import STAGES as dialogue_stages
+
+    # Как в dialogue_commands.original: назначения принадлежат записи кэша,
+    # но не хронологии, по которой вычислен отпечаток истории.
+    dialogue = run["dialogue"].copy()
+    models = dialogue.pop("models", {})
+    check(models == targets(models, dialogue_stages), "dialogue.models")
+    mid = memory["summary"]["insightId"]
+    check(checked(memory["answer"], mid, dialogue, run["transcript"]), "история")
+    return run | {"dialogue": dialogue}
+
+
+# @requirement REQ-FACT-008
+def check_selection(record: Row, memory: Row, run: Row) -> None:
+    from backend.generation.fact_draft import validate_draft
+
+    summary, answer = record["summary"], record["answer"]
+    for row, field in (
+        (summary, "selectionVersion"),
+        (summary, "claimsVersion"),
+        (answer, "claimsVersion"),
+    ):
+        check(type(row.get(field)) is int and row[field] == 1, field)
+    mid = summary["memoryId"]
+    analysis = run["analysis"]
+    check(summary.get("draftAnalysisId") == analysis["analysisId"], "draftAnalysisId")
+    validate_draft(
+        answer,
+        mid,
+        memory,
+        run["dialogue"],
+        run["transcript"],
+        Event(),
+        analysis,
+        summary.get("draftGoal", {}),
+    )
+
+
+# @requirement REQ-PLT-002
 def check_passages(answer: Row) -> None:
     owners = [i for i, scene in enumerate(answer["scenes"], 1) for _ in scene["blocks"]]
+    physical = [b for scene in answer["scenes"] for b in scene["blocks"]]
+    anchors = None
+    if "selection" in answer:
+        from backend.generation.draft_plan import owners as fact_owners
+
+        anchors = fact_owners(answer, answer["facts"])
     check(len(answer["plan"]) == len(answer["recap"]), "число пунктов и абзацев")
     for i, (point, paragraph) in enumerate(zip(answer["plan"], answer["recap"]), 1):
         for key in ("blockIds", "sceneIds", "factIds"):
             check(point[key] == paragraph[key], f"plan/recap {i}: {key}")
         blocks = positions(point, "blockIds", len(owners))
-        scenes = list(dict.fromkeys(owners[b - 1] for b in blocks))
+        if anchors is None:
+            scenes = list(dict.fromkeys(owners[b - 1] for b in blocks))
+        else:
+            sources: set[int] = set()
+            for b in blocks:
+                block, number = physical[b - 1], owners[b - 1]
+                if block["selectedActionIds"] or block["selectedQuestionIds"]:
+                    sources.add(number)
+                for fact in block["selectedFactIds"]:
+                    sources.update(anchors[fact] or {number})
+            scenes = sorted(sources)
         check(point["sceneIds"] == scenes, f"plan {i}: sceneIds по blockIds")
 
 
-def path_hits(path: Row, events: set[str], facts: set[str], draft: bool) -> Hits:
+# @requirement REQ-PLT-001
+def path_hits(
+    path: Row,
+    events: set[str],
+    facts: set[str],
+    draft: bool,
+    segments: set[str] | None = None,
+) -> Hits:
     hits: Hits = {"blocks": [], "scenes": []}
     position = 0
     for number, scene in enumerate(path["scenes"], 1):
         check(scene["blocks"], "blocks")
-        previous = len(hits["blocks"])
+        relevant = False
         for block in scene["blocks"]:
             position += 1
-            if events.intersection(block["eventIds"]) or (
-                draft and facts.intersection(block["factIds"])
-            ):
+            physical = bool(events.intersection(block["eventIds"])) or (
+                "selection" in path
+                and segments is not None
+                and bool(segments.intersection(block["questionIds"]))
+            )
+            if physical or (draft and facts.intersection(block["factIds"])):
                 hits["blocks"].append(position)
-        if len(hits["blocks"]) > previous:
+                relevant |= physical or "selection" not in path
+        if relevant or ("selection" in path and facts.intersection(scene["factIds"])):
             hits["scenes"].append(number)
     for key in ("threads", "plan", "recap"):
         hits[key] = []
@@ -91,6 +165,39 @@ def path_hits(path: Row, events: set[str], facts: set[str], draft: bool) -> Hits
             if set(ids).intersection(hits[target]):
                 hits[key].append(i)
     return hits
+
+
+def source_links(
+    draft: Row, story: Row, events: set[str], facts: set[str], segments: list[str]
+) -> Row:
+    ids = {
+        "Fact": facts,
+        "Action": {a["id"] for a in story["actions"] if a["eventId"] in events},
+        "Question": set(segments),
+    }
+    result: Row = {}
+    for kind, candidates in ids.items():
+        available = kind.lower() + "Ids"
+        selected = "selected" + kind + "Ids"
+        for stage in STAGES:
+            for i, row in enumerate(draft[stage], 1):
+                for key in row[available]:
+                    if key not in candidates:
+                        continue
+                    item = result.setdefault(
+                        key,
+                        {"kind": kind, "available": {}, "selected": {}, "claims": []},
+                    )
+                    item["available"].setdefault(stage, []).append(i)
+                    if key in row[selected]:
+                        item["selected"].setdefault(stage, []).append(i)
+                    if stage == "recap":
+                        item["claims"].extend(
+                            [i, j]
+                            for j, c in enumerate(row["claims"], 1)
+                            if c["sourceId"] == key
+                        )
+    return result
 
 
 def evaluate(
@@ -145,7 +252,10 @@ def evaluate(
     scores = {"source": case["source"]}
     for name, path in paths.items():
         check(case[name].keys() == set(STAGES), name)
-        for key, found in path_hits(path, event_ids, fact_ids, name == "draft").items():
+        candidates_by_stage = path_hits(
+            path, event_ids, fact_ids, name == "draft", set(segments)
+        )
+        for key, found in candidates_by_stage.items():
             hits[f"{name}.{key}"] = found
     for stage in hits:
         name, _, key = stage.partition(".")
@@ -163,7 +273,12 @@ def evaluate(
                 stage,
             )
         scores[stage] = value[0]
-    return {"labels": case, "scores": scores, "candidates": hits}
+    result: Row = {"labels": case, "scores": scores, "candidates": hits}
+    if "selection" in paths.get("draft", {}):
+        result["sources"] = source_links(
+            paths["draft"], memory["answer"]["story"], event_ids, fact_ids, segments
+        )
+    return result
 
 
 def summarize(results: Row) -> Row:
@@ -234,6 +349,11 @@ def measure(root: Path, name: str, labels: Path, ids: list[str] = CONTROLS) -> R
         data.append(row)
     story, run, memory, *draft = data
     versions(story, run)
+    has_story = "storyBinding" in memory or bool(
+        {"story", "storyDigest"} & memory["answer"].keys()
+    )
+    if has_story:
+        run = checked_run(memory, run)
     references = index(story["facts"], "factId") | index(story["events"], "eventId")
     frames = index(story["frames"], "frameId")
     segments = index(run["transcript"]["segments"], "segmentId")
@@ -253,6 +373,25 @@ def measure(root: Path, name: str, labels: Path, ids: list[str] = CONTROLS) -> R
             "memoryId",
         )
         check(answer["facts"] == memory["answer"]["facts"], "копия памяти")
+        if (
+            {"selectionVersion", "claimsVersion", "draftGoal", "draftAnalysisId"}
+            & draft[0]["summary"].keys()
+            or {"selection", "claimsVersion"} & answer.keys()
+            or any(
+                {
+                    "claims",
+                    "selectedFactIds",
+                    "selectedActionIds",
+                    "selectedQuestionIds",
+                }
+                & row.keys()
+                for stage in ("scenes", "threads", "plan", "recap")
+                for item in answer[stage]
+                for row in (item, *item.get("blocks", []))
+            )
+        ):
+            check(has_story, "история")
+            check_selection(draft[0], memory["answer"], run)
         check_passages(answer)
         paths["draft"] = answer
 
